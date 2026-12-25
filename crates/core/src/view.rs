@@ -7,6 +7,7 @@ use crate::claude::{Agent, Event};
 use crate::feature::{FEATURES, Feature, Features};
 use crate::look::{Choice, STYLES, Style};
 use crate::motion::smooth;
+use crate::notes::Notes;
 use crate::state::{
     Action, Alert, Body, Card, KEYS, Level, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Sensor, Shape,
     Source, State, Tab, Tone, Updates, clock, countdown,
@@ -38,6 +39,13 @@ const TILES_X: f32 = (OPEN_W - TILE_W * SHELF_COLUMNS as f32) / 2.0;
 /// The most room a file's picture gets.
 pub const THUMB: (f32, f32) = (62.0, 50.0);
 const LIST_PAD: f32 = 10.0;
+/// The field for notes, without its lines.
+const FIELD_PAD: f32 = 16.0;
+const FIELD_X: f32 = 42.0;
+const FIELD_W: f32 = OPEN_W - FIELD_X - 24.0;
+const FIELD_LINES: usize = 5;
+/// What an empty list says.
+const HINT_H: f32 = 40.0;
 const PAD: f32 = 18.0;
 /// Closed, the island is lower than the tabs of a browser are tall.
 const CHIP_H: f32 = 22.0;
@@ -88,11 +96,13 @@ fn feature_color(feature: Feature) -> u32 {
         Feature::Music => 0xffff_375f,
         Feature::Shelf | Feature::Levels => BLUE,
         Feature::Clipboard | Feature::Focus => ORANGE,
-        Feature::Meetings => RED,
+        Feature::Meetings => 0xffff_6482,
+        Feature::Notes => 0xffff_cc00,
         Feature::Devices => GREEN,
         Feature::Assistants => CLAUDE,
         Feature::Shortcuts => CODEX_TILE,
         Feature::Privacy => 0xffbf_5af2,
+        Feature::Notifications => RED,
     }
 }
 
@@ -231,6 +241,9 @@ const MORE: &str = "… there is more. Click here to read it all.";
 
 /// Breaks the text of the card in front into lines, which decide its height.
 pub fn lay_out<R: Rasterize>(state: &mut State, lines: &mut Lines<R>) {
+    if state.page == Page::Notes && state.notes.lines.is_empty() {
+        lay_out_field(&mut state.notes, lines);
+    }
     let Some((text, question, out)) = state.unread() else {
         return;
     };
@@ -244,6 +257,46 @@ pub fn lay_out<R: Rasterize>(state: &mut State, lines: &mut Lines<R>) {
         let width = (OPEN_W - PAD * 2.0 - 24.0) * 0.98 * K;
         lines.wrap(&text, TEXT_PX * K, Weight::Regular, width, TEXT_LINES)
     };
+}
+
+/// Breaks the text in the field into lines, and finds the place of the caret.
+fn lay_out_field<R: Rasterize>(notes: &mut Notes, lines: &mut Lines<R>) {
+    const K: f32 = 2.0;
+    let mut out: Vec<String> = Vec::new();
+    let mut caret = (0, 0.0);
+    let mut start = 0;
+    for line in notes.field.text.split('\n') {
+        let mut rest = line;
+        loop {
+            let end = lines.fit(rest, 13.0 * K, Weight::Regular, FIELD_W * 0.97 * K);
+            // The later line wins when the caret is between two.
+            if let Some(at) = notes.field.caret.checked_sub(start).filter(|at| *at <= end) {
+                // Spaces at the end have no width of their own.
+                let mut width = |s: &str| lines.raster.width(s, 13.0 * K, Weight::Regular) / K;
+                let x = if at == 0 {
+                    0.0
+                } else {
+                    width(&format!("{}|", &rest[..at])) - width("|")
+                };
+                caret = (out.len(), x);
+            }
+            out.push(rest[..end].into());
+            (rest, start) = (&rest[end..], start + end);
+            if rest.is_empty() {
+                break;
+            }
+        }
+        start += 1;
+    }
+    // The last lines up to the caret, if there are more than fit.
+    let first = (caret.0 + 1).saturating_sub(FIELD_LINES);
+    let last = out.len().min(first + FIELD_LINES);
+    notes.caret = (caret.0 - first, caret.1);
+    notes.lines = out.drain(first..last).collect();
+}
+
+fn field_height(lines: usize) -> f32 {
+    lines as f32 * TEXT_H + FIELD_PAD
 }
 
 fn card_height(card: Card) -> f32 {
@@ -327,6 +380,14 @@ fn body_height(body: Body) -> f32 {
             }
             Page::Focus => FOCUS_H,
             Page::Settings => BAR_H + settings_rows(body).1 + 13.0,
+            Page::Notes => {
+                let list = if body.items == 0 {
+                    HINT_H
+                } else {
+                    body.items as f32 * ROW_H + 4.0
+                };
+                BAR_H + field_height(body.lines) + list + LIST_PAD
+            }
             _ if body.items == 0 => EMPTY_H,
             Page::Shelf => body.items.div_ceil(SHELF_COLUMNS) as f32 * TILE_H + LIST_PAD,
             Page::Clipboard => body.items as f32 * ROW_H + LIST_PAD,
@@ -464,12 +525,11 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     Row::Find => add(line(PROFILE_H), Action::FindProfile),
                     Row::Errand(action) => add(row_button(), action),
                     Row::Startup => add(line(AGENT_H), Action::Startup),
-                    Row::Features => {
-                        for (i, feature) in FEATURES.into_iter().enumerate() {
-                            add(feature_tile(i), Action::Feature(feature));
-                        }
-                    }
-                    Row::Note(_) | Row::Gap => {}
+                    Row::Feature(feature) => add(line(ROW_H), Action::Feature(feature)),
+                    Row::Apps => add(line(AGENT_H), Action::Apps(true)),
+                    Row::BackFromApps => add(line(BACK_H), Action::Apps(false)),
+                    Row::App(i) => add(line(PROFILE_H), Action::App(i)),
+                    Row::Note(_) | Row::AppsNote | Row::Gap => {}
                 }
             }
         }
@@ -489,8 +549,31 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                 out.push((row, Action::ClipCopy(i)));
             }
         }
+        Page::Notes => {
+            for plain in [false, true] {
+                let r = note_tab(plain);
+                out.push((Rect { y: r.y + top, ..r }, Action::PlainNotes(plain)));
+            }
+            top += BAR_H;
+            let height = field_height(body.lines);
+            out.push((
+                Rect::new(GROUP_X, top, OPEN_W - GROUP_X * 2.0, height),
+                Action::Write,
+            ));
+            top += height + 4.0;
+            for i in 0..body.items {
+                let y = top + ROW_H * i as f32;
+                out.push((Rect::new(OPEN_W - 42.0, y, 32.0, ROW_H), Action::NoteRemove(i)));
+                out.push((Rect::new(10.0, y, OPEN_W - 20.0, ROW_H), Action::NoteOpen(i)));
+            }
+        }
     }
     out
+}
+
+fn note_tab(plain: bool) -> Rect {
+    let w = (OPEN_W - GROUP_X * 2.0) / 2.0;
+    Rect::new(GROUP_X + if plain { w } else { 0.0 }, 0.0, w, 30.0)
 }
 
 const START_W: f32 = 100.0;
@@ -536,9 +619,14 @@ enum Row {
     Errand(Action),
     /// Whether the island starts with Windows.
     Startup,
-    /// All features, each on a tile that turns it on or off.
-    Features,
+    /// Whether this feature is on.
+    Feature(Feature),
     Note(Agent),
+    /// Leads to the apps with notifications, which have a row each.
+    Apps,
+    BackFromApps,
+    App(usize),
+    AppsNote,
     /// Between two groups.
     Gap,
 }
@@ -549,28 +637,28 @@ impl Row {
             Row::Styles => STYLES_H,
             Row::Choice(_) => CHOICE_H,
             Row::Screens => SCREENS_H,
-            Row::Agent(_) | Row::Startup => AGENT_H,
-            Row::Features => {
-                let rows = FEATURES.len().div_ceil(FEATURE_COLUMNS);
-                rows as f32 * (FEATURE_H + FEATURE_GAP) + FEATURE_NOTE_H
-            }
-            Row::Back(_) => BACK_H,
-            Row::Profile(_) | Row::Find => PROFILE_H,
+            Row::Agent(_) | Row::Startup | Row::Apps => AGENT_H,
+            Row::Feature(_) => ROW_H,
+            Row::Back(_) | Row::BackFromApps => BACK_H,
+            Row::Profile(_) | Row::Find | Row::App(_) => PROFILE_H,
             Row::Errand(_) => ERRAND_H,
-            Row::Note(_) => NOTE_H,
+            Row::Note(_) | Row::AppsNote => NOTE_H,
             Row::Gap => GAP,
         }
     }
 
     /// Whether it stands on the ground of a group.
     fn grouped(self) -> bool {
-        !matches!(self, Row::Back(_) | Row::Note(_) | Row::Gap | Row::Features)
+        !matches!(
+            self,
+            Row::Back(_) | Row::BackFromApps | Row::Note(_) | Row::AppsNote | Row::Gap
+        )
     }
 
     /// Where the text begins, and with it the line that separates it from the row above.
     fn indent(self) -> f32 {
         match self {
-            Row::Agent(_) | Row::Errand(_) | Row::Startup => LABEL_X,
+            Row::Agent(_) | Row::Errand(_) | Row::Startup | Row::Apps | Row::Feature(_) => LABEL_X,
             Row::Profile(_) | Row::Find => PROFILE_X,
             _ => EDGE,
         }
@@ -600,13 +688,26 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             rows.extend([Row::Find, Row::Note(agent)]);
             rows
         }
-        (Tab::Features, _) => vec![Row::Features],
-        (Tab::App, _) => vec![
-            Row::Errand(Action::CheckUpdate),
-            Row::Startup,
-            Row::Errand(Action::Calendar),
-            Row::Errand(Action::ForgetClips),
-        ],
+        (Tab::Features, _) => FEATURES.map(Row::Feature).to_vec(),
+        (Tab::App, _) if body.apps => {
+            let mut rows = vec![Row::BackFromApps];
+            rows.extend((0..body.items).map(Row::App));
+            rows.push(Row::AppsNote);
+            rows
+        }
+        (Tab::App, _) => {
+            let mut rows = vec![Row::Errand(Action::CheckUpdate), Row::Startup];
+            for (feature, row) in [
+                (Feature::Notifications, Row::Apps),
+                (Feature::Meetings, Row::Errand(Action::Calendar)),
+                (Feature::Clipboard, Row::Errand(Action::ForgetClips)),
+            ] {
+                if body.features.on(feature) {
+                    rows.push(row);
+                }
+            }
+            rows
+        }
     };
     let mut y = 0.0;
     let placed = rows.into_iter().map(|row| {
@@ -618,22 +719,6 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
 }
 
 const PROFILE_X: f32 = EDGE + 28.0;
-
-const FEATURE_COLUMNS: usize = 3;
-const FEATURE_H: f32 = 60.0;
-const FEATURE_GAP: f32 = 6.0;
-const FEATURE_NOTE_H: f32 = 18.0;
-
-fn feature_tile(i: usize) -> Rect {
-    let w = (OPEN_W - GROUP_X * 2.0 + FEATURE_GAP) / FEATURE_COLUMNS as f32;
-    let (row, column) = (i / FEATURE_COLUMNS, i % FEATURE_COLUMNS);
-    Rect::new(
-        GROUP_X + w * column as f32,
-        (FEATURE_H + FEATURE_GAP) * row as f32,
-        w - FEATURE_GAP,
-        FEATURE_H,
-    )
-}
 
 /// All of a line that is one large button.
 fn line(height: f32) -> Rect {
@@ -748,7 +833,7 @@ impl Transition {
 
 /// The part of the screen a backdrop covers, from the middle of its top edge.
 /// The largest island fits inside.
-pub const BACKDROP: (f32, f32) = (400.0, 430.0);
+pub const BACKDROP: (f32, f32) = (400.0, 510.0);
 
 /// How one frame should look.
 pub struct Frame {
@@ -980,6 +1065,7 @@ fn content<R: Rasterize>(
                     Page::Home => p.home(body),
                     Page::Shelf => p.shelf(body.items),
                     Page::Clipboard => p.clipboard(body.items),
+                    Page::Notes => p.notes(body),
                     Page::Focus => p.focus(body.adjust),
                     Page::Settings => p.settings(body),
                 }
@@ -1265,6 +1351,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 self.agent_icon(*agent, x, y, u, color)
             }
             Source::Privacy(sensor) => self.sensor(*sensor, x, y, u, color),
+            Source::App(_) => self.bell(x, y, u, color),
             Source::Meeting(_) => self.calendar(x, y, u, color),
             Source::Focus => self.timer(x, y, u, color),
             Source::Device(_) => self.bluetooth(x, y, u, color),
@@ -1290,6 +1377,27 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 );
             }
         }
+    }
+
+    fn app_icon(&mut self, icon: &Image) {
+        let scale = self.frame.scale;
+        let at = self.at((38.0, 36.0));
+        let side = (36.0 * scale).round();
+        let r = Rect::new(
+            (at.0 - side / 2.0).round(),
+            (at.1 - side / 2.0).round(),
+            side,
+            side,
+        );
+        self.canvas
+            .image(icon, r, if icon.opaque() { 8.0 * scale } else { 0.0 }, 1.0);
+    }
+
+    fn bell(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        self.fill(x - 4.3 * u, y - 6.4 * u, 8.6 * u, 9.6 * u, 4.3 * u, color);
+        let foot = [(-4.3, -1.4), (4.3, -1.4), (6.2, 3.2), (-6.2, 3.2)];
+        self.polygon(&foot.map(|p| (x + p.0 * u, y + p.1 * u)), 0.5 * u, color);
+        self.fill(x - 2.0 * u, y + 4.9 * u, 4.0 * u, 2.0 * u, 1.0 * u, color);
     }
 
     /// Bars that rise and fall with the music, in the cover's colour.
@@ -1483,8 +1591,13 @@ impl<R: Rasterize> Pen<'_, '_, R> {
     fn alert(&mut self, divided: bool) {
         let Some(alert) = self.state.alert() else { return };
         let color = alert_color(alert);
-        self.circle(38.0, 36.0, 20.0, color, 0.2);
-        self.source_icon(&alert.source, 38.0, 36.0, 1.25, color);
+        match &self.state.app_icon {
+            Some(icon) if matches!(alert.source, Source::App(_)) => self.app_icon(icon),
+            _ => {
+                self.circle(38.0, 36.0, 20.0, color, 0.2);
+                self.source_icon(&alert.source, 38.0, 36.0, 1.25, color);
+            }
+        }
         self.text(&alert.title, 70.0, 27.0, 14.0, Weight::Bold, WHITE, 236.0);
         let detail = match alert.ask() {
             None => alert.detail.clone(),
@@ -1668,6 +1781,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 }
                 Page::Shelf => self.tray(x, 23.0, 0.95, color),
                 Page::Clipboard => self.clipboard_icon(x, 23.0, 0.95, color),
+                Page::Notes => self.note_icon(x, 23.0, 0.95, color),
                 Page::Focus => self.timer(x, 23.0, 0.95, color),
                 Page::Settings => self.sliders(x, 23.0, 0.95, color),
             }
@@ -1945,6 +2059,117 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.scrollbar(rows, self.state.clips.len(), rows as f32 * ROW_H);
     }
 
+    /// A sheet with a pen.
+    fn note_icon(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        let p = |a: f32, b: f32| (x + a * u, y + b * u);
+        let w = 1.6 * u;
+        for (a, b) in [
+            (p(0.5, -5.6), p(-4.0, -5.6)),
+            (p(-4.0, -5.6), p(-5.8, -3.8)),
+            (p(-5.8, -3.8), p(-5.8, 4.2)),
+            (p(-5.8, 4.2), p(-4.0, 6.0)),
+            (p(-4.0, 6.0), p(4.0, 6.0)),
+            (p(4.0, 6.0), p(5.8, 4.2)),
+            (p(5.8, 4.2), p(5.8, 0.6)),
+        ] {
+            self.line(a, b, w, color);
+        }
+        self.line(p(-1.2, 1.4), p(5.6, -5.6), 2.3 * u, color);
+    }
+
+    fn notes(&mut self, body: Body) {
+        let notes = &self.state.notes;
+        self.fill(GROUP_X, 0.0, OPEN_W - GROUP_X * 2.0, 30.0, 10.0, TILE);
+        for (plain, label) in [(false, "To-do"), (true, "Notes")] {
+            self.segment(
+                note_tab(plain),
+                label,
+                Action::PlainNotes(plain),
+                body.plain == plain,
+            );
+        }
+        self.y += BAR_H;
+
+        let height = field_height(body.lines);
+        self.fill(GROUP_X, 0.0, OPEN_W - GROUP_X * 2.0, height, 12.0, TILE);
+        let light = if notes.writing {
+            0.09
+        } else {
+            0.06 * self.glow(Action::Write)
+        };
+        self.tint(GROUP_X, 0.0, OPEN_W - GROUP_X * 2.0, height, 12.0, WHITE, light);
+        let middle = FIELD_PAD / 2.0 + TEXT_H / 2.0;
+        let color = if notes.writing { BLUE } else { GREY };
+        self.line((21.5, middle), (32.5, middle), 1.8, color);
+        self.line((27.0, middle - 5.5), (27.0, middle + 5.5), 1.8, color);
+        if notes.field.text.is_empty() {
+            let hint = if body.plain {
+                "Write a note"
+            } else {
+                "Add something to do"
+            };
+            self.text(hint, FIELD_X, middle, 13.0, Weight::Regular, GREY, FIELD_W);
+        }
+        for (i, line) in notes.lines.iter().enumerate() {
+            let y = middle + TEXT_H * i as f32;
+            self.text(line, FIELD_X, y, 13.0, Weight::Regular, WHITE, FIELD_W + 8.0);
+        }
+        if notes.writing {
+            let (line, x) = notes.caret;
+            self.fill(
+                FIELD_X + x,
+                FIELD_PAD / 2.0 + TEXT_H * line as f32 + 0.5,
+                1.6,
+                16.0,
+                0.8,
+                BLUE,
+            );
+        }
+        self.y += height + 4.0;
+
+        if body.items == 0 {
+            let hint = if body.plain {
+                "Your notes show up here"
+            } else {
+                "Nothing to do"
+            };
+            self.aligned(
+                hint,
+                OPEN_W / 2.0,
+                HINT_H / 2.0,
+                12.5,
+                Weight::Regular,
+                GREY,
+                320.0,
+                0.5,
+            );
+            return;
+        }
+        for i in 0..body.items {
+            let Some(note) = self.state.note(i).and_then(|n| notes.all.get(n)) else {
+                break;
+            };
+            let (open, remove) = (Action::NoteOpen(i), Action::NoteRemove(i));
+            let done = note.done == Some(true);
+            let glow = self.glow(open).max(self.glow(remove));
+            let start: String = note.text.chars().take(80).collect();
+            let line = start.split_whitespace().collect::<Vec<_>>().join(" ");
+            let x = if body.plain { 22.0 } else { FIELD_X };
+            let y = ROW_H * i as f32;
+            let middle = y + ROW_H / 2.0;
+            self.tint(10.0, y + 1.0, OPEN_W - 20.0, ROW_H - 2.0, 10.0, RAISED, glow);
+            let color = if done { GREY } else { WHITE };
+            self.text(&line, x, middle, 13.0, Weight::Regular, color, OPEN_W - 48.0 - x);
+            if let Some(done) = note.done {
+                self.tick(27.0, middle, done, open);
+            }
+            if glow > 0.0 {
+                self.cross(OPEN_W - 26.0, middle, 3.6, 1.6, self.lit(GREY, remove));
+            }
+        }
+        self.scrollbar(body.items, notes.listed().count(), body.items as f32 * ROW_H);
+    }
+
     /// The time on the left, a wide button on the right, the small ones between.
     fn focus(&mut self, adjust: bool) {
         let focus = &self.state.focus;
@@ -2042,12 +2267,26 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                     }
                 }
                 Row::Agent(agent) => self.assistant(agent),
-                Row::Back(agent) => self.back(agent),
+                Row::Back(agent) => self.back(agent.product(), Action::Assistant(None)),
+                Row::BackFromApps => self.back("Notifications", Action::Apps(false)),
+                Row::Apps => self.apps(),
+                Row::App(i) => self.app(i),
+                Row::AppsNote => {
+                    let empty = self.state.apps.is_empty();
+                    self.explain(if empty {
+                        ["Apps show up here with their first notification.", ""]
+                    } else {
+                        [
+                            "Click an app to keep it off the island. Windows still",
+                            "shows its own pop-ups unless you turn those off there.",
+                        ]
+                    });
+                }
                 Row::Profile(i) => self.profile(i),
                 Row::Find => self.find(),
                 Row::Errand(action) => self.errand(action),
                 Row::Startup => self.startup(),
-                Row::Features => self.features(body.features),
+                Row::Feature(feature) => self.feature(feature, body.features.on(feature)),
                 Row::Note(agent) => self.note(agent),
                 Row::Gap => {}
             }
@@ -2128,12 +2367,68 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.chevron(edge - 2.0, middle, 1.0, color);
     }
 
-    fn back(&mut self, agent: Agent) {
-        let action = Action::Assistant(None);
+    /// Leads back to the page before.
+    fn back(&mut self, title: &str, action: Action) {
         let color = self.lit(GREY, action);
         let y = BACK_H / 2.0 - 3.0;
         self.chevron(EDGE - 3.0, y, -1.0, color);
-        self.text(agent.product(), EDGE + 8.0, y, 13.5, Weight::Bold, WHITE, 200.0);
+        self.text(title, EDGE + 8.0, y, 13.5, Weight::Bold, WHITE, 200.0);
+    }
+
+    fn apps(&mut self) {
+        let action = Action::Apps(true);
+        self.highlight(AGENT_H, action);
+        let middle = AGENT_H / 2.0;
+        let (x, y) = self.badge(middle, RED);
+        self.bell(x, y, 1.0, WHITE);
+        self.text(
+            "Notifications",
+            LABEL_X,
+            middle,
+            13.0,
+            Weight::Regular,
+            WHITE,
+            140.0,
+        );
+        let status = match self.state.apps.iter().filter(|a| a.muted).count() {
+            0 => "All apps".into(),
+            n => format!("{n} off"),
+        };
+        let edge = OPEN_W - EDGE;
+        self.aligned(
+            &status,
+            edge - 13.0,
+            middle,
+            13.0,
+            Weight::Regular,
+            GREY,
+            110.0,
+            1.0,
+        );
+        let color = self.lit(GREY, action);
+        self.chevron(edge - 2.0, middle, 1.0, color);
+    }
+
+    fn app(&mut self, i: usize) {
+        let Some(app) = self.state.app(i) else { return };
+        self.highlight(PROFILE_H, Action::App(i));
+        let y = PROFILE_H / 2.0;
+        self.tick(EDGE + 9.0, y, !app.muted, Action::App(i));
+        let color = if app.muted { GREY } else { WHITE };
+        self.text(&app.name, PROFILE_X, y, 13.0, Weight::Regular, color, 270.0);
+    }
+
+    /// A round mark that is filled when something is chosen.
+    fn tick(&mut self, x: f32, y: f32, on: bool, action: Action) {
+        let k = self.press(action);
+        if on {
+            self.circle(x, y, 9.0 * k, GREEN, 1.0);
+            self.line((x - 3.8, y + 0.2), (x - 1.0, y + 3.0), 1.9, WHITE);
+            self.line((x - 1.0, y + 3.0), (x + 4.0, y - 3.2), 1.9, WHITE);
+        } else {
+            let (r, color) = (8.3 * k, self.lit(GREY, action));
+            self.outline(x - r, y - r, r * 2.0, r * 2.0, r, 1.4, color);
+        }
     }
 
     fn profile(&mut self, i: usize) {
@@ -2142,16 +2437,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         };
         let action = Action::Connect(i);
         self.highlight(PROFILE_H, action);
-        let (x, y) = (EDGE + 9.0, PROFILE_H / 2.0);
-        let k = self.press(action);
-        if profile.connected {
-            self.circle(x, y, 9.0 * k, GREEN, 1.0);
-            self.line((x - 3.8, y + 0.2), (x - 1.0, y + 3.0), 1.9, WHITE);
-            self.line((x - 1.0, y + 3.0), (x + 4.0, y - 3.2), 1.9, WHITE);
-        } else {
-            let (r, color) = (8.3 * k, self.lit(GREY, action));
-            self.outline(x - r, y - r, r * 2.0, r * 2.0, r, 1.4, color);
-        }
+        let y = PROFILE_H / 2.0;
+        self.tick(EDGE + 9.0, y, profile.connected, action);
         self.text(&profile.name, PROFILE_X, y, 13.0, Weight::Regular, WHITE, 120.0);
         let mut edge = OPEN_W - EDGE;
         if profile.added {
@@ -2181,6 +2468,10 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             Agent::Codex => "Codex asks once if you trust the island.",
         };
         let first = "Click a profile to connect it. A copy of its settings is kept.";
+        self.explain([first, second]);
+    }
+
+    fn explain(&mut self, [first, second]: [&str; 2]) {
         for (text, y) in [(first, 15.0), (second, 30.0)] {
             self.text(text, EDGE, y, 11.0, Weight::Regular, GREY, OPEN_W - EDGE * 2.0);
         }
@@ -2255,44 +2546,33 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.line((x, y - 6.4), (x, y - 0.6), 1.7, WHITE);
         let label = "Start with Windows";
         self.text(label, LABEL_X, middle, 13.0, Weight::Regular, WHITE, 200.0);
+        self.switch(middle, on, action);
+    }
+
+    /// At the end of a row.
+    fn switch(&mut self, middle: f32, on: bool, action: Action) {
         let (x, y) = (OPEN_W - EDGE - 37.0, middle - 11.0);
         self.fill(x, y, 38.0, 22.0, 11.0, if on { GREEN } else { DIM });
         let knob = if on { x + 27.0 } else { x + 11.0 };
         self.circle(knob, middle, 9.0 * self.press(action), WHITE, 1.0);
     }
 
-    fn features(&mut self, features: Features) {
-        for (i, feature) in FEATURES.into_iter().enumerate() {
-            let (action, on) = (Action::Feature(feature), features.on(feature));
-            let r = feature_tile(i);
-            let shrink = (1.0 - self.press(action)) * 14.0;
-            let (x, y) = (r.x + shrink, r.y + shrink / 2.0);
-            let (w, h) = (r.w - shrink * 2.0, r.h - shrink);
-            self.fill(x, y, w, h, GROUP_R, TILE);
-            let light = if on { 0.07 } else { 0.0 } + 0.08 * self.glow(action);
-            self.tint(x, y, w, h, GROUP_R, WHITE, light);
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + 22.0);
-            let (ink, label) = if on { (WHITE, WHITE) } else { (GREY, GREY) };
-            let color = if on { feature_color(feature) } else { DIM };
-            self.fill(cx - 13.0, cy - 13.0, 26.0, 26.0, 13.0, color);
-            self.feature_icon(feature, cx, cy, ink);
-            self.aligned(
-                feature.label(),
-                cx,
-                r.y + 47.0,
-                11.5,
-                Weight::Regular,
-                label,
-                w - 8.0,
-                0.5,
-            );
-        }
-        let detail = match self.frame.pointer {
-            Some(Action::Feature(feature)) => feature.detail(),
-            _ => "Click to turn a part on or off",
-        };
-        let y = Row::Features.height() - 9.0;
-        self.aligned(detail, OPEN_W / 2.0, y, 11.5, Weight::Regular, GREY, 320.0, 0.5);
+    fn feature(&mut self, feature: Feature, on: bool) {
+        let action = Action::Feature(feature);
+        self.highlight(ROW_H, action);
+        let middle = ROW_H / 2.0;
+        let (x, y) = self.badge(middle, feature_color(feature));
+        self.feature_icon(feature, x, y, WHITE);
+        self.text(
+            feature.label(),
+            LABEL_X,
+            middle,
+            13.0,
+            Weight::Regular,
+            WHITE,
+            220.0,
+        );
+        self.switch(middle, on, action);
     }
 
     fn feature_icon(&mut self, feature: Feature, x: f32, y: f32, color: u32) {
@@ -2305,6 +2585,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             Feature::Shelf => self.tray(x, y, 0.95, color),
             Feature::Clipboard => self.clipboard_icon(x, y, 0.95, color),
             Feature::Meetings => self.calendar(x, y, 0.95, color),
+            Feature::Notes => self.note_icon(x, y, 0.95, color),
             Feature::Focus => self.timer(x, y, 0.95, color),
             Feature::Devices => self.source_icon(&Source::Power, x, y, 0.95, color),
             Feature::Assistants => self.spark(x, y, 0.95, color),
@@ -2316,6 +2597,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 self.line((x - 3.0, y + 2.0), (x + 3.0, y + 2.0), 1.4, color);
             }
             Feature::Levels => self.speaker(x, y, 100, false, color),
+            Feature::Notifications => self.bell(x, y, 0.95, color),
             Feature::Privacy => self.sensor(Sensor::Microphone, x, y, 0.95, color),
         }
     }
@@ -2444,6 +2726,9 @@ mod tests {
             tab: Tab::Look,
             assistant: None,
             added: 0,
+            lines: if page == Page::Notes { 2 } else { 0 },
+            plain: false,
+            apps: false,
             features: Features::default(),
         };
         Shape::Open {
@@ -2553,6 +2838,14 @@ mod tests {
         Shape::Open { alert, body }
     }
 
+    fn apps(items: usize) -> Shape {
+        let mut shape = settings(Tab::App);
+        if let Shape::Open { body: Some(body), .. } = &mut shape {
+            (body.apps, body.items) = (true, items);
+        }
+        shape
+    }
+
     fn frame(shape: Shape) -> Frame {
         Frame {
             shape,
@@ -2585,6 +2878,8 @@ mod tests {
             Shape::Notice,
             open(true, Page::Home, 0),
             open(true, Page::Clipboard, 5),
+            open(true, Page::Notes, 6),
+            open(true, Page::Notes, 0),
             open(false, Page::Shelf, 1),
             open(false, Page::Focus, 0),
             Shape::Level,
@@ -2595,6 +2890,8 @@ mod tests {
             settings(Tab::Claude),
             settings(Tab::App),
             profiles(PROFILE_ROWS),
+            apps(PROFILE_ROWS),
+            apps(0),
         ] {
             let (full, room) = (size(shape), margin(shape));
             // One pixel of slack around what the platform would allocate.
@@ -2666,6 +2963,8 @@ mod tests {
             settings(Tab::Claude),
             settings(Tab::App),
             profiles(PROFILE_ROWS),
+            apps(PROFILE_ROWS),
+            apps(0),
         ] {
             let (w, h) = size(shape);
             for (r, action) in targets(shape) {

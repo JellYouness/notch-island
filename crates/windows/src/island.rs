@@ -7,12 +7,13 @@ use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
-use crate::{claude, clipboard, drag, glass, levels, privacy, startup, thumbs};
+use crate::{claude, clipboard, drag, glass, levels, notices, privacy, startup, thumbs};
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::feature::{Feature, Features};
 use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
+use island_core::notes::Edit;
 use island_core::state::{Action, Effect, KEYS, Level, Page, Profile, Shape, State, Updates};
 use island_core::view::{
     ArtSpot, BACKDROP, Frame, Lines, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
@@ -90,7 +91,7 @@ const GLASS_MS: u32 = 1000;
 /// How soon a question leaves the island after it was answered elsewhere.
 const HOOKS_MS: u32 = 700;
 /// Large enough for the longest side of a backdrop at 200% scaling.
-const PICTURE_SIDE: u32 = 800;
+const PICTURE_SIDE: u32 = 1020;
 const UPDATE_MS: u32 = 24 * 60 * 60 * 1000;
 
 /// The keys for the volume, which follow the ones that answer.
@@ -265,6 +266,13 @@ struct Island {
     dimmer: Vec<HPOWERNOTIFY>,
     brightness: Option<u8>,
     privacy: Option<privacy::Watch>,
+    notices: Option<notices::Watch>,
+    /// The notifications are being read, and whether another one came meanwhile.
+    listening: Option<bool>,
+    /// Those that were on the island, by their number.
+    heard: Vec<u32>,
+    /// The first half of a letter that arrives in two parts.
+    half: Option<u16>,
     /// The person has not turned animation off in Windows.
     animate: bool,
     /// A menu, message or drag of our own is open, so the pointer may wander.
@@ -380,6 +388,8 @@ fn start(updated: bool) -> Result<()> {
         state.look = settings.look;
         state.has_picture = settings.picture.is_some();
         state.features = settings.features;
+        state.notes.all = settings.notes;
+        state.apps = settings.apps;
         let island = Island {
             root: hwnd,
             state,
@@ -394,6 +404,10 @@ fn start(updated: bool) -> Result<()> {
             dimmer: Vec::new(),
             brightness: None,
             privacy: None,
+            notices: None,
+            listening: None,
+            heard: Vec::new(),
+            half: None,
             animate: animations_on(),
             screens: screens::all(),
             chosen: settings.screens,
@@ -431,6 +445,7 @@ fn start(updated: bool) -> Result<()> {
                     if msg.message == WM_QUIT {
                         return Ok(());
                     }
+                    let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
                 // Returns when the screen has shown the previous frame.
@@ -445,6 +460,7 @@ fn start(updated: bool) -> Result<()> {
                     })
                 });
             } else if GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             } else {
                 break;
@@ -689,6 +705,16 @@ impl Island {
             Some(false) => self.privacy = None,
             None => {}
         }
+        match change(Feature::Notifications) {
+            Some(true) => {
+                self.notices = notices::Watch::new(hwnd);
+                self.listening = Some(false);
+                // Somebody who turns this on should know if Windows does not allow it.
+                notices::look(notify, true, before != Features::NONE);
+            }
+            Some(false) => self.notices = None,
+            None => {}
+        }
         if !now.on(Feature::Shelf) {
             self.pictured = (Vec::new(), 0.0);
         }
@@ -704,6 +730,75 @@ impl Island {
             watch.again(sensor);
         }
         self.state.set_sensors(watch.users(), now());
+    }
+
+    /// Reads the notifications, or once more after the reading that is under way.
+    fn listen(&mut self) {
+        match &mut self.listening {
+            Some(again) => *again = true,
+            None if self.notices.is_some() => {
+                self.listening = Some(false);
+                notices::look(Notify::new(self.root), false, false);
+            }
+            None => {}
+        }
+    }
+
+    fn hear(&mut self, all: Vec<notices::Heard>) -> Option<Later> {
+        let mut new = false;
+        let ids: Vec<u32> = all.iter().map(|h| h.id).collect();
+        for h in all {
+            new |= self.state.meet(&h.app, &h.name);
+            if h.fresh && !self.heard.contains(&h.id) {
+                self.state.notify(&h.app, &h.title, &h.text, h.icon, now());
+            }
+        }
+        self.heard = ids;
+        new.then(|| self.save()).flatten()
+    }
+
+    /// A letter or another key that Windows turned into one.
+    fn typed(&mut self, unit: u16) -> Option<Later> {
+        if !self.state.notes.writing {
+            return None;
+        }
+        let mut effect = None;
+        match unit {
+            8 => self.state.edit(Edit::Back),
+            // Ctrl and backspace.
+            0x7f => self.state.edit(Edit::BackWord),
+            // SAFETY: plain call.
+            13 if self.state.notes.plain && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
+                self.state.write("\n");
+            }
+            13 => effect = self.state.keep_note(),
+            27 => self.state.notes.cancel(),
+            // Ctrl and V.
+            0x16 => {
+                if let Ok(Some(text)) = clipboard::read(self.pane.hwnd, true) {
+                    self.state.write(&text);
+                }
+            }
+            0..32 => {}
+            0xd800..0xdc00 => self.half = Some(unit),
+            _ => {
+                let units = self.half.take().into_iter().chain([unit]);
+                let text: String = char::decode_utf16(units).flatten().collect();
+                self.state.write(&text);
+            }
+        }
+        self.update();
+        effect.and_then(|_| self.save())
+    }
+
+    /// The person clicked somewhere else. What they wrote is kept.
+    fn stop_writing(&mut self) -> Option<Later> {
+        if !self.state.notes.writing {
+            return None;
+        }
+        let effect = self.state.stop_writing();
+        self.update();
+        effect.and_then(|_| self.save())
     }
 
     /// Holds the keys that do something now, and gives back the others. A key that we
@@ -749,7 +844,10 @@ impl Island {
         }
         self.keep_answered(&effect);
         self.update();
-        effect.map(Later::Do)
+        match effect? {
+            Effect::Save => self.save(),
+            effect => Some(Later::Do(effect)),
+        }
     }
 
     /// The hook gets its answer, so it must not be sent away.
@@ -1345,6 +1443,8 @@ impl Island {
             screens: self.chosen.clone(),
             profiles: self.profiles.clone(),
             features: self.state.features,
+            notes: self.state.notes.all.clone(),
+            apps: self.state.apps.clone(),
         };
         let error = settings.save().err()?;
         Some(Later::Message(format!(
@@ -1376,7 +1476,7 @@ impl Island {
                 let inside = self.pointer_inside();
                 if inside && self.pane.hover_pending {
                     self.set_hovered(true);
-                } else if !inside {
+                } else if !inside && !self.state.notes.writing {
                     self.set_hovered(false);
                 }
             }
@@ -1415,6 +1515,7 @@ impl Island {
 
     fn ui_event(&mut self, event: UiEvent) -> Option<Later> {
         let mut later = None;
+        let mut again = false;
         // Something that was still on its way when its feature went off.
         let needs = match &event {
             UiEvent::Track(_) | UiEvent::Art(_) => Some(Feature::Music),
@@ -1423,6 +1524,10 @@ impl Island {
             | UiEvent::DeviceLow { .. } => Some(Feature::Devices),
             UiEvent::Meetings { .. } => Some(Feature::Meetings),
             UiEvent::Thumb { .. } => Some(Feature::Shelf),
+            UiEvent::Heard { .. } => {
+                again = self.listening.take() == Some(true);
+                Some(Feature::Notifications)
+            }
             _ => None,
         };
         if needs.is_some_and(|f| !self.state.features.on(f)) {
@@ -1480,6 +1585,20 @@ impl Island {
                 }
                 return None;
             }
+            UiEvent::Heard { result: Ok(all), .. } => {
+                later = self.hear(all);
+                if again {
+                    self.listen();
+                }
+            }
+            UiEvent::Heard { asked: true, .. } => {
+                later = Some(Later::Message(
+                    "Windows does not let Jazeera Notch read notifications.\n\nYou can allow it in Windows' \
+                     Settings, under Privacy & security, Notifications."
+                        .into(),
+                ));
+            }
+            UiEvent::Heard { .. } => {}
             UiEvent::Art(art) => self.state.set_art(art),
             UiEvent::DeviceConnected { name, battery } => self.state.device_connected(&name, battery, now()),
             UiEvent::DeviceDisconnected { name } => self.state.device_disconnected(&name, now()),
@@ -1864,6 +1983,25 @@ fn connect(agent: Agent, file: &Path, add: bool) -> Option<Later> {
     )))
 }
 
+/// Takes the keyboard when somebody begins to write, and gives it back afterwards.
+fn move_keyboard(hwnd: HWND) {
+    thread_local! {
+        static BEFORE: Cell<isize> = const { Cell::new(0) };
+    }
+    let writing = at(hwnd, |i| i.state.notes.writing) == Some(true);
+    // SAFETY: plain calls. They send messages to our window, so it is not borrowed now.
+    unsafe {
+        let front = GetForegroundWindow();
+        if writing && front != hwnd {
+            BEFORE.set(front.0 as isize);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+        } else if !writing && front == hwnd {
+            let _ = SetForegroundWindow(HWND(BEFORE.get() as *mut _));
+        }
+    }
+}
+
 fn point(l: LPARAM) -> POINT {
     POINT {
         x: (l.0 & 0xffff) as i16 as i32,
@@ -1892,7 +2030,35 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             unsafe {
                 let _ = ReleaseCapture();
             }
+            move_keyboard(hwnd);
             later
+        }
+        WM_CHAR => {
+            let later = at(hwnd, |i| i.typed(wp.0 as u16)).flatten();
+            move_keyboard(hwnd);
+            later
+        }
+        WM_KEYDOWN => {
+            let edit = match VIRTUAL_KEY(wp.0 as u16) {
+                VK_LEFT => Some(Edit::Left),
+                VK_RIGHT => Some(Edit::Right),
+                VK_HOME => Some(Edit::Home),
+                VK_END => Some(Edit::End),
+                VK_DELETE => Some(Edit::Delete),
+                _ => None,
+            };
+            if let Some(edit) = edit {
+                at(hwnd, |i| {
+                    i.state.edit(edit);
+                    i.update();
+                });
+            }
+            None
+        }
+        WM_KILLFOCUS => at(hwnd, Island::stop_writing).flatten(),
+        notices::WM_NOTICE => {
+            at(hwnd, Island::listen);
+            None
         }
         WM_RBUTTONUP => Some(Later::Menu),
         WM_MOUSEWHEEL => {
@@ -1930,7 +2096,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             None
         }
-        WM_HOTKEY => at(hwnd, |i| i.key_pressed(wp.0)).flatten(),
+        WM_HOTKEY => {
+            let later = at(hwnd, |i| i.key_pressed(wp.0)).flatten();
+            move_keyboard(hwnd);
+            later
+        }
         privacy::WM_SENSOR => {
             at(hwnd, |i| {
                 i.look_at_sensors(Some(wp.0));

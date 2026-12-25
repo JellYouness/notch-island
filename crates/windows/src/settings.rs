@@ -4,6 +4,8 @@
 
 use island_core::feature::Features;
 use island_core::look::Look;
+use island_core::notes::Note;
+use island_core::state::App;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -22,6 +24,9 @@ pub struct Settings {
     /// Settings files of Claude Code and Codex that the person pointed to.
     pub profiles: Vec<String>,
     pub features: Features,
+    pub notes: Vec<Note>,
+    /// The apps that have sent notifications.
+    pub apps: Vec<App>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -55,6 +60,20 @@ impl Settings {
             let all = v.as_array().into_iter().flatten();
             all.filter_map(|p| p.as_str().map(String::from)).collect()
         };
+        let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        let note = |v: Value| {
+            Some(Note {
+                text: v["text"].as_str()?.into(),
+                done: v["done"].as_bool(),
+            })
+        };
+        let app = |v: Value| {
+            Some(App {
+                id: v["id"].as_str()?.into(),
+                name: v["name"].as_str()?.into(),
+                muted: v["off"].as_bool()?,
+            })
+        };
         // Up to 0.4 there was only one.
         let one = v["screen"].as_str().map(String::from);
         Self {
@@ -65,12 +84,16 @@ impl Settings {
             screens: strings(&v["screens"]).into_iter().chain(one).collect(),
             profiles: strings(&v["profiles"]),
             features: Features::decode(&strings(&v["off"])),
+            notes: list(&v["notes"]).into_iter().filter_map(note).collect(),
+            apps: list(&v["apps"]).into_iter().filter_map(app).collect(),
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = path().ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
         let calendar = self.calendar.as_deref().and_then(encrypt);
+        let note = |n: &Note| json!({ "text": n.text, "done": n.done });
+        let app = |a: &App| json!({ "id": a.id, "name": a.name, "off": a.muted });
         let v = json!({
             "shelf": self.shelf,
             "calendar": calendar,
@@ -79,6 +102,8 @@ impl Settings {
             "screens": self.screens,
             "profiles": self.profiles,
             "off": self.features.encode(),
+            "notes": self.notes.iter().map(note).collect::<Vec<_>>(),
+            "apps": self.apps.iter().map(app).collect::<Vec<_>>(),
         });
         write_file(&path, &format!("{v:#}\n"))
     }

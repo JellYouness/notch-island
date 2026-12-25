@@ -11,6 +11,7 @@ use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::feature::Feature;
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
+use island_core::notes::Edit;
 use island_core::state::{Action, Level, Media, Page, Profile, Shape, State, Tab, Track, Updates};
 use island_core::view::{
     BACKDROP, Frame, Lines, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
@@ -151,7 +152,7 @@ fn main() -> std::io::Result<()> {
 const SCALE: f32 = 1.5;
 const MINUTE: u64 = 60_000;
 const NOW: u64 = 1_000 * MINUTE;
-const CELL: (usize, usize) = (610, 560);
+const CELL: (usize, usize) = (610, 790);
 
 fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
     let features = match shape {
@@ -351,9 +352,71 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 41] {
+fn scenes() -> [Scene; 47] {
     use serde_json::json;
     [
+        |s| {
+            open(s, Page::Notes);
+            for (text, done) in [
+                ("Call the bank", true),
+                ("Book the train", false),
+                ("Send the invoice to Sara", false),
+            ] {
+                s.act(Action::Write, NOW);
+                s.write(text);
+                s.keep_note();
+                if done {
+                    s.act(Action::NoteOpen(0), NOW);
+                }
+            }
+            s.act(Action::Write, NOW);
+            s.write("Buy milk");
+            Some(Action::NoteOpen(1))
+        },
+        |s| {
+            open(s, Page::Notes);
+            s.act(Action::PlainNotes(true), NOW);
+            for text in ["Wifi at the office: ask Karim", "Ideas for the shop\n- stickers"] {
+                s.act(Action::Write, NOW);
+                s.write(text);
+                s.keep_note();
+            }
+            s.act(Action::Write, NOW);
+            s.write("The meeting went well. They want the first version in March, and a price before the end of this week.\nAsk Lina about the photos");
+            (0..7).for_each(|_| s.edit(Edit::Left));
+            Some(Action::NoteRemove(0))
+        },
+        |s| {
+            open(s, Page::Notes);
+            None
+        },
+        |s| {
+            s.meet("wa", "WhatsApp");
+            s.notify(
+                "wa",
+                "Sara",
+                "Are you coming tonight? We start at eight.",
+                None,
+                NOW,
+            );
+            None
+        },
+        |s| {
+            s.meet("mail", "Mail");
+            let icon = s.art.take();
+            s.notify("mail", "Karim", "The contract is signed", icon, NOW);
+            None
+        },
+        |s| {
+            open(s, Page::Settings);
+            for name in ["Teams", "Outlook", "WhatsApp", "Slack"] {
+                s.meet(name, name);
+            }
+            s.act(Action::Tab(Tab::App), NOW);
+            s.act(Action::Apps(true), NOW);
+            s.act(Action::App(1), NOW);
+            Some(Action::App(2))
+        },
         |s| {
             open(s, Page::Settings);
             s.act(Action::Tab(Tab::Features), NOW);
