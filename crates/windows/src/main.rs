@@ -9,6 +9,8 @@ mod clipboard;
 #[cfg(windows)]
 mod drag;
 #[cfg(windows)]
+mod glass;
+#[cfg(windows)]
 mod island;
 #[cfg(windows)]
 mod settings;
@@ -19,11 +21,13 @@ mod system;
 #[cfg(windows)]
 mod text;
 #[cfg(windows)]
+mod thumbs;
+#[cfg(windows)]
 mod update;
 #[cfg(windows)]
 mod web;
 
-/// The same program has several jobs. Hooks, calendar downloads and updates run as separate,
+/// The same program has several jobs. Hooks, calendar downloads, file pictures and updates run as separate,
 /// short-lived processes so that what they need never stays in the island's memory.
 #[cfg(windows)]
 fn main() {
@@ -31,6 +35,8 @@ fn main() {
     match args.first().map(String::as_str) {
         Some(island_core::claude::HOOK_ARG) => claude::run_hook(),
         Some(calendar::ARG) => std::process::exit(calendar::run()),
+        Some(thumbs::ARG) => thumbs::run(args.get(1).map(String::as_str)),
+        Some(thumbs::PICK_ARG) => std::process::exit(thumbs::pick()),
         Some(update::ARG) => std::process::exit(update::run(args.get(1).map(String::as_str))),
         first => island::run(first == Some(update::UPDATED_ARG)),
     }

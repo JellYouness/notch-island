@@ -42,6 +42,27 @@ pub struct Image {
     pub px: Vec<u32>,
 }
 
+impl Image {
+    /// Takes pixels as a system's file browser hands them out. Pictures without
+    /// transparency often come with an alpha of zero throughout.
+    pub fn from_shell(w: usize, h: usize, mut px: Vec<u32>) -> Self {
+        if px.iter().all(|p| p >> 24 == 0) {
+            px.iter_mut().for_each(|p| *p |= 0xff00_0000);
+        }
+        for p in &mut px {
+            // More colour than alpha would overflow when it is blended.
+            let a = *p >> 24;
+            let limit = |s: u32| (*p >> s & 255).min(a) << s;
+            *p = a << 24 | limit(16) | limit(8) | limit(0);
+        }
+        Self { w, h, px }
+    }
+
+    pub fn opaque(&self) -> bool {
+        self.px.iter().all(|p| p >> 24 == 255)
+    }
+}
+
 /// How much of each pixel a piece of text covers.
 #[derive(Default)]
 pub struct Mask {
@@ -112,9 +133,10 @@ fn segment_distance(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
 }
 
 /// The island's outline: flat against the top of the screen, which it flows into
-/// with a small inward curve on both sides.
+/// with a small inward curve on both sides. Or, floating, round all the way.
 #[derive(Clone, Copy)]
 pub struct Panel {
+    pub floating: bool,
     pub body: Rect,
     pub radius: f32,
     pub flare: f32,
@@ -123,6 +145,9 @@ pub struct Panel {
 impl Panel {
     fn distance(&self, x: f32, y: f32) -> f32 {
         let b = self.body;
+        if self.floating {
+            return rounded_distance(b, self.radius, x, y);
+        }
         // The body reaches above the screen, so its top corners never show.
         let up = b.h + self.radius * 3.0;
         let body = rounded_distance(Rect::new(b.x, b.y - up, b.w, b.h + up), self.radius, x, y);
@@ -281,9 +306,8 @@ impl Canvas<'_> {
         }
     }
 
-    /// Adds a layer's colours, scaled about the middle of the top edge. Both have
-    /// black backgrounds, so two layers whose shares add up to one cross over
-    /// without the parts they have in common ever dimming.
+    /// Adds a layer, scaled about the middle of the top edge. Two layers whose shares
+    /// add up to one cross over without the parts they have in common ever dimming.
     pub fn add_layer(&mut self, layer: &Image, zoom: f32, share: f32) {
         let share = byte(share);
         if share == 0 || layer.w == 0 {
@@ -321,19 +345,21 @@ impl Canvas<'_> {
                         mix(mix(four[0], four[1], fx), mix(four[2], four[3], fx), fy)
                     }
                 };
-                if c & 0x00ff_ffff != 0 {
+                if c != 0 {
                     let out = &mut self.px[y * self.w + x];
-                    *out = add(*out, mul(c, share)) | 0xff00_0000;
+                    *out = add(*out, mul(c, share));
                 }
             }
         }
     }
 
-    /// Cuts the canvas to the panel, adds a hairline so that the edge reads on
-    /// dark windows, and a soft shadow for light ones. `lift` is 0 to 1.
-    pub fn cut(&mut self, p: Panel, scale: f32, lift: f32) {
+    /// Puts the ground behind what is drawn, cuts both to the panel, and adds a
+    /// hairline so that the edge reads on dark windows, and a soft shadow for light
+    /// ones. `lift`, for the shadow, and `line` are 0 to 1.
+    pub fn cut(&mut self, p: Panel, ground: &Ground, scale: f32, lift: f32, line: f32) {
         let reach = SHADOW * scale;
         let drop = 5.0 * scale;
+        let (left, right, bottom) = (p.body.x, p.body.x + p.body.w, p.body.y + p.body.h);
         let below = Panel {
             body: Rect {
                 y: p.body.y + drop,
@@ -343,38 +369,48 @@ impl Canvas<'_> {
             ..p
         };
         let calm = p.radius * 1.3 + 2.0;
+        // Where the sides are straight, and where a row can be inside at all.
+        let straight = if p.floating {
+            p.body.y + calm..bottom - calm
+        } else {
+            p.flare..bottom - calm
+        };
+        let inner = if p.floating { p.body.y + 3.0 } else { 0.0 }..bottom - 3.0;
         for y in 0..self.h {
             let fy = y as f32 + 0.5;
-            // Beside the corners the edge zone is wide, above them it is thin.
-            let zone = if fy > p.flare && fy < p.body.h - calm {
-                3.0
-            } else {
-                calm
-            };
-            let deep = if fy < p.body.h - 3.0 {
-                p.body.x + zone..p.body.x + p.body.w - zone
+            // Beside the corners the edge zone is wide, elsewhere it is thin.
+            let zone = if straight.contains(&fy) { 3.0 } else { calm };
+            let deep = if inner.contains(&fy) {
+                left + zone..right - zone
             } else {
                 0.0..0.0
             };
+            let row = ground.row(fy, &p.body);
             for x in 0..self.w {
                 let fx = x as f32 + 0.5;
+                let out = &mut self.px[y * self.w + x];
+                let fill = |c: u32| match c >> 24 {
+                    255 => c,
+                    a => c + mul(row.at(fx), 255 - a),
+                };
                 if deep.contains(&fx) {
+                    *out = fill(*out);
                     continue;
                 }
-                if fx < p.body.x - p.flare - reach
-                    || fx > p.body.x + p.body.w + p.flare + reach
-                    || fy > p.body.h + drop + reach
-                {
-                    self.px[y * self.w + x] = 0;
+                if fx < left - p.flare - reach || fx > right + p.flare + reach || fy > bottom + drop + reach {
+                    *out = 0;
                     continue;
                 }
                 let d = p.distance(fx, fy);
-                let out = &mut self.px[y * self.w + x];
                 if d < -2.0 {
+                    *out = fill(*out);
                     continue;
                 }
-                let line = 0.13 * lift * coverage((d + 0.5).abs() - 0.5);
-                let inside = mul(add(*out, mul(0x00ff_ffff, byte(line))), byte(coverage(d)));
+                let mut inside = 0;
+                if d < 0.5 {
+                    let line = line * coverage((d + 0.5).abs() - 0.5);
+                    inside = mul(add(fill(*out), mul(0x00ff_ffff, byte(line))), byte(coverage(d)));
+                }
                 let far = (1.0 - below.distance(fx, fy).max(0.0) / reach).clamp(0.0, 1.0);
                 let shade = byte(0.28 * lift * far * far) << 24;
                 *out = inside + mul(shade, 255 - (inside >> 24));
@@ -383,10 +419,149 @@ impl Canvas<'_> {
     }
 }
 
+/// What the island is made of: a colour that may change toward the bottom, or a
+/// picture stretched over a part of the canvas.
+pub struct Ground<'a> {
+    pub top: u32,
+    pub bottom: u32,
+    pub image: Option<(&'a Image, Rect)>,
+}
+
+/// One row of the ground.
+struct GroundRow<'a> {
+    color: u32,
+    image: Option<ImageRow<'a>>,
+}
+
+/// The two rows of a picture that a row of the canvas lies between.
+struct ImageRow<'a> {
+    a: &'a [u32],
+    b: &'a [u32],
+    /// The share of the second.
+    down: u32,
+    left: f32,
+    /// Picture pixels to a canvas pixel.
+    scale: f32,
+}
+
+impl Ground<'_> {
+    fn row(&self, y: f32, body: &Rect) -> GroundRow<'_> {
+        let t = byte((y - body.y) / body.h);
+        let image = self.image.filter(|(i, _)| i.w > 0 && i.h > 0).map(|(image, r)| {
+            let at = ((y - r.y) / r.h * image.h as f32 - 0.5).clamp(0.0, image.h as f32 - 1.0);
+            let first = at as usize;
+            let second = (first + 1).min(image.h - 1);
+            let row = |i: usize| &image.px[i * image.w..][..image.w];
+            ImageRow {
+                a: row(first),
+                b: row(second),
+                down: byte(at.fract()),
+                left: r.x,
+                scale: image.w as f32 / r.w,
+            }
+        });
+        GroundRow {
+            color: mix(self.top, self.bottom, t),
+            image,
+        }
+    }
+}
+
+impl GroundRow<'_> {
+    fn at(&self, x: f32) -> u32 {
+        let Some(ImageRow {
+            a,
+            b,
+            down,
+            left,
+            scale,
+        }) = &self.image
+        else {
+            return self.color;
+        };
+        let at = ((x - left) * scale - 0.5).clamp(0.0, a.len() as f32 - 1.0);
+        let first = at as usize;
+        let second = (first + 1).min(a.len() - 1);
+        let along = byte(at.fract());
+        mix(
+            mix(a[first], a[second], along),
+            mix(b[first], b[second], along),
+            *down,
+        )
+    }
+}
+
+/// From `a` to `b` as `t` goes from 0 to 255.
+fn mix(a: u32, b: u32, t: u32) -> u32 {
+    if a == b {
+        a
+    } else {
+        add(mul(a, 255 - t), mul(b, t))
+    }
+}
+
 /// How far the shadow reaches, in logical units.
 pub const SHADOW: f32 = 18.0;
 
 impl Image {
+    /// The average of each block of `n` by `n` pixels, for blurring cheaply.
+    pub fn shrink(&self, n: usize) -> Self {
+        let n = n.max(1);
+        let (w, h) = (self.w / n, self.h / n);
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0u32; 3];
+                for row in self.px[y * n * self.w..].chunks(self.w).take(n) {
+                    for p in &row[x * n..][..n] {
+                        sum[0] += p >> 16 & 255;
+                        sum[1] += p >> 8 & 255;
+                        sum[2] += p & 255;
+                    }
+                }
+                let c = sum.map(|v| v / (n * n) as u32);
+                px.push(0xff00_0000 | c[0] << 16 | c[1] << 8 | c[2]);
+            }
+        }
+        Self { w, h, px }
+    }
+
+    /// The middle of the picture, cut to the proportions of `size`.
+    pub fn covering(&self, size: (f32, f32)) -> Self {
+        let scale = (self.w as f32 / size.0).min(self.h as f32 / size.1);
+        let (w, h) = ((size.0 * scale) as usize, (size.1 * scale) as usize);
+        let (x, y) = ((self.w - w) / 2, (self.h - h) / 2);
+        let rows = (y..y + h).flat_map(|row| &self.px[row * self.w + x..][..w]);
+        Self {
+            w,
+            h,
+            px: rows.copied().collect(),
+        }
+    }
+
+    /// The picture with `n` more pixels on every side, repeating its edge.
+    pub fn padded(&self, n: usize) -> Self {
+        if self.px.is_empty() {
+            return Self::default();
+        }
+        let (w, h) = (self.w + n * 2, self.h + n * 2);
+        let inner = |v: usize, size: usize| v.saturating_sub(n).min(size - 1);
+        let at = |i: usize| self.px[inner(i / w, self.h) * self.w + inner(i % w, self.w)];
+        let px = (0..w * h).map(at).collect();
+        Self { w, h, px }
+    }
+
+    /// The picture without `n` pixels on every side.
+    pub fn inset(&self, n: usize) -> Self {
+        let (w, h) = (self.w.saturating_sub(n * 2), self.h.saturating_sub(n * 2));
+        let px = (0..w * h).map(|i| self.px[(i / w + n) * self.w + i % w + n]);
+        Self {
+            w,
+            h,
+            px: px.collect(),
+        }
+    }
+
     /// Averages every pixel with its neighbours up to `r` away, in both directions.
     pub fn blur(&mut self, r: usize) {
         if r == 0 || self.w == 0 {
@@ -395,7 +570,7 @@ impl Image {
         let (w, h) = (self.w, self.h);
         let mut line = Vec::with_capacity(w);
         for row in self.px.chunks_exact_mut(w) {
-            // Much of the island is plain black.
+            // Much of a layer is empty.
             if row.iter().any(|p| *p != row[0]) {
                 line.clear();
                 line.extend_from_slice(row);
@@ -403,9 +578,9 @@ impl Image {
             }
         }
         // Down the columns, but a whole row at a time, which is how memory is read
-        // fastest. Red and blue share one sum, since neither can overflow the other.
+        // fastest. All four channels share one sum, since none can overflow the next.
         let share = 65536 / (2 * r as u32 + 1);
-        let split = |p: u32| (p & 0x00ff_00ff) as u64 | ((p & 0xff00) as u64) << 32;
+        let split = |p: u32| (p & 0x00ff_00ff) as u64 | ((p >> 8 & 0x00ff_00ff) as u64) << 32;
         let mut sums = vec![0u64; w];
         // The last r + 1 rows as they were before blurring.
         let mut past = vec![0u32; w * (r + 1)];
@@ -429,8 +604,8 @@ impl Image {
             let row = &mut self.px[y * w..][..w];
             slot.copy_from_slice(row);
             for (p, sum) in row.iter_mut().zip(&sums) {
-                let part = |v: u64| ((v as u32 & 0xffff) * share) >> 16;
-                *p = 0xff00_0000 | part(sum >> 16) << 16 | part(sum >> 40) << 8 | part(*sum);
+                let part = |v: u64| ((v as u32 & 0xffff) * share + 0x8000) >> 16;
+                *p = part(sum >> 48) << 24 | part(sum >> 16) << 16 | part(sum >> 32) << 8 | part(*sum);
             }
         }
     }
@@ -462,23 +637,23 @@ impl Image {
 
 fn blur_row(out: &mut [u32], row: &[u32], r: usize) {
     let share = 65536 / (2 * r as u32 + 1);
-    let split = |p: u32| [(p >> 16) & 255, (p >> 8) & 255, p & 255];
-    let mut sum = [0u32; 3];
+    let split = |p: u32| [p >> 24, (p >> 16) & 255, (p >> 8) & 255, p & 255];
+    let mut sum = [0u32; 4];
     for p in &row[..r.min(row.len())] {
         let c = split(*p);
-        (0..3).for_each(|k| sum[k] += c[k]);
+        (0..4).for_each(|k| sum[k] += c[k]);
     }
     for (i, out) in out.iter_mut().enumerate() {
         if let Some(p) = row.get(i + r) {
             let c = split(*p);
-            (0..3).for_each(|k| sum[k] += c[k]);
+            (0..4).for_each(|k| sum[k] += c[k]);
         }
         if i > r {
             let c = split(row[i - r - 1]);
-            (0..3).for_each(|k| sum[k] -= c[k]);
+            (0..4).for_each(|k| sum[k] -= c[k]);
         }
-        let c = sum.map(|v| (v * share) >> 16);
-        *out = 0xff00_0000 | c[0] << 16 | c[1] << 8 | c[2];
+        let c = sum.map(|v| (v * share + 0x8000) >> 16);
+        *out = c[0] << 24 | c[1] << 16 | c[2] << 8 | c[3];
     }
 }
 
@@ -536,6 +711,7 @@ mod tests {
     #[test]
     fn the_panel_flares_at_the_top_and_rounds_at_the_bottom() {
         let p = Panel {
+            floating: false,
             body: Rect::new(20.0, 0.0, 60.0, 30.0),
             radius: 12.0,
             flare: 10.0,
@@ -548,6 +724,23 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_averages_and_padding_comes_off_again() {
+        let img = Image {
+            w: 5,
+            h: 4,
+            px: (0..20)
+                .map(|i| if i % 5 < 2 { 0xff00_0010 } else { 0xff20_0000 })
+                .collect(),
+        };
+        let small = img.shrink(2);
+        assert_eq!((small.w, small.h), (2, 2));
+        assert_eq!(small.px, [0xff00_0010, 0xff20_0000, 0xff00_0010, 0xff20_0000]);
+        let wide = small.padded(3);
+        assert_eq!((wide.w, wide.px[0], wide.px[7]), (8, small.px[0], small.px[1]));
+        assert_eq!(wide.inset(3).px, small.px);
+    }
+
+    #[test]
     fn blurring_keeps_flat_areas() {
         let mut img = Image {
             w: 40,
@@ -556,7 +749,7 @@ mod tests {
         };
         img.px[20 * 40 + 20] = 0xffff_ffff;
         img.blur(2);
-        assert_eq!(img.px[0], 0xff00_0000);
+        assert_eq!(img.px[5 * 40 + 5], 0xff00_0000);
         for at in [20 * 40 + 20, 18 * 40 + 18, 22 * 40 + 22] {
             let c = img.px[at];
             assert!(

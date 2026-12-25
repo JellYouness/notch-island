@@ -9,8 +9,10 @@ Native Rust with no browser engine inside.
 Start `notch-island.exe`. A thin handle appears at the top middle of the main screen. It moves only as much
 as Windows' own "Animation effects" setting allows.
 
-- **Point at it** to open it. The four icons are home, shelf, clipboard and focus timer.
-- **Shelf:** drop files on the handle, click one to open it, or drag it out. Files are never moved.
+- **Point at it** to open it. The icons are home, shelf, clipboard, focus timer and
+  settings.
+- **Shelf:** drop files on the handle. They show the same previews and icons as in Explorer. Click one to open it,
+  or drag it out. Files are never moved.
 - **Clipboard:** click a line to copy it again. History holds text only, lives in memory and is gone after
   quitting. Copies that password managers mark as private are skipped.
 - **Meetings:** copy your calendar's private iCal link, right-click the island, then choose
@@ -18,6 +20,9 @@ as Windows' own "Animation effects" setting allows.
 - **Claude Code:** right-click the island, then "Connect Claude Code...". This adds hooks to Claude Code's
   `settings.json` and keeps a copy of the original beside it. It covers sessions on this PC, not cloud sessions.
   Connect again if you move the program.
+- **Settings:** three kinds of glass, plain colours or your own picture; notch or floating; left, middle or right;
+  whether music shows while closed; whether Claude and meetings open a card or only show an icon. Glass copies the
+  part of the screen behind the island once a second while something is on show. The copy never leaves memory.
 - **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when
   there is one. Right-click it to update, or to check yourself. It downloads the new version, checks it against
   the published SHA-256, swaps the file and restarts. The check only reads a public file.

@@ -1,7 +1,8 @@
-//! What survives a restart: the paths on the shelf and the calendar link.
+//! What survives a restart: the paths on the shelf, the look and the calendar link.
 //! The link gives read access to the calendar, so it is stored encrypted for
 //! this Windows account. Clipboard history is never written to disk.
 
+use island_core::look::Look;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -12,6 +13,9 @@ use windows::core::PCWSTR;
 pub struct Settings {
     pub shelf: Vec<String>,
     pub calendar: Option<String>,
+    pub look: Look,
+    /// The picture behind the island, for the style that shows one.
+    pub picture: Option<String>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -45,13 +49,20 @@ impl Settings {
         Self {
             shelf: shelf.filter_map(|p| p.as_str().map(String::from)).collect(),
             calendar: v["calendar"].as_str().and_then(decrypt),
+            look: Look::decode(v["look"].as_str().unwrap_or_default()),
+            picture: v["picture"].as_str().map(String::from),
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = path().ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
         let calendar = self.calendar.as_deref().and_then(encrypt);
-        let v = json!({"shelf": self.shelf, "calendar": calendar});
+        let v = json!({
+            "shelf": self.shelf,
+            "calendar": calendar,
+            "look": self.look.encode(),
+            "picture": self.picture,
+        });
         write_file(&path, &format!("{v:#}\n"))
     }
 }

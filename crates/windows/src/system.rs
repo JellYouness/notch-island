@@ -4,7 +4,7 @@
 use crate::update::Offer;
 use island_core::calendar::Meeting;
 use island_core::canvas::Image;
-use island_core::state::Track;
+use island_core::state::{Media, Track};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use windows::Devices::Enumeration::{
 };
 use windows::Foundation::{IReference, TypedEventHandler};
 use windows::Media::Control::*;
+use windows::Media::MediaPlaybackType;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
@@ -35,6 +36,16 @@ const LOW_BATTERY: u8 = 20;
 pub enum UiEvent {
     Track(Option<Track>),
     Art(Option<Image>),
+    /// The picture Explorer shows for a file.
+    Thumb {
+        path: String,
+        image: Image,
+    },
+    /// What is behind the island, or nothing if it could not be copied.
+    Glass(Option<Image>),
+    /// The picture the person chose to fill the island with, once by name and then drawn.
+    PictureChosen(String),
+    Picture(Image),
     DeviceConnected {
         name: String,
         battery: Option<u8>,
@@ -235,6 +246,7 @@ fn read_track(
     let controls = playback.Controls()?;
     let (duration, position, as_of) = read_timeline(session).unwrap_or_default();
     let track = Track {
+        media: read_media(session, &playback),
         title: properties.Title()?.to_string_lossy(),
         artist: properties.Artist()?.to_string_lossy(),
         playing: playback.PlaybackStatus()?
@@ -246,6 +258,21 @@ fn read_track(
         as_of,
     };
     Ok((track, properties))
+}
+
+/// Browsers call everything they play music, so their word does not count.
+fn read_media(session: &Session, playback: &GlobalSystemMediaTransportControlsSessionPlaybackInfo) -> Media {
+    const BROWSERS: [&str; 7] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"];
+    let app = session.SourceAppUserModelId().unwrap_or_default();
+    let app = app.to_string_lossy().to_ascii_lowercase();
+    let program = app.rsplit(['\\', '!']).next().unwrap_or_default();
+    let kind = playback.PlaybackType().and_then(|t| t.Value());
+    match kind {
+        _ if BROWSERS.iter().any(|b| program.starts_with(b)) => Media::Other,
+        Ok(MediaPlaybackType::Music) => Media::Song,
+        Ok(MediaPlaybackType::Video) => Media::Video,
+        _ => Media::Other,
+    }
 }
 
 /// Length, position and when that position was right, all in milliseconds.
