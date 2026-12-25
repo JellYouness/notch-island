@@ -20,6 +20,14 @@ pub enum Agent {
 }
 
 impl Agent {
+    /// The program that is connected.
+    pub fn product(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude",
@@ -356,6 +364,29 @@ pub fn hooks_beside(name: &str) -> Option<(Agent, String)> {
     }
 }
 
+/// What to call a profile, from the name of its folder: ".claude" is the default one
+/// and ".claude-work-be5f86" is "Work".
+pub fn profile_name(folder: &str) -> String {
+    let name = folder.trim_start_matches('.');
+    let own = ["claude", "codex"].iter().find_map(|a| name.strip_prefix(a));
+    let own = own.map_or(name, |n| n.trim_start_matches('-'));
+    if own.is_empty() {
+        return "Default".into();
+    }
+    // Some programs add a random ending.
+    let random = |s: &str| {
+        s.len() >= 5 && s.chars().all(|c| c.is_ascii_hexdigit()) && s.chars().any(|c| c.is_ascii_digit())
+    };
+    let own = match own.rsplit_once('-') {
+        Some((start, end)) if random(end) => start,
+        _ => own,
+    };
+    let own = own.replace(['-', '_'], " ");
+    let mut letters = own.chars();
+    let first = letters.next().map(|c| c.to_uppercase().to_string());
+    first.unwrap_or_default() + letters.as_str()
+}
+
 fn own_name() -> Option<String> {
     let path = std::env::current_exe().ok()?;
     Some(path.file_name()?.to_str()?.to_ascii_lowercase())
@@ -571,6 +602,21 @@ mod tests {
         assert_eq!(of("Settings.json"), Some((false, "settings.json".into())));
         assert_eq!(of("config.toml"), Some((true, "hooks.json".into())));
         assert_eq!(of("package.json"), None);
+    }
+
+    #[test]
+    fn profiles_get_readable_names() {
+        for (folder, name) in [
+            (".claude", "Default"),
+            (".codex", "Default"),
+            (".claude-work-be5f86", "Work"),
+            (".claude-side_project", "Side project"),
+            (".claude-decade", "Decade"),
+            (".claude-be5f86", "Be5f86"),
+            ("goodprint", "Goodprint"),
+        ] {
+            assert_eq!(profile_name(folder), name);
+        }
     }
 
     #[test]

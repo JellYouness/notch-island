@@ -12,7 +12,7 @@ use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Effect, Page, Shape, State, Updates};
+use island_core::state::{Action, Effect, Page, Profile, Shape, State, Updates};
 use island_core::view::{
     ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
     tab_bar, targets, wave_spot,
@@ -1267,12 +1267,23 @@ impl Island {
                 if !self.profiles.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
                     self.profiles.push(name.clone());
                 }
-                self.find_connections();
-                self.update();
-                let failed = self.save();
                 // It was chosen to be connected.
-                let connect = || Later::Do(Effect::Connect(agent, name));
-                return failed.or_else(|| (!claude::connected(&file)).then(connect));
+                let result = claude::change(&file, agent, true);
+                self.find_connections();
+                let is_it = |p: &&Profile| p.file.eq_ignore_ascii_case(&name);
+                match (&result, self.state.links.profiles.iter().find(is_it)) {
+                    (Ok(()), Some(profile)) => {
+                        let profile = profile.name.clone();
+                        self.state.connected(agent, &profile, now());
+                    }
+                    (Err(error), _) => {
+                        later = Some(Later::Message(format!(
+                            "This file was left as it was:\n\n{name}\n\n{error}"
+                        )));
+                    }
+                    _ => {}
+                }
+                later = self.save().or(later);
             }
             UiEvent::Picture(mut image) => {
                 if self.state.look.style == Style::Picture {
@@ -1438,7 +1449,19 @@ fn run_later(hwnd: HWND, later: Later) {
     match later {
         Later::Do(Effect::Connect(agent, file)) => {
             let file = Path::new(&file);
-            next = connect(hwnd, agent, file, !claude::connected(file));
+            next = connect(agent, file, !claude::connected(file));
+        }
+        Later::Do(Effect::ForgetProfile(agent, file)) => {
+            next = connect(agent, Path::new(&file), false);
+            if next.is_none() {
+                next = with(|i| {
+                    i.profiles.retain(|p| !p.eq_ignore_ascii_case(&file));
+                    i.find_connections();
+                    i.update();
+                    i.save()
+                })
+                .flatten();
+            }
         }
         Later::Do(Effect::Calendar) => next = switch_calendar(hwnd),
         Later::Do(effect) => do_effect(hwnd, effect),
@@ -1521,7 +1544,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             thumbs::choose_picture(Notify::new(root()));
         }
         // Handled before it gets here.
-        Effect::Connect(..) | Effect::Calendar => {}
+        Effect::Connect(..) | Effect::ForgetProfile(..) | Effect::Calendar => {}
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save => {}
     }
 }
@@ -1633,38 +1656,19 @@ fn switch_calendar(hwnd: HWND) -> Option<Later> {
     sure.then(|| with(|i| i.set_calendar(None)).flatten()).flatten()
 }
 
-fn connect(hwnd: HWND, agent: Agent, file: &Path, add: bool) -> Option<Later> {
-    let (name, after) = match agent {
-        Agent::Claude => (
-            "Claude Code",
-            "Claude's own prompt still appears too. Sessions that are already open may need a restart.",
-        ),
-        Agent::Codex => (
-            "Codex",
-            "Codex asks once whether you trust the new hooks, the next time it starts. When you are looking at \
-             Codex, it asks there as before.",
-        ),
-    };
-    let question = format!(
-        "This adds Jazeera Notch to the hooks of {name}. You can then allow or deny what it wants to do and \
-         answer its questions from the island. It changes this file and keeps a copy of it:\n\n{}\n\n\
-         {after}",
-        file.display()
-    );
-    if add && !confirm(hwnd, &question) {
-        return None;
-    }
+/// Connects or disconnects a profile. The settings show the result, so there is only
+/// something to say if it did not work.
+fn connect(agent: Agent, file: &Path, add: bool) -> Option<Later> {
     let result = claude::change(file, agent, add);
     with(|i| {
         i.find_connections();
         i.update();
     });
-    let text = match (result, add) {
-        (Err(e), _) => format!("This file was left as it was:\n\n{}: {e}", file.display()),
-        (Ok(()), true) => format!("{name} is connected."),
-        (Ok(()), false) => format!("{name} is disconnected."),
-    };
-    Some(Later::Message(text))
+    let error = result.err()?;
+    Some(Later::Message(format!(
+        "This file was left as it was:\n\n{}\n\n{error}",
+        file.display()
+    )))
 }
 
 fn point(l: LPARAM) -> POINT {
