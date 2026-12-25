@@ -5,6 +5,8 @@ the next meeting, battery and Bluetooth alerts, a focus timer, notes and things 
 you choose, volume and brightness, a sign while the microphone or camera is in use, and cards to answer Claude Code and Codex.
 Native Rust with no browser engine inside.
 
+The icon is `crates/windows/jazeera-notch.ico`.
+
 ## Use
 
 Start `jazeera-notch.exe`. A copy from before the new name keeps its file name, `notch-island.exe`, and still
