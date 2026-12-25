@@ -83,6 +83,14 @@ impl Rasterize for Gdi {
     }
 
     fn line(&mut self, text: &str, px: f32, weight: Weight, max_width: f32) -> Mask {
+        // Arabic and Hebrew begin on the right, so a long one is cut on the left.
+        let backwards = |c: char| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fefc}');
+        let first = text.chars().find(|c| c.is_alphabetic());
+        let reading = if first.is_some_and(backwards) {
+            DT_RTLREADING
+        } else {
+            Default::default()
+        };
         let mut text: Vec<u16> = text
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -106,7 +114,7 @@ impl Rasterize for Gdi {
             let font = make_font((px * over as f32).round() as i32, weight.0, family(px));
             let old_font = SelectObject(dc, font.into());
             let mut r = RECT::default();
-            let flags = DT_SINGLELINE | DT_NOPREFIX;
+            let flags = DT_SINGLELINE | DT_NOPREFIX | reading;
             DrawTextW(dc, &mut text, &mut r, flags | DT_CALCRECT);
             r.right = r.right.min(max_width as i32 * over);
             let w = (r.right + over - 1) / over;
