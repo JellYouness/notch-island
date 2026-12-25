@@ -54,7 +54,7 @@ const ERRAND_H: f32 = 50.0;
 const PROFILE_H: f32 = 38.0;
 const BACK_H: f32 = 34.0;
 const NOTE_H: f32 = 40.0;
-const BUTTON_W: f32 = 84.0;
+const BUTTON_W: f32 = 94.0;
 const STYLES_H: f32 = 74.0;
 const CHOICE_H: f32 = 40.0;
 /// The buttons of a choice, all answers together.
