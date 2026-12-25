@@ -3,17 +3,10 @@
 
 use crate::settings::Settings;
 use crate::system::{Notify, UiEvent};
-use island_core::calendar::{Meeting, decode, encode, upcoming};
-use std::io::Write;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
+use crate::web;
+use island_core::calendar::{decode, encode, upcoming};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::Foundation::Uri;
-use windows::Web::Http::Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior};
-use windows::Web::Http::HttpClient;
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-use windows::core::{HSTRING, init_mta};
 
 pub const ARG: &str = "calendar";
 const AHEAD_SECONDS: i64 = 36 * 3600;
@@ -38,63 +31,26 @@ pub fn utc_offset_minutes() -> i64 {
     -i64::from(info.Bias + extra)
 }
 
-fn download(link: &str) -> Result<Vec<Meeting>, String> {
-    let fail = |e: windows::core::Error| e.message().trim().to_string();
-    let get = || {
-        init_mta()?;
-        let filter = HttpBaseProtocolFilter::new()?;
-        filter
-            .CacheControl()?
-            .SetReadBehavior(HttpCacheReadBehavior::MostRecent)?;
-        let client = HttpClient::Create(&filter)?;
-        client
-            .GetStringAsync(&Uri::CreateUri(&HSTRING::from(link))?)?
-            .join()
-    };
-    let feed = get().map_err(fail)?.to_string_lossy();
-    upcoming(
-        &feed,
-        now() as i64 / 1000,
-        utc_offset_minutes() * 60,
-        AHEAD_SECONDS,
-    )
-}
-
 /// The child process: prints the meetings, or the reason there are none.
 pub fn run() -> i32 {
-    let result = match Settings::load().calendar {
-        Some(link) => download(&link),
-        None => Err("no calendar link is saved".into()),
+    let meetings = || {
+        let link = Settings::load().calendar.ok_or("no calendar link is saved")?;
+        upcoming(
+            &web::text(&link)?,
+            now() as i64 / 1000,
+            utc_offset_minutes() * 60,
+            AHEAD_SECONDS,
+        )
     };
-    match result {
-        Ok(meetings) => {
-            let _ = std::io::stdout().write_all(encode(&meetings).as_bytes());
-            0
-        }
-        Err(reason) => {
-            let _ = std::io::stderr().write_all(reason.as_bytes());
-            1
-        }
-    }
+    web::answer(meetings().map(|m| encode(&m)))
 }
 
 /// Starts a download. `asked` marks one the person is waiting for.
 pub fn refresh(notify: Notify, asked: bool) {
     std::thread::spawn(move || {
-        let run = || {
-            let program = std::env::current_exe().map_err(|e| e.to_string())?;
-            let child = Command::new(program)
-                .arg(ARG)
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .output();
-            let out = child.map_err(|e| e.to_string())?;
-            if out.status.success() {
-                decode(&String::from_utf8_lossy(&out.stdout)).ok_or("the answer was not readable".into())
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).into_owned())
-            }
-        };
-        notify.send(UiEvent::Meetings { result: run(), asked });
+        let result =
+            web::child(&[ARG]).and_then(|text| decode(&text).ok_or("the answer was not readable".into()));
+        notify.send(UiEvent::Meetings { result, asked });
     });
 }
 

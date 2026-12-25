@@ -705,6 +705,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             Source::Meeting(_) => self.calendar(x, y, u, color),
             Source::Focus => self.timer(x, y, u, color),
             Source::Device(_) => self.bluetooth(x, y, u, color),
+            Source::Update => self.tray(x, y, u, color),
             Source::Power => {
                 self.polygon(
                     &[

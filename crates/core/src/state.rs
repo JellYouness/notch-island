@@ -73,6 +73,8 @@ pub enum Source {
     Focus,
     Power,
     Device(String),
+    /// A newer version of the island.
+    Update,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +145,7 @@ pub enum Effect {
     OpenFile(String),
     Copy(String),
     SaveShelf,
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -308,7 +311,7 @@ impl State {
             return Shape::Open { alert, body };
         }
         if let Some(top) = self.alert() {
-            let brief = matches!(top.source, Source::Power | Source::Device(_));
+            let brief = matches!(top.source, Source::Power | Source::Device(_) | Source::Update);
             return match now < self.open_until {
                 _ if brief => Shape::Notice,
                 true => Shape::Open { alert, body: None },
@@ -483,6 +486,16 @@ impl State {
         );
     }
 
+    pub fn update_ready(&mut self, version: &str, now: u64) {
+        let title = "Update ready".into();
+        self.notice(Source::Update, title, version, Tone::Info, now, 12 * SECOND);
+    }
+
+    pub fn updated(&mut self, version: &str, now: u64) {
+        let title = "Island updated".into();
+        self.notice(Source::Update, title, version, Tone::Good, now, 6 * SECOND);
+    }
+
     pub fn set_meetings(&mut self, meetings: Vec<Meeting>) {
         self.meetings = meetings;
         let known = |a: &(u64, String)| self.meetings.iter().any(|m| m.start == a.0 && m.title == a.1);
@@ -552,12 +565,16 @@ impl State {
             Action::DismissAlert => {
                 self.alerts.pop();
             }
-            Action::OpenAlert => match self.alerts.pop()?.source {
-                Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
-                Source::Meeting(link) => return link.map(Effect::OpenUrl),
-                Source::Focus => self.focus.toggle(now),
-                _ => {}
-            },
+            Action::OpenAlert => {
+                let Alert { source, tone, .. } = self.alerts.pop()?;
+                match source {
+                    Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
+                    Source::Meeting(link) => return link.map(Effect::OpenUrl),
+                    Source::Focus => self.focus.toggle(now),
+                    Source::Update if tone == Tone::Info => return Some(Effect::Update),
+                    _ => {}
+                }
+            }
             Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
             Action::Show(page) => self.show(page),
             Action::ShelfOpen(row) => return self.file(row).cloned().map(Effect::OpenFile),
@@ -937,5 +954,19 @@ mod tests {
         s.tick(4_000);
         assert_eq!(s.shape(4_000), Shape::Rest);
         assert_eq!(clock(3_723), "1:02:03");
+    }
+
+    #[test]
+    fn an_update_shows_briefly_and_a_click_asks_for_it() {
+        let mut s = State::default();
+        s.update_ready("0.3.0", 0);
+        assert_eq!(s.shape(1), Shape::Notice);
+        assert_eq!(s.act(Action::OpenAlert, 1), Some(Effect::Update));
+        s.update_ready("0.3.0", 0);
+        s.tick(12_000);
+        assert_eq!(s.shape(12_000), Shape::Rest);
+        // "Updated" is news, not an offer.
+        s.updated("0.3.0", 0);
+        assert_eq!(s.act(Action::OpenAlert, 1), None);
     }
 }

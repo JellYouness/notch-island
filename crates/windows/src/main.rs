@@ -18,15 +18,21 @@ mod surface;
 mod system;
 #[cfg(windows)]
 mod text;
+#[cfg(windows)]
+mod update;
+#[cfg(windows)]
+mod web;
 
-/// The same program has three jobs. Hooks and calendar downloads run as separate,
+/// The same program has several jobs. Hooks, calendar downloads and updates run as separate,
 /// short-lived processes so that what they need never stays in the island's memory.
 #[cfg(windows)]
 fn main() {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some(island_core::claude::HOOK_ARG) => claude::run_hook(),
         Some(calendar::ARG) => std::process::exit(calendar::run()),
-        _ => island::run(),
+        Some(update::ARG) => std::process::exit(update::run(args.get(1).map(String::as_str))),
+        first => island::run(first == Some(update::UPDATED_ARG)),
     }
 }
 
