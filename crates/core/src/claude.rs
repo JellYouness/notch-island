@@ -331,7 +331,8 @@ fn events(agent: Agent) -> &'static [Listen] {
 }
 
 /// The program an entry starts, if it is one of ours. The app was called Notch
-/// Island before, and an updated copy keeps its file name.
+/// Island before, and an updated copy keeps its file name. The person may also have
+/// given this copy a name of their own.
 fn our_program(hook: &Value) -> Option<&str> {
     let command = text(hook, "command");
     let program = match hook.get("args") {
@@ -340,7 +341,13 @@ fn our_program(hook: &Value) -> Option<&str> {
     };
     let program = program.trim_matches('"');
     let name = file_name(program).to_ascii_lowercase();
-    (name.starts_with("notch-island") || name.starts_with("jazeera-notch")).then_some(program)
+    let known = name.starts_with("notch-island") || name.starts_with("jazeera-notch");
+    (known || Some(name) == own_name()).then_some(program)
+}
+
+fn own_name() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    Some(path.file_name()?.to_str()?.to_ascii_lowercase())
 }
 
 fn is_ours(hook: &Value) -> bool {
@@ -532,6 +539,18 @@ mod tests {
             assert!(is_connected(&connected) && !is_connected(original));
             let v: Value = serde_json::from_str(&disconnect(&connected).unwrap()).unwrap();
             assert_eq!(v, serde_json::from_str::<Value>(original).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_renamed_copy_knows_its_own_hooks() {
+        let program = std::env::current_exe().unwrap();
+        for agent in [Agent::Claude, Agent::Codex] {
+            let connected = connect("{}", agent, program.to_str().unwrap()).unwrap();
+            assert!(is_connected(&connected));
+            assert_eq!(disconnect(&connected).unwrap().trim(), "{}");
+            let other = connect("{}", agent, r"C:\a\other.exe").unwrap();
+            assert!(!is_connected(&other));
         }
     }
 
