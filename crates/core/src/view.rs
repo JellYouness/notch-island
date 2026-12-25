@@ -4,11 +4,11 @@
 use crate::ask::{Ask, Question};
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
 use crate::claude::Agent;
-use crate::look::{CHOICES, Choice, STYLES, Style};
+use crate::look::{Choice, STYLES, Style};
 use crate::motion::smooth;
 use crate::state::{
-    Action, Alert, Body, Card, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Shape, Source, State, Tone,
-    clock, countdown,
+    Action, Alert, Body, Card, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Shape, Source, State, Tab,
+    Tone, Updates, clock, countdown,
 };
 
 const OPEN_W: f32 = 360.0;
@@ -40,7 +40,10 @@ const LIST_PAD: f32 = 10.0;
 const PAD: f32 = 18.0;
 /// Closed, the island is lower than the tabs of a browser are tall.
 const CHIP_H: f32 = 22.0;
-/// The settings: a row of styles, then a line for each choice.
+/// The settings: a bar with their parts, then the lines of one part.
+const BAR_H: f32 = 42.0;
+const SWITCH_H: f32 = 50.0;
+const BUTTON_W: f32 = 104.0;
 const STYLES_H: f32 = 72.0;
 const CHOICE_H: f32 = 36.0;
 /// The buttons of a choice, all answers together.
@@ -289,10 +292,7 @@ fn body_height(body: Body) -> f32 {
                 player + if body.meeting { MEETING_H } else { 0.0 }
             }
             Page::Focus => FOCUS_H,
-            Page::Settings => {
-                let screens = if body.screens > 0 { SCREENS_H } else { 0.0 };
-                STYLES_H + CHOICE_H * CHOICES.len() as f32 + screens + LIST_PAD
-            }
+            Page::Settings => BAR_H + settings_rows(body).iter().map(|r| r.height()).sum::<f32>() + LIST_PAD,
             _ if body.items == 0 => EMPTY_H,
             Page::Shelf => body.items.div_ceil(SHELF_COLUMNS) as f32 * TILE_H + LIST_PAD,
             Page::Clipboard => body.items as f32 * ROW_H + LIST_PAD,
@@ -390,23 +390,35 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
             }
         }
         Page::Settings => {
-            for (i, style) in STYLES.into_iter().enumerate() {
-                let (x, y) = swatch(i);
-                out.push((
-                    Rect::new(x - 16.0, top + y - 16.0, 32.0, 32.0),
-                    Action::Style(style),
-                ));
+            for (i, (tab, _)) in TABS.into_iter().enumerate() {
+                let r = tab_button(i);
+                out.push((Rect { y: r.y + top, ..r }, Action::Tab(tab)));
             }
-            for i in 0..body.screens {
-                let r = screen(i, body.screens);
-                out.push((Rect { y: r.y + top, ..r }, Action::Screen(i)));
-            }
-            for (row, choice) in CHOICES.into_iter().enumerate() {
-                let of = choice.answers().len();
-                for i in 0..of {
-                    let r = answer(row, i, of);
-                    out.push((Rect { y: r.y + top, ..r }, Action::Choose(choice, i)));
+            top += BAR_H;
+            for row in settings_rows(body) {
+                let mut add = |r: Rect, action| out.push((Rect { y: r.y + top, ..r }, action));
+                match row {
+                    Row::Styles => {
+                        for (i, style) in STYLES.into_iter().enumerate() {
+                            let (x, y) = swatch(i);
+                            add(Rect::new(x - 16.0, y - 16.0, 32.0, 32.0), Action::Style(style));
+                        }
+                    }
+                    Row::Choice(choice) => {
+                        let of = choice.answers().len();
+                        (0..of).for_each(|i| add(answer(i, of), Action::Choose(choice, i)));
+                    }
+                    Row::Screens => {
+                        (0..body.screens).for_each(|i| add(screen(i, body.screens), Action::Screen(i)));
+                    }
+                    // The whole line switches it.
+                    Row::Agent(agent) => add(
+                        Rect::new(PAD, 2.0, OPEN_W - PAD * 2.0, SWITCH_H - 4.0),
+                        Action::Connect(agent),
+                    ),
+                    Row::Button(action) => add(row_button(), action),
                 }
+                top += row.height();
             }
         }
         Page::Shelf => {
@@ -446,19 +458,79 @@ fn swatch(i: usize) -> (f32, f32) {
     (PAD + 12.0 + step * i as f32, 46.0)
 }
 
-/// The button for one answer, below the tabs.
-fn answer(row: usize, i: usize, of: usize) -> Rect {
-    let w = ANSWERS_W / of as f32;
-    let x = OPEN_W - PAD - ANSWERS_W + w * i as f32;
-    Rect::new(x, STYLES_H + CHOICE_H * row as f32 + 4.0, w, 28.0)
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Look, "Look"),
+    (Tab::Place, "Place"),
+    (Tab::Claude, "Claude"),
+    (Tab::App, "App"),
+];
+
+/// A line of the settings.
+#[derive(Clone, Copy)]
+enum Row {
+    Styles,
+    Choice(Choice),
+    Screens,
+    /// Whether an assistant is connected.
+    Agent(Agent),
+    /// Something to do, with a button for it.
+    Button(Action),
 }
 
-/// The place of one screen's picture, below the tabs.
+impl Row {
+    fn height(self) -> f32 {
+        match self {
+            Row::Styles => STYLES_H,
+            Row::Choice(_) => CHOICE_H,
+            Row::Screens => SCREENS_H,
+            Row::Agent(_) | Row::Button(_) => SWITCH_H,
+        }
+    }
+}
+
+fn settings_rows(body: Body) -> Vec<Row> {
+    match body.tab {
+        Tab::Look => vec![
+            Row::Styles,
+            Row::Choice(Choice::Shape),
+            Row::Choice(Choice::Music),
+        ],
+        Tab::Place if body.screens > 0 => vec![Row::Choice(Choice::Place), Row::Screens],
+        Tab::Place => vec![Row::Choice(Choice::Place)],
+        Tab::Claude => {
+            let mut rows = vec![Row::Agent(Agent::Claude)];
+            rows.extend(body.codex.then_some(Row::Agent(Agent::Codex)));
+            rows.push(Row::Choice(Choice::Alerts));
+            rows
+        }
+        Tab::App => [Action::CheckUpdate, Action::Calendar, Action::ForgetClips]
+            .map(Row::Button)
+            .to_vec(),
+    }
+}
+
+/// The button for one part of the settings, below the island's tabs.
+fn tab_button(i: usize) -> Rect {
+    let w = (OPEN_W - PAD * 2.0) / TABS.len() as f32;
+    Rect::new(PAD + w * i as f32, 2.0, w, 30.0)
+}
+
+/// The button for one answer, within its line.
+fn answer(i: usize, of: usize) -> Rect {
+    let w = ANSWERS_W / of as f32;
+    let x = OPEN_W - PAD - ANSWERS_W + w * i as f32;
+    Rect::new(x, 4.0, w, 28.0)
+}
+
+fn row_button() -> Rect {
+    Rect::new(OPEN_W - PAD - BUTTON_W, 9.0, BUTTON_W, 32.0)
+}
+
+/// The place of one screen's picture, within its line.
 fn screen(i: usize, of: usize) -> Rect {
     let w = ANSWERS_W / SCREEN_COUNT as f32;
     let x = OPEN_W - PAD - w * (of - i) as f32;
-    let y = STYLES_H + CHOICE_H * CHOICES.len() as f32 + 4.0;
-    Rect::new(x, y, w, SCREENS_H - 8.0)
+    Rect::new(x, 4.0, w, SCREENS_H - 8.0)
 }
 
 /// The top left corner of a shelf tile, below the tabs.
@@ -683,7 +755,7 @@ pub fn draw<R: Rasterize>(
     let ground = Ground {
         top: style.colors().0,
         bottom: style.colors().1,
-        image: state.backdrop.as_ref().map(|i| (i, behind)),
+        image: state.backdrop.as_deref().map(|i| (i, behind)),
     };
     let lift = smooth((f.size.1 - 34.0) / 36.0);
     // Glass has a bright rim at every size.
@@ -776,7 +848,7 @@ fn content<R: Rasterize>(
                     Page::Shelf => p.shelf(body.items),
                     Page::Clipboard => p.clipboard(body.items),
                     Page::Focus => p.focus(body.adjust),
-                    Page::Settings => p.settings(body.screens),
+                    Page::Settings => p.settings(body),
                 }
             }
         }
@@ -1667,7 +1739,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         // As large as fits, whether it stands or lies.
         let h = (46.0 / shape).min(30.0) * k;
         let w = h * shape;
-        let chosen = self.state.screen == i;
+        let chosen = self.state.chosen.get(i) == Some(&true);
         let (ink, light) = if chosen {
             (WHITE, 0.3)
         } else {
@@ -1682,7 +1754,41 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.aligned(&number, x, y, 12.0, Weight::Bold, ink, 20.0, 0.5);
     }
 
-    fn settings(&mut self, screens: usize) {
+    fn settings(&mut self, body: Body) {
+        let bar = tab_button(0);
+        self.fill(bar.x, bar.y, bar.w * TABS.len() as f32, bar.h, 9.0, TILE);
+        for (i, (tab, label)) in TABS.into_iter().enumerate() {
+            self.segment(tab_button(i), label, Action::Tab(tab), tab == body.tab);
+        }
+        self.y += BAR_H;
+        for row in settings_rows(body) {
+            match row {
+                Row::Styles => self.styles(),
+                Row::Choice(choice) => self.choice(choice),
+                Row::Screens => {
+                    self.text("Screens", PAD, 25.0, 13.0, Weight::Regular, WHITE, 100.0);
+                    for i in 0..body.screens {
+                        self.screen(i, body.screens);
+                    }
+                }
+                Row::Agent(agent) => self.connection(agent),
+                Row::Button(action) => self.errand(action),
+            }
+            self.y += row.height();
+        }
+    }
+
+    /// One of several answers side by side.
+    fn segment(&mut self, r: Rect, label: &str, action: Action, chosen: bool) {
+        if chosen {
+            self.fill(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, 7.5, DIM);
+        }
+        let color = if chosen { WHITE } else { self.lit(GREY, action) };
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        self.aligned(label, x, y, 12.5, Weight::Regular, color, r.w - 8.0, 0.5);
+    }
+
+    fn styles(&mut self) {
         let look = self.state.look;
         self.text("Look", PAD, 16.0, 13.0, Weight::Bold, WHITE, 120.0);
         // The name follows the pointer, since a swatch alone does not say it.
@@ -1706,40 +1812,78 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 self.canvas.outline(r, 14.0 * s, 1.8 * s, WHITE, ring);
             }
         }
-        for (row, choice) in CHOICES.into_iter().enumerate() {
-            let of = choice.answers().len();
-            let all = answer(row, 0, 1);
-            let middle = all.y + all.h / 2.0;
-            let hint = choice == Choice::Place && look.manual();
-            let y = middle - if hint { 7.0 } else { 0.0 };
-            self.text(choice.label(), PAD, y, 13.0, Weight::Regular, WHITE, 100.0);
-            if hint {
-                let y = middle + 8.0;
-                self.text("Drag the island", PAD, y, 11.0, Weight::Regular, GREY, 100.0);
-            }
-            self.fill(all.x, all.y, all.w, all.h, 9.0, TILE);
-            for (i, label) in choice.answers().iter().enumerate() {
-                let r = answer(row, i, of);
-                let chosen = look.answer(choice) == i;
-                if chosen {
-                    self.fill(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, 7.5, DIM);
+    }
+
+    fn choice(&mut self, choice: Choice) {
+        let look = self.state.look;
+        let all = answer(0, 1);
+        let middle = all.y + all.h / 2.0;
+        let hint = choice == Choice::Place && look.manual();
+        let y = middle - if hint { 7.0 } else { 0.0 };
+        self.text(choice.label(), PAD, y, 13.0, Weight::Regular, WHITE, 100.0);
+        if hint {
+            let y = middle + 8.0;
+            self.text("Drag the island", PAD, y, 11.0, Weight::Regular, GREY, 100.0);
+        }
+        self.fill(all.x, all.y, all.w, all.h, 9.0, TILE);
+        let answers = choice.answers();
+        for (i, label) in answers.iter().enumerate() {
+            let action = Action::Choose(choice, i);
+            self.segment(answer(i, answers.len()), label, action, look.answer(choice) == i);
+        }
+    }
+
+    /// A title with a line of explanation, left of a control.
+    fn titled(&mut self, title: &str, detail: &str) {
+        self.text(title, PAD, 17.0, 13.0, Weight::Regular, WHITE, 200.0);
+        self.text(detail, PAD, 34.0, 11.5, Weight::Regular, GREY, 208.0);
+    }
+
+    fn connection(&mut self, agent: Agent) {
+        let (name, on) = match agent {
+            Agent::Claude => ("Claude Code", self.state.links.claude),
+            Agent::Codex => ("Codex", self.state.links.codex == Some(true)),
+        };
+        self.titled(
+            name,
+            if on {
+                "Asks you on the island"
+            } else {
+                "Allow, deny and answer from here"
+            },
+        );
+        let (x, y) = (OPEN_W - PAD - 42.0, SWITCH_H / 2.0 - 12.0);
+        let action = Action::Connect(agent);
+        self.fill(x, y, 42.0, 24.0, 12.0, if on { GREEN } else { RAISED });
+        self.tint(x, y, 42.0, 24.0, 12.0, WHITE, 0.15 * self.glow(action));
+        let knob = if on { x + 30.0 } else { x + 12.0 };
+        self.circle(knob, y + 12.0, 10.0 * self.press(action), WHITE, 1.0);
+    }
+
+    fn errand(&mut self, action: Action) {
+        let links = &self.state.links;
+        let (title, detail, label) = match action {
+            Action::CheckUpdate => {
+                let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+                match &links.updates {
+                    Updates::None => (version, "Looks for a new one every day".into(), "Check now"),
+                    Updates::Found(new) => (version, format!("Version {new} is ready"), "Update"),
+                    Updates::Installing => (version, "Installing the new version".into(), "Wait..."),
                 }
-                let color = if chosen {
-                    WHITE
-                } else {
-                    self.lit(GREY, Action::Choose(choice, i))
+            }
+            Action::Calendar if links.calendar => ("Calendar", "Connected".into(), "Remove"),
+            Action::Calendar => ("Calendar", "Copy your iCal link first".into(), "Use link"),
+            _ => {
+                let detail = match self.state.clips.len() {
+                    0 => "Nothing copied yet".into(),
+                    1 => "1 text, kept in memory only".into(),
+                    n => format!("{n} texts, kept in memory only"),
                 };
-                let x = r.x + r.w / 2.0;
-                self.aligned(label, x, middle, 12.5, Weight::Regular, color, r.w - 8.0, 0.5);
+                ("Clipboard history", detail, "Clear")
             }
-        }
-        if screens > 0 {
-            let r = screen(0, screens);
-            self.text("Screen", PAD, r.y + 21.0, 13.0, Weight::Regular, WHITE, 100.0);
-            for i in 0..screens {
-                self.screen(i, screens);
-            }
-        }
+        };
+        self.titled(title, &detail);
+        self.button(row_button(), action, label, false);
     }
 
     /// A small round sample of a style.
@@ -1822,6 +1966,8 @@ mod tests {
             track: home,
             adjust: page == Page::Focus,
             screens: if page == Page::Settings { 2 } else { 0 },
+            tab: Tab::Look,
+            codex: true,
         };
         Shape::Open {
             alert: alert.then_some(Card::Plain),
@@ -1909,6 +2055,14 @@ mod tests {
         assert_eq!(wrap("", 9), [""]);
     }
 
+    fn settings(tab: Tab) -> Shape {
+        let Shape::Open { alert, body } = open(true, Page::Settings, 0) else {
+            unreachable!()
+        };
+        let body = body.map(|b| Body { tab, ..b });
+        Shape::Open { alert, body }
+    }
+
     fn frame(shape: Shape) -> Frame {
         Frame {
             shape,
@@ -1943,7 +2097,10 @@ mod tests {
             open(true, Page::Clipboard, 5),
             open(false, Page::Shelf, 1),
             open(false, Page::Focus, 0),
-            open(true, Page::Settings, 0),
+            settings(Tab::Look),
+            settings(Tab::Place),
+            settings(Tab::Claude),
+            settings(Tab::App),
         ] {
             let (full, room) = (size(shape), margin(shape));
             // One pixel of slack around what the platform would allocate.
@@ -2007,7 +2164,10 @@ mod tests {
             open(true, Page::Home, 0),
             open(true, Page::Shelf, 8),
             open(false, Page::Focus, 0),
-            open(true, Page::Settings, 0),
+            settings(Tab::Look),
+            settings(Tab::Place),
+            settings(Tab::Claude),
+            settings(Tab::App),
         ] {
             let (w, h) = size(shape);
             for (r, action) in targets(shape) {
@@ -2061,12 +2221,14 @@ mod tests {
             playing: true,
             ..Default::default()
         });
-        state.backdrop = Some(Image {
+        let image = Image {
             w: 7,
             h: 5,
             px: (0..35).map(|i| 0xff00_0000 | (i * 0x03_0507)).collect(),
-        });
-        let (home, settings) = (open(true, Page::Home, 0), open(false, Page::Settings, 0));
+        };
+        state.backdrop = Some(image.into());
+        let (home, look) = (open(true, Page::Home, 0), open(false, Page::Settings, 0));
+        (state.screens, state.chosen) = (vec![1.6, 1.8], vec![true, false]);
         let (question, first) = asking(largest_question());
         let (permit, second) = asking(largest_permit());
         for (state, shape, pointer) in [
@@ -2077,7 +2239,10 @@ mod tests {
             check(state, shape, pointer, None);
         }
         for (shape, pointer, only) in [
-            (settings, Action::Style(Style::Plum), None),
+            (look, Action::Style(Style::Plum), None),
+            (settings(Tab::Place), Action::Screen(1), None),
+            (settings(Tab::Claude), Action::Connect(Agent::Codex), None),
+            (settings(Tab::App), Action::CheckUpdate, None),
             (home, Action::PlayPause, None),
             (home, Action::PlayPause, wave_spot(home)),
             (Shape::MusicChip, Action::Join, wave_spot(Shape::MusicChip)),

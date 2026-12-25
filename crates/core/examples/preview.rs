@@ -10,7 +10,7 @@ use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Media, Page, Shape, State, Track};
+use island_core::state::{Action, Media, Page, Shape, State, Tab, Track, Updates};
 use island_core::view::{
     BACKDROP, Frame, Lines, PAGES, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
 };
@@ -79,7 +79,7 @@ fn main() -> std::io::Result<()> {
         let mut state = base();
         let pointer = scene(&mut state);
         lay_out(&mut state, &mut lines);
-        state.backdrop = sheet.behind(state.look.style);
+        state.backdrop = sheet.behind(state.look.style).map(Into::into);
         let frame = frame(state.shape(NOW), pointer, state.page);
         sheet.draw(|canvas| {
             draw(&state, &frame, None, &mut lines, canvas);
@@ -326,9 +326,23 @@ fn open(s: &mut State, page: Page) {
 
 type Scene = fn(&mut State) -> Option<Action>;
 
-fn scenes() -> [Scene; 31] {
+fn scenes() -> [Scene; 33] {
     use serde_json::json;
     [
+        |s| {
+            s.links.claude = true;
+            s.links.codex = Some(false);
+            s.tab = Tab::Claude;
+            open(s, Page::Settings);
+            Some(Action::Connect(Agent::Codex))
+        },
+        |s| {
+            s.links.updates = Updates::Found("0.6.0".into());
+            s.add_clip("npm run dev".into());
+            s.tab = Tab::App;
+            open(s, Page::Settings);
+            None
+        },
         |s| {
             let rule = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
                 "rules": [{"toolName": "Bash", "ruleContent": "npm run build *"}]}]);
@@ -351,8 +365,8 @@ fn scenes() -> [Scene; 31] {
             let both = json!({"questions": [question(false), question(true)]});
             asks(s, Agent::Claude, "AskUserQuestion", both, json!(null));
             s.act(Action::Pick(0), NOW - 400);
-            s.act(Action::Pick(0), NOW + 200);
-            s.act(Action::Pick(2), NOW + 200);
+            s.act(Action::Pick(0), NOW + 700);
+            s.act(Action::Pick(2), NOW + 700);
             None
         },
         |s| {
@@ -496,7 +510,8 @@ fn scenes() -> [Scene; 31] {
         |s| {
             s.look.style = Style::Plum;
             s.screens = vec![16.0 / 9.0, 1.6, 0.5625];
-            s.screen = 1;
+            s.chosen = vec![true, true, false];
+            s.tab = Tab::Place;
             s.look.choose(Choice::Place, 3);
             s.look.choose(Choice::Shape, 1);
             open(s, Page::Settings);
