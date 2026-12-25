@@ -1,6 +1,7 @@
 //! What Windows tells us about music and Bluetooth. One background thread waits
 //! for events, so nothing here polls while nothing happens.
 
+use crate::update::Offer;
 use island_core::calendar::Meeting;
 use island_core::canvas::Image;
 use island_core::state::Track;
@@ -49,6 +50,12 @@ pub enum UiEvent {
         result: std::result::Result<Vec<Meeting>, String>,
         asked: bool,
     },
+    Update {
+        result: std::result::Result<Option<Offer>, String>,
+        asked: bool,
+    },
+    /// The new version is in place, or the reason it is not.
+    Installed(std::result::Result<(), String>),
 }
 
 /// Hands events to the window's thread.

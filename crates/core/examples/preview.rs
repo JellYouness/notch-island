@@ -289,7 +289,7 @@ fn open(s: &mut State, page: Page) {
 
 type Scene = fn(&mut State) -> Option<Action>;
 
-fn scenes() -> [Scene; 18] {
+fn scenes() -> [Scene; 19] {
     [
         |s| {
             s.track = None;
@@ -319,6 +319,10 @@ fn scenes() -> [Scene; 18] {
         },
         |s| {
             s.set_power(Some((54, true)), NOW);
+            None
+        },
+        |s| {
+            s.update_ready("0.3.0", NOW);
             None
         },
         |s| {

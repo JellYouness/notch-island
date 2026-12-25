@@ -5,6 +5,7 @@ use crate::settings::Settings;
 use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
+use crate::update::{self, Offer};
 use crate::{claude, clipboard, drag};
 use island_core::canvas::Image;
 use island_core::claude::Event;
@@ -40,8 +41,8 @@ const TIMER_HOVER: usize = 2;
 const TIMER_CHANGE: usize = 3;
 const TIMER_CALENDAR: usize = 4;
 const TIMER_CLIPBOARD: usize = 5;
-
 const TIMER_WAVE: usize = 6;
+const TIMER_UPDATE: usize = 7;
 
 /// Opening has a little life in it. Closing just gets out of the way.
 const OPENING: Feel = Feel {
@@ -70,12 +71,14 @@ const FALLBACK_MS: u32 = 15;
 const HOVER_DELAY_MS: u32 = 130;
 const HOVER_CHECK_MS: u32 = 120;
 const CALENDAR_MS: u32 = 10 * 60 * 1000;
+const UPDATE_MS: u32 = 24 * 60 * 60 * 1000;
 
 const MENU_CLAUDE: usize = 1;
 const MENU_CALENDAR: usize = 2;
 const MENU_CALENDAR_OFF: usize = 3;
 const MENU_CLEAR: usize = 4;
 const MENU_QUIT: usize = 5;
+const MENU_UPDATE: usize = 6;
 
 /// Everything that moves. Values are logical units, or 0 to 1.
 struct Motion {
@@ -167,6 +170,12 @@ struct Island {
     busy: bool,
     fullscreen: bool,
     clipboard_tries: u32,
+    /// A newer version that was found.
+    offer: Option<Offer>,
+    /// A new version is being downloaded.
+    updating: bool,
+    /// The window is closing to make way for the new version.
+    restart: bool,
 }
 
 /// Work that runs its own message loop or calls into other programs, and so must
@@ -177,6 +186,9 @@ enum Later {
     Menu,
     Message(String),
     AppBar(bool),
+    /// Offer the newer version that was found.
+    Offer,
+    Restart,
 }
 
 thread_local! {
@@ -193,16 +205,30 @@ pub fn find_island() -> Option<HWND> {
     unsafe { FindWindowW(CLASS, None).ok() }
 }
 
-pub fn run() {
+/// `updated` is true when the previous version started this one.
+pub fn run(updated: bool) {
     if find_island().is_some() {
         return;
     }
-    if let Err(e) = start() {
+    if let Err(e) = start(updated) {
         message(None, &format!("The island could not start.\n\n{}", e.message()));
+    }
+    if with(|i| i.restart) == Some(true) {
+        let start = |program| {
+            std::process::Command::new(program)
+                .arg(update::UPDATED_ARG)
+                .spawn()
+        };
+        if std::env::current_exe().and_then(start).is_err() {
+            message(
+                None,
+                "The new version is installed. Start the island again to use it.",
+            );
+        }
     }
 }
 
-fn start() -> Result<()> {
+fn start(updated: bool) -> Result<()> {
     // SAFETY: the usual setup of a window and its message loop, on one thread.
     unsafe {
         OleInitialize(None)?;
@@ -269,6 +295,9 @@ fn start() -> Result<()> {
             busy: false,
             fullscreen: false,
             clipboard_tries: 0,
+            offer: None,
+            updating: false,
+            restart: false,
         };
         let has_calendar = island.calendar.is_some();
         ISLAND.set(Some(island));
@@ -279,12 +308,19 @@ fn start() -> Result<()> {
             let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &setting, DEVICE_NOTIFY_WINDOW_HANDLE);
         }
         app_bar(hwnd, true);
-        with(Island::update);
+        with(|i| {
+            if updated {
+                i.state.updated(update::CURRENT, now());
+            }
+            i.update();
+        });
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         if has_calendar {
             calendar::refresh(notify, false);
             SetTimer(Some(hwnd), TIMER_CALENDAR, CALENDAR_MS, None);
         }
+        update::look(notify, false);
+        SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
 
         let mut msg = MSG::default();
         loop {
@@ -643,6 +679,7 @@ impl Island {
                 self.state.utc_offset_minutes = utc_offset_minutes();
                 calendar::refresh(Notify::new(self.hwnd), false);
             }
+            TIMER_UPDATE => update::look(Notify::new(self.hwnd), false),
             TIMER_HOVER if self.busy => {}
             TIMER_HOVER => {
                 let inside = self.pointer_inside();
@@ -720,6 +757,36 @@ impl Island {
                 )));
             }
             UiEvent::Meetings { .. } => {}
+            UiEvent::Update {
+                result: Ok(Some(offer)),
+                asked,
+            } => {
+                if asked {
+                    later = Some(Later::Offer);
+                } else if !self.updating {
+                    self.state.update_ready(&offer.version, now());
+                }
+                self.offer = Some(offer);
+            }
+            UiEvent::Update { result, asked: true } => {
+                later = Some(Later::Message(match result {
+                    Ok(_) => format!("You have the newest version, {}.", update::CURRENT),
+                    Err(reason) => format!("Could not look for updates: {reason}"),
+                }));
+            }
+            // Tomorrow's check will do.
+            UiEvent::Update { .. } => {}
+            UiEvent::Installed(Ok(())) => {
+                self.restart = true;
+                later = Some(Later::Restart);
+            }
+            UiEvent::Installed(Err(reason)) => {
+                self.updating = false;
+                later = Some(Later::Message(format!(
+                    "The update could not be installed: {reason}\n\nYou still have version {}.",
+                    update::CURRENT
+                )));
+            }
         }
         self.update();
         later
@@ -805,10 +872,30 @@ fn run_later(hwnd: HWND, later: Later) {
         Later::Menu => next = menu(hwnd),
         Later::Message(text) => message(Some(hwnd), &text),
         Later::AppBar(add) => app_bar(hwnd, add),
+        Later::Offer => offer_update(hwnd),
+        // SAFETY: our own window. The message loop ends, and `run` starts the new version.
+        Later::Restart => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
     }
     with(|i| i.busy = false);
     if let Some(next) = next {
         run_later(hwnd, next);
+    }
+}
+
+fn offer_update(hwnd: HWND) {
+    let Some(offer) = with(|i| i.offer.clone().filter(|_| !i.updating)).flatten() else {
+        return;
+    };
+    let question = format!(
+        "Install version {}?\n\n{}\n\nThe island restarts by itself. Your shelf, calendar and Claude Code \
+         connection stay. Clipboard history and a running focus timer start over.",
+        offer.version, offer.notes
+    );
+    // The answer can take a while, so look again before starting.
+    if confirm(hwnd, &question) && with(|i| !std::mem::replace(&mut i.updating, true)) == Some(true) {
+        update::fetch(Notify::new(hwnd));
     }
 }
 
@@ -835,6 +922,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
                 let _ = SetForegroundWindow(target);
             }
         }
+        Effect::Update => offer_update(hwnd),
         // Handled where the click was.
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::SaveShelf => {}
     }
@@ -857,7 +945,13 @@ fn open(hwnd: HWND, target: &str) {
 fn menu(hwnd: HWND) -> Option<Later> {
     let files = claude::settings_files();
     let connected = claude::connected(&files);
-    let has_calendar = with(|i| i.calendar.is_some())?;
+    let (has_calendar, updating) = with(|i| (i.calendar.is_some(), i.updating))?;
+    let offered = with(|i| i.offer.as_ref().map(|o| o.version.clone())).flatten();
+    let update_text = HSTRING::from(match &offered {
+        _ if updating => "Updating...".into(),
+        Some(version) => format!("Update to {version}..."),
+        None => format!("Check for updates (this is {})", update::CURRENT),
+    });
     // SAFETY: the menu is ours and destroyed after use.
     let chosen = unsafe {
         let menu = CreatePopupMenu().ok()?;
@@ -875,6 +969,8 @@ fn menu(hwnd: HWND) -> Option<Later> {
         }
         add(MENU_CLEAR, w!("Clear clipboard history"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let state = if updating { MF_GRAYED } else { MF_ENABLED };
+        let _ = AppendMenuW(menu, MF_STRING | state, MENU_UPDATE, &update_text);
         add(MENU_QUIT, w!("Quit"));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
@@ -904,6 +1000,11 @@ fn menu(hwnd: HWND) -> Option<Later> {
                 i.state.clear_clips();
                 i.update();
             });
+            None
+        }
+        MENU_UPDATE if offered.is_some() => Some(Later::Offer),
+        MENU_UPDATE => {
+            update::look(Notify::new(hwnd), true);
             None
         }
         MENU_QUIT => {

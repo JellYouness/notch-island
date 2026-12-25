@@ -18,9 +18,20 @@ as Windows' own "Animation effects" setting allows.
 - **Claude Code:** right-click the island, then "Connect Claude Code...". This adds hooks to Claude Code's
   `settings.json` and keeps a copy of the original beside it. It covers sessions on this PC, not cloud sessions.
   Connect again if you move the program.
+- **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when
+  there is one. Right-click it to update, or to check yourself. It downloads the new version, checks it against
+  the published SHA-256, swaps the file and restarts. The check only reads a public file.
 - **Quit:** right-click, then "Quit".
 
 The island hides while another window is full screen.
+
+## Publish an update
+
+Installed copies read `latest.json` from the `updates` branch, which holds only that file and the newest program.
+
+1. Raise `version` in `Cargo.toml` and build.
+2. With a checkout of the `updates` branch in some folder: `./publish.sh <folder> "What is new"`.
+3. Commit and push that folder.
 
 ## Build
 
