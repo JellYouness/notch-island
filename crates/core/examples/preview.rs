@@ -70,7 +70,7 @@ fn main() -> std::io::Result<()> {
         bold: font(),
     };
 
-    let mut sheet = Sheet::new(3, 18 + 12);
+    let mut sheet = Sheet::new(3, scenes().len().next_multiple_of(3) + 12);
     let mut lines = Lines::new(fonts);
     for scene in scenes() {
         let mut state = base();
