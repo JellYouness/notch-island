@@ -25,7 +25,9 @@ as Windows' own "Animation effects" setting allows.
   Settings, App, Notifications. Windows shows its own pop-up too, which a program cannot prevent; you can turn those
   off in Windows' settings for each app, "Show notification banners". Nothing shows while Do Not Disturb is on. The
   texts are not kept.
-- **Meetings:** copy your calendar's private iCal link, then choose "Use link" under Settings, App. The link is
+- **Calendar:** up to six calendars (Google, Outlook, iCloud or any other iCal link) in one list of the next seven days.
+  Copy a calendar's private iCal link, then add it under Settings, App, Calendars. The buttons above the list show and
+  hide each one. Click an event with a meeting link to join. The island only reads, every ten minutes. The links are
   stored encrypted for your Windows account.
 - **Claude Code and Codex:** under Settings, Claude, open one of the two and click the profiles to connect. If yours
   is missing, choose "Add a profile..." and pick its settings file. When a session on this PC wants to run
@@ -50,7 +52,7 @@ as Windows' own "Animation effects" setting allows.
   - *Place:* left, middle, right or dragged anywhere; on which screens, one or several.
   - *Features:* every part of the island, each with a switch. One that is off does no work.
   - *Claude:* the connections, and whether requests open a card or only show an icon.
-  - *App:* version and updates, starting with Windows, notifications, calendar, clipboard history.
+  - *App:* version and updates, starting with Windows, notifications, calendars, clipboard history.
 - **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when
   there is one. Update or check yourself under Settings, App, or by right-clicking the island. It downloads the new version, checks it against
   the published SHA-256, swaps the file and restarts. The check only reads a public file.

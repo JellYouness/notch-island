@@ -3,7 +3,7 @@
 
 use crate::notices::Heard;
 use crate::update::Offer;
-use island_core::calendar::Meeting;
+use island_core::calendar::Fetched;
 use island_core::canvas::Image;
 use island_core::state::{Media, Track};
 use std::collections::HashMap;
@@ -62,8 +62,9 @@ pub enum UiEvent {
         battery: u8,
     },
     Meetings {
-        result: std::result::Result<Vec<Meeting>, String>,
-        asked: bool,
+        result: std::result::Result<Vec<Fetched>, String>,
+        /// The calendar that was just added.
+        asked: Option<u64>,
     },
     /// The notifications there are.
     Heard {

@@ -5,14 +5,14 @@
 //! The apps draw text with the system's own tools, so letters look a little different there.
 
 use fontdue::Font;
-use island_core::calendar::Meeting;
+use island_core::calendar::{Feed, Meeting};
 use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::feature::Feature;
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
 use island_core::notes::Edit;
-use island_core::state::{Action, Level, Media, Page, Profile, Shape, State, Tab, Track, Updates};
+use island_core::state::{Action, Level, List, Media, Page, Profile, Shape, State, Tab, Track, Updates};
 use island_core::view::{
     BACKDROP, Frame, Lines, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
 };
@@ -315,15 +315,58 @@ fn question(multi: bool) -> serde_json::Value {
     ]})
 }
 
-fn meeting(s: &mut State, minutes: u64) {
-    let start = NOW + minutes * MINUTE;
-    let link = Some("https://meet.google.com/abc".into());
-    s.set_meetings(vec![Meeting {
+/// An event some minutes from now, or a whole day some days from now.
+fn event(at: i64, minutes: u64, title: &str, link: bool) -> Meeting {
+    let start = NOW.saturating_add_signed(at * MINUTE as i64);
+    Meeting {
         start,
-        end: start + 30 * MINUTE,
-        title: "Weekly design review".into(),
-        link,
-    }]);
+        end: start + minutes * MINUTE,
+        title: title.into(),
+        link: link.then(|| "https://meet.google.com/abc".into()),
+        ..Default::default()
+    }
+}
+
+fn calendar(s: &mut State, name: &str, meetings: Vec<Meeting>) {
+    let id = s.calendars.len() as u64 + 1;
+    s.add_calendar(format!("https://a/{id}"), id).unwrap();
+    let name = name.into();
+    s.set_feed(id, Feed { name, meetings });
+}
+
+fn meeting(s: &mut State, minutes: i64) {
+    calendar(s, "Work", vec![event(minutes, 30, "Weekly design review", true)]);
+}
+
+/// Three calendars with a busy day.
+fn calendars(s: &mut State) {
+    let day = 24 * 60;
+    let holiday = Meeting {
+        start: (NOW / MINUTE / 1440 + 1) * 1440 * MINUTE,
+        end: (NOW / MINUTE / 1440 + 2) * 1440 * MINUTE,
+        all_day: true,
+        ..event(0, 0, "New Year's Day", false)
+    };
+    let work = vec![
+        event(-10, 40, "Weekly design review", true),
+        event(
+            95,
+            30,
+            "Call with the printing company about the new prices",
+            true,
+        ),
+        event(day + 60, 60, "Planning", true),
+    ];
+    calendar(s, "Work", work);
+    calendar(
+        s,
+        "Personal",
+        vec![
+            event(170, 45, "Dentist", false),
+            event(3 * day, 90, "Dinner", false),
+        ],
+    );
+    calendar(s, "Public holidays", vec![holiday]);
 }
 
 fn open(s: &mut State, page: Page) {
@@ -352,9 +395,43 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 47] {
+fn scenes() -> [Scene; 53] {
     use serde_json::json;
     [
+        |s| {
+            calendars(s);
+            open(s, Page::Calendar);
+            Some(Action::Event(1))
+        },
+        |s| {
+            calendars(s);
+            open(s, Page::Calendar);
+            s.act(Action::ShowCalendar(0), NOW);
+            Some(Action::ShowCalendar(1))
+        },
+        |s| {
+            open(s, Page::Calendar);
+            None
+        },
+        |s| {
+            calendar(s, "Work", vec![]);
+            open(s, Page::Calendar);
+            None
+        },
+        |s| {
+            calendars(s);
+            open(s, Page::Settings);
+            s.act(Action::Tab(Tab::App), NOW);
+            s.act(Action::List(Some(List::Calendars)), NOW);
+            s.act(Action::ShowCalendar(2), NOW);
+            s.feed_failed(2);
+            Some(Action::ForgetCalendar(1))
+        },
+        |s| {
+            meeting(s, 200);
+            s.calendar_added(1, NOW);
+            None
+        },
         |s| {
             open(s, Page::Notes);
             for (text, done) in [
@@ -413,7 +490,7 @@ fn scenes() -> [Scene; 47] {
                 s.meet(name, name);
             }
             s.act(Action::Tab(Tab::App), NOW);
-            s.act(Action::Apps(true), NOW);
+            s.act(Action::List(Some(List::Apps)), NOW);
             s.act(Action::App(1), NOW);
             Some(Action::App(2))
         },
