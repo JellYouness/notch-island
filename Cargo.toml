@@ -13,3 +13,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Drawing has to keep up with fast screens.
+[profile.release.package.island-core]
+opt-level = 3

@@ -5,8 +5,12 @@
 //! The apps draw text with the system's own tools, so letters look a little different there.
 
 use fontdue::Font;
-use island_core::canvas::Mask;
-use island_core::view::{Rasterize, Weight};
+use island_core::calendar::Meeting;
+use island_core::canvas::{Canvas, Image, Mask};
+use island_core::claude::{Event, Kind};
+use island_core::motion::{Feel, Spring};
+use island_core::state::{Action, Page, Shape, State, Track};
+use island_core::view::{Frame, Lines, Rasterize, Transition, Weight, art_spot, draw, size};
 
 struct Fonts {
     regular: Font,
@@ -66,198 +70,321 @@ fn main() -> std::io::Result<()> {
         bold: font(),
     };
 
-    use island_core::calendar::Meeting;
-    use island_core::canvas::{Canvas, Image};
-    use island_core::claude::{Event, Kind};
-    use island_core::state::{Action, Page, State, Track};
-    use island_core::view::{Frame, Lines, draw, size};
+    let mut sheet = Sheet::new(3, 18 + 12);
+    let mut lines = Lines::new(fonts);
+    for scene in scenes() {
+        let mut state = base();
+        let pointer = scene(&mut state);
+        let frame = frame(state.shape(NOW), pointer, state.page);
+        sheet.draw(|canvas| {
+            draw(&state, &frame, None, &mut lines, canvas);
+        });
+    }
+    sheet.next_row();
 
-    const SCALE: f32 = 1.5;
-    const MINUTE: u64 = 60_000;
-    let now = 1_000 * MINUTE;
-
-    let base = || {
-        let mut s = State::default();
-        let art = (0..112 * 112).map(|i| {
-            let (x, y) = (i % 112, i / 112);
-            0xff00_0000 | (90 + x) << 16 | (40 + y / 2) << 8 | (200 - y)
-        });
-        s.art = Some(Image {
-            w: 112,
-            h: 112,
-            px: art.collect(),
-        });
-        s.track = Some(Track {
-            title: "Midnight City and a long subtitle".into(),
-            artist: "M83".into(),
-            playing: true,
-            can_previous: false,
-            can_next: true,
-        });
-        s.power = Some((78, true));
-        s
+    // The way from the music pill to the open player, a frame every 40 ms.
+    let mut state = base();
+    let from = state.shape(NOW);
+    state.hovered = true;
+    let to = state.shape(NOW);
+    let mut size_now = (
+        Spring::at(size(from).0),
+        Spring::at(size(from).1),
+        Spring::at(0.0),
+    );
+    (size_now.0.target, size_now.1.target, size_now.2.target) = (size(to).0, size(to).1, 1.0);
+    let mut old = Image {
+        w: CELL.0,
+        h: CELL.1,
+        px: vec![0xff00_0000; CELL.0 * CELL.1],
     };
-    let claude = |s: &mut State| {
-        let kind = Kind::Permission {
-            tool: "Bash".into(),
-            key: 1,
+    let mut canvas = Canvas {
+        w: old.w,
+        h: old.h,
+        px: &mut old.px,
+    };
+    draw(
+        &state,
+        &frame(from, None, Page::Home),
+        None,
+        &mut lines,
+        &mut canvas,
+    );
+    let mut t = Transition::new(old, from, to, art_spot(from), SCALE);
+    let mut took = Vec::new();
+    for i in 1..=36 {
+        for s in [&mut size_now.0, &mut size_now.1, &mut size_now.2] {
+            s.step(
+                Feel {
+                    response: 0.42,
+                    damping: 0.8,
+                },
+                1.0 / 75.0,
+            );
+        }
+        t.progress = i as f32 / 75.0 / 0.42;
+        let mut f = frame(to, None, Page::Home);
+        f.size = (size_now.0.value, size_now.1.value);
+        f.travel = size_now.2.value;
+        let mut px = vec![0; CELL.0 * CELL.1];
+        let mut canvas = Canvas {
+            w: CELL.0,
+            h: CELL.1,
+            px: &mut px,
         };
-        let detail = "Run: npm install && npm run build".into();
-        s.claude(
-            Event {
-                session: "a".into(),
-                project: "goodprint".into(),
-                detail,
-                kind,
-                window: 0,
-            },
-            now,
-            false,
+        let started = std::time::Instant::now();
+        draw(
+            &state,
+            &f,
+            (t.progress < 1.0).then_some(&mut t),
+            &mut lines,
+            &mut canvas,
         );
-    };
-    let meeting = |s: &mut State, minutes: u64| {
-        let start = now + minutes * MINUTE;
-        let link = Some("https://meet.google.com/abc".into());
-        s.set_meetings(vec![Meeting {
-            start,
-            end: start + 30 * MINUTE,
-            title: "Weekly design review".into(),
-            link,
-        }]);
-    };
+        took.push(started.elapsed().as_micros());
+        if i % 3 == 0 {
+            sheet.add(&px);
+        }
+    }
+    println!("microseconds per frame: {took:?}");
+    sheet.save(&args.next().unwrap_or("preview.ppm".into()))
+}
 
-    type Setup<'a> = Box<dyn Fn(&mut State) -> Option<Action> + 'a>;
-    let open = |s: &mut State, page| {
-        s.show(page);
-        s.hovered = true;
+const SCALE: f32 = 1.5;
+const MINUTE: u64 = 60_000;
+const NOW: u64 = 1_000 * MINUTE;
+const CELL: (usize, usize) = (610, 440);
+
+fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
+    let tab = [Page::Home, Page::Shelf, Page::Clipboard, Page::Focus]
+        .iter()
+        .position(|p| *p == page);
+    Frame {
+        shape,
+        size: size(shape),
+        scale: SCALE,
+        now: NOW,
+        pointer,
+        glow: 1.0,
+        pressed: None,
+        sink: 0.0,
+        tab: tab.unwrap_or(0) as f32,
+        travel: 1.0,
+        lively: true,
+    }
+}
+
+/// Pictures side by side on a backdrop that is light on the left and dark on the right.
+struct Sheet {
+    columns: usize,
+    count: usize,
+    px: Vec<u32>,
+}
+
+impl Sheet {
+    fn new(columns: usize, cells: usize) -> Self {
+        Self {
+            columns,
+            count: 0,
+            px: vec![0; columns * CELL.0 * CELL.1 * cells.div_ceil(columns)],
+        }
+    }
+
+    fn draw(&mut self, f: impl FnOnce(&mut Canvas)) {
+        let mut px = vec![0; CELL.0 * CELL.1];
+        f(&mut Canvas {
+            w: CELL.0,
+            h: CELL.1,
+            px: &mut px,
+        });
+        self.add(&px);
+    }
+
+    fn next_row(&mut self) {
+        self.count = self.count.next_multiple_of(self.columns);
+    }
+
+    fn add(&mut self, px: &[u32]) {
+        let (column, row) = (self.count % self.columns, self.count / self.columns);
+        let back = [0x00e9_ebee, 0x007b_93ad, 0x0026_282c][column % 3];
+        for (i, p) in px.iter().enumerate() {
+            let at = (row * CELL.1 + i / CELL.0) * CELL.0 * self.columns + column * CELL.0 + i % CELL.0;
+            let mix = |s: u32| ((p >> s & 255) + (back >> s & 255) * (255 - (p >> 24)) / 255).min(255) << s;
+            self.px[at] = mix(16) | mix(8) | mix(0);
+        }
+        self.count += 1;
+    }
+
+    fn save(&self, path: &str) -> std::io::Result<()> {
+        let w = self.columns * CELL.0;
+        let mut file = format!("P6 {w} {} 255\n", self.px.len() / w).into_bytes();
+        file.extend(
+            self.px
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+        );
+        std::fs::write(path, file)
+    }
+}
+
+fn base() -> State {
+    let mut s = State::default();
+    let art = (0..112 * 112).map(|i| {
+        let (x, y) = (i % 112, i / 112);
+        0xff00_0000 | (90 + x) << 16 | (40 + y / 2) << 8 | (200 - y)
+    });
+    s.set_art(Some(Image {
+        w: 112,
+        h: 112,
+        px: art.collect(),
+    }));
+    let track = Track {
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        playing: true,
+        can_previous: true,
+        can_next: true,
+        duration: 243_000,
+        position: 95_000,
+        as_of: NOW,
     };
-    let scenes: Vec<Setup> = vec![
-        Box::new(|s| {
+    s.set_track(Some(track), 0);
+    s.power = Some((78, false));
+    s
+}
+
+fn claude(s: &mut State, session: &str, at: u64) {
+    let kind = Kind::Permission {
+        tool: "Bash".into(),
+        key: 1,
+    };
+    let detail = "Run: npm install && npm run build".into();
+    s.claude(
+        Event {
+            session: session.into(),
+            project: "goodprint".into(),
+            detail,
+            kind,
+            window: 0,
+        },
+        at,
+        false,
+    );
+}
+
+fn meeting(s: &mut State, minutes: u64) {
+    let start = NOW + minutes * MINUTE;
+    let link = Some("https://meet.google.com/abc".into());
+    s.set_meetings(vec![Meeting {
+        start,
+        end: start + 30 * MINUTE,
+        title: "Weekly design review".into(),
+        link,
+    }]);
+}
+
+fn open(s: &mut State, page: Page) {
+    s.show(page);
+    s.hovered = true;
+}
+
+type Scene = fn(&mut State) -> Option<Action>;
+
+fn scenes() -> [Scene; 18] {
+    [
+        |s| {
             s.track = None;
             None
-        }),
-        Box::new(|_| None),
-        Box::new(|s| {
-            claude(s);
+        },
+        |_| None,
+        |s| {
+            let next = Track {
+                title: "Wait and see what happens".into(),
+                ..s.track.clone().unwrap()
+            };
+            s.set_track(Some(next), NOW);
             None
-        }),
-        Box::new(|s| {
-            claude(s);
-            s.claude(
-                Event {
-                    session: "b".into(),
-                    project: "x".into(),
-                    detail: String::new(),
-                    kind: Kind::Waiting,
-                    window: 0,
-                },
-                0,
-                true,
-            );
+        },
+        |s| {
+            claude(s, "a", 0);
+            claude(s, "b", 0);
             None
-        }),
-        Box::new(|s| {
+        },
+        |s| {
             meeting(s, 12);
             None
-        }),
-        Box::new(|s| {
-            s.act(Action::FocusToggle, now);
+        },
+        |s| {
+            s.act(Action::FocusToggle, NOW - 7 * MINUTE);
             None
-        }),
-        Box::new(|s| {
+        },
+        |s| {
+            s.set_power(Some((54, true)), NOW);
+            None
+        },
+        |s| {
+            s.device_connected("WH-1000XM5", Some(60), NOW);
+            None
+        },
+        |s| {
+            claude(s, "a", NOW);
+            None
+        },
+        |s| {
             meeting(s, 200);
             open(s, Page::Home);
             Some(Action::PlayPause)
-        }),
-        Box::new(|s| {
-            claude(s);
+        },
+        |s| {
+            claude(s, "a", NOW);
             open(s, Page::Home);
+            s.track.as_mut().unwrap().playing = false;
             Some(Action::DismissAlert)
-        }),
-        Box::new(|s| {
+        },
+        |s| {
+            s.track = None;
+            open(s, Page::Home);
+            None
+        },
+        |s| {
             open(s, Page::Shelf);
             None
-        }),
-        Box::new(|s| {
-            s.add_files(
-                [
-                    "C:\\a\\Invoice December.pdf",
-                    "C:\\b\\logo-final.png",
-                    "C:\\c\\صورة.jpg",
-                    "x\\4",
-                    "x\\5",
-                ]
-                .map(String::from)
-                .to_vec(),
-            );
+        },
+        |s| {
+            let files = [
+                "C:\\Invoice December.pdf",
+                "C:\\logo-final.png",
+                "C:\\notes.md",
+                "C:\\intro.mp4",
+                "C:\\Budget.xlsx",
+            ];
+            s.add_files(files.map(String::from).to_vec());
             open(s, Page::Shelf);
             Some(Action::ShelfOpen(1))
-        }),
-        Box::new(|s| {
+        },
+        |s| {
             for c in [
                 "https://example.com/a/very/long/link/that/does/not/fit/on/one/line/at/all",
                 "npm run dev",
-                "مرحبا بالعالم",
                 "Two\n  lines",
             ] {
                 s.add_clip(c.into());
             }
             open(s, Page::Clipboard);
             Some(Action::ClipCopy(0))
-        }),
-        Box::new(|s| {
+        },
+        |s| {
             open(s, Page::Focus);
             None
-        }),
-        Box::new(|s| {
-            s.act(Action::FocusToggle, now - 7 * MINUTE - 12_000);
+        },
+        |s| {
+            s.act(Action::FocusToggle, NOW - 7 * MINUTE - 12_000);
             open(s, Page::Focus);
             Some(Action::FocusReset)
-        }),
-        Box::new(|s| {
-            s.device_connected("WH-1000XM5", Some(60), now);
+        },
+        |s| {
+            s.set_art(None);
+            open(s, Page::Home);
             None
-        }),
-    ];
-
-    let (cell_w, cell_h) = (580usize, 330usize);
-    let (w, h) = (cell_w * 3, cell_h * scenes.len().div_ceil(3));
-    let mut sheet = vec![0x0058_7a96u32; w * h];
-    let mut lines = Lines::new(fonts);
-    for (n, scene) in scenes.iter().enumerate() {
-        let mut state = base();
-        let pointer = scene(&mut state);
-        // Chips are what an alert shrinks to.
-        let at = if n == 3 { now + 60_000 } else { now };
-        let shape = state.shape(at);
-        let mut px = vec![0; cell_w * cell_h];
-        let mut canvas = Canvas {
-            w: cell_w,
-            h: cell_h,
-            px: &mut px,
-        };
-        let frame = Frame {
-            shape,
-            size: size(shape),
-            fade: 1.0,
-            scale: SCALE,
-            pointer,
-            now: at,
-        };
-        draw(&state, &frame, &mut lines, &mut canvas);
-        for (i, p) in px.iter().enumerate() {
-            let out = &mut sheet[(n / 3 * cell_h + i / cell_w) * w + n % 3 * cell_w + i % cell_w];
-            let keep = 255 - (p >> 24);
-            let mix =
-                |shift: u32| ((p >> shift & 255) + (*out >> shift & 255) * keep / 255).min(255) << shift;
-            *out = mix(16) | mix(8) | mix(0);
-        }
-    }
-    let mut file = format!("P6 {w} {h} 255\n").into_bytes();
-    file.extend(
-        sheet
-            .iter()
-            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
-    );
-    std::fs::write(args.next().unwrap_or("preview.ppm".into()), file)
+        },
+    ]
 }

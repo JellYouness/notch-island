@@ -6,7 +6,8 @@ Native Rust with no browser engine inside.
 
 ## Use
 
-Start `notch-island.exe`. A thin handle appears at the top middle of the main screen.
+Start `notch-island.exe`. A thin handle appears at the top middle of the main screen. It moves only as much
+as Windows' own "Animation effects" setting allows.
 
 - **Point at it** to open it. The four icons are home, shelf, clipboard and focus timer.
 - **Shelf:** drop files on the handle, click one to open it, or drag it out. Files are never moved.
@@ -26,6 +27,7 @@ The island hides while another window is full screen.
     cargo build --release --target x86_64-pc-windows-gnu   # from Linux, with mingw-w64
     cargo build --release                                  # on Windows
     cargo test -p island-core
+    cargo run -p island-core --example preview -- regular.ttf bold.ttf preview.ppm   # every view in one picture
 
 `crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
 `crates/windows` holds the window and system events. A Mac app would be a third crate on the same core.
