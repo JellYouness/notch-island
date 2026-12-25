@@ -1,6 +1,6 @@
 {
-  "version": "0.8.0",
-  "file": "jazeera-notch-0.8.0.exe",
-  "sha256": "7a411f7a0002e1b1106233cad82b61c98f931901bfc60f6a84a1e084107bcb72",
-  "notes": "A calendar page: up to six calendars in one list of the next seven days, with buttons to show or hide each one. Add them under Settings, App, Calendars."
+  "version": "0.8.1",
+  "file": "jazeera-notch-0.8.1.exe",
+  "sha256": "e1a58fc745fe2b52274ad0362becb52c2f5ae1749e8d3ea2588687feca51ff38",
+  "notes": "The new Jazeera Notch icon. Long Arabic titles now keep their beginning."
 }
