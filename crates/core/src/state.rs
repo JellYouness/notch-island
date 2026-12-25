@@ -37,6 +37,8 @@ const SHELF_COUNT: usize = 40;
 pub const SHELF_ROWS: usize = 2;
 pub const SHELF_COLUMNS: usize = 4;
 pub const CLIP_ROWS: usize = 5;
+/// Profiles of an assistant that are visible at once.
+pub const PROFILE_ROWS: usize = 5;
 /// How many screens there is room to show.
 pub const SCREEN_COUNT: usize = 4;
 
@@ -95,6 +97,8 @@ pub enum Source {
     Device(String),
     /// A newer version of the island.
     Update,
+    /// A profile of this assistant was connected.
+    Connection(Agent),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,9 +210,12 @@ pub struct Profile {
     pub agent: Agent,
     /// The file that holds its hooks.
     pub file: String,
-    /// What tells it apart from the others.
-    pub detail: String,
+    pub name: String,
+    /// Its folder.
+    pub folder: String,
     pub connected: bool,
+    /// The person pointed to it, so it can also be taken off the list.
+    pub added: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -243,8 +250,12 @@ pub enum Action {
     /// Counted from the left.
     Screen(usize),
     Tab(Tab),
-    /// Connect or disconnect this profile.
+    /// Show the profiles of an assistant, or nothing to go back.
+    Assistant(Option<Agent>),
+    /// Connect or disconnect this one of the visible profiles.
     Connect(usize),
+    /// Take a profile off the list that the person had added.
+    ForgetProfile(usize),
     /// Look for a profile that is not in the list.
     FindProfile,
     Calendar,
@@ -286,6 +297,8 @@ pub enum Effect {
     CheckUpdate,
     /// Connect or disconnect the profile with this file.
     Connect(Agent, String),
+    /// Disconnect it and take it off the list.
+    ForgetProfile(Agent, String),
     FindProfile,
     /// Use the copied link, or forget the one in use.
     Calendar,
@@ -305,8 +318,10 @@ pub struct Body {
     pub screens: usize,
     /// The part of the settings on show.
     pub tab: Tab,
-    /// Profiles of the assistants that can be connected.
-    pub profiles: usize,
+    /// The settings show the profiles of this assistant.
+    pub assistant: Option<Agent>,
+    /// Which of the visible profiles can be taken off the list, one bit for each.
+    pub added: u8,
 }
 
 /// The alert at the top of the open island.
@@ -420,6 +435,8 @@ pub struct State {
     pub alerts: Vec<Alert>,
     pub page: Page,
     pub tab: Tab,
+    /// The assistant whose profiles the settings show.
+    pub assistant: Option<Agent>,
     pub links: Links,
     /// The pointer is on the island.
     pub hovered: bool,
@@ -512,9 +529,11 @@ impl State {
         }
         if self.hovered || self.dragging {
             let alert = alert.map(|_| Card::Plain);
+            let assistant = self.assistant().filter(|_| self.page == Page::Settings);
             let items = match self.page {
                 Page::Shelf => self.shelf.len().min(SHELF_ROWS * SHELF_COLUMNS),
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
+                Page::Settings if assistant.is_some() => self.list().0.min(PROFILE_ROWS),
                 _ => 0,
             };
             let meeting = self.page == Page::Home && self.meeting(now).is_some();
@@ -529,12 +548,19 @@ impl State {
                     _ => 0,
                 },
                 tab: self.tab,
-                profiles: self.links.profiles.len(),
+                assistant,
+                added: (0..items).fold(0, |bits, i| {
+                    let added = assistant.is_some() && self.profile(i).is_some_and(|p| p.added);
+                    bits | (added as u8) << i
+                }),
             });
             return Shape::Open { alert, body };
         }
         if let Some(top) = self.alert() {
-            let brief = matches!(top.source, Source::Power | Source::Device(_) | Source::Update);
+            let brief = matches!(
+                top.source,
+                Source::Power | Source::Device(_) | Source::Update | Source::Connection(_)
+            );
             return match now < self.open_until && self.look.cards() {
                 _ if brief => Shape::Notice,
                 true => Shape::Open { alert, body: None },
@@ -736,6 +762,18 @@ impl State {
         self.notice(Source::Update, title, version, Tone::Info, now, 12 * SECOND);
     }
 
+    pub fn connected(&mut self, agent: Agent, profile: &str, now: u64) {
+        let title = format!("{} connected", agent.product());
+        self.notice(
+            Source::Connection(agent),
+            title,
+            profile,
+            Tone::Good,
+            now,
+            4 * SECOND,
+        );
+    }
+
     pub fn updated(&mut self, version: &str, now: u64) {
         let title = "Jazeera Notch updated".into();
         self.notice(Source::Update, title, version, Tone::Good, now, 6 * SECOND);
@@ -791,6 +829,7 @@ impl State {
 
     pub fn show(&mut self, page: Page) {
         self.page = page;
+        self.assistant = None;
         self.scroll = 0;
     }
 
@@ -799,8 +838,26 @@ impl State {
         match self.page {
             Page::Shelf => (self.shelf.len(), SHELF_ROWS, SHELF_COLUMNS),
             Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
+            Page::Settings => match self.assistant() {
+                Some(agent) => (self.profiles(agent).count(), PROFILE_ROWS, 1),
+                None => (0, 0, 1),
+            },
             _ => (0, 0, 1),
         }
+    }
+
+    /// The assistant whose profiles are on show.
+    fn assistant(&self) -> Option<Agent> {
+        self.assistant.filter(|_| self.tab == Tab::Claude)
+    }
+
+    pub fn profiles(&self, agent: Agent) -> impl Iterator<Item = &Profile> {
+        self.links.profiles.iter().filter(move |p| p.agent == agent)
+    }
+
+    /// One of the visible profiles.
+    pub fn profile(&self, row: usize) -> Option<&Profile> {
+        self.profiles(self.assistant()?).nth(self.first_item() + row)
     }
 
     /// The first visible row.
@@ -854,10 +911,22 @@ impl State {
             }
             Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
             Action::Show(page) => self.show(page),
-            Action::Tab(tab) => self.tab = tab,
+            Action::Tab(tab) => {
+                self.tab = tab;
+                self.assistant = None;
+                self.scroll = 0;
+            }
+            Action::Assistant(assistant) => {
+                self.assistant = assistant;
+                self.scroll = 0;
+            }
             Action::Connect(i) => {
-                let profile = self.links.profiles.get(i)?;
+                let profile = self.profile(i)?;
                 return Some(Effect::Connect(profile.agent, profile.file.clone()));
+            }
+            Action::ForgetProfile(i) => {
+                let profile = self.profile(i)?;
+                return Some(Effect::ForgetProfile(profile.agent, profile.file.clone()));
             }
             Action::FindProfile => return Some(Effect::FindProfile),
             Action::Calendar => return Some(Effect::Calendar),

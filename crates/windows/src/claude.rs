@@ -7,7 +7,7 @@ use crate::settings::write_file;
 use island_core::ask::{Answer, decision};
 use island_core::claude::{
     Agent, CODEX_ARG, Kind, connect, connected_program, disconnect, hooks_beside, is_connected, is_outdated,
-    parse_hook,
+    parse_hook, profile_name,
 };
 use island_core::state::Profile;
 use std::cell::RefCell;
@@ -305,10 +305,6 @@ impl Processes {
     }
 }
 
-/// More would make the settings too tall.
-const MOST_CLAUDE: usize = 5;
-const MOST_CODEX: usize = 2;
-
 /// The profiles on this PC, with the files the person pointed to first.
 fn files(added: &[String]) -> Vec<(Agent, PathBuf)> {
     let added = added
@@ -332,41 +328,32 @@ pub fn hooks_file(chosen: &Path) -> Option<(Agent, PathBuf)> {
 }
 
 pub fn profiles(added: &[String]) -> Vec<Profile> {
-    let (mut claude, mut codex) = (0, 0);
-    let mut all = files(added);
-    all.retain(|(agent, _)| {
-        let (count, most) = match agent {
-            Agent::Claude => (&mut claude, MOST_CLAUDE),
-            Agent::Codex => (&mut codex, MOST_CODEX),
-        };
-        *count += 1;
-        *count <= most
-    });
-    let profile = |(agent, file): (Agent, PathBuf)| Profile {
-        agent,
-        detail: detail(&file),
-        connected: connected(&file),
-        file: file.to_string_lossy().into_owned(),
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let profile = |(agent, file): (Agent, PathBuf)| {
+        let (name, folder) = names(&file, home.as_deref());
+        let connected = connected(&file);
+        let file = file.to_string_lossy().into_owned();
+        Profile {
+            agent,
+            name,
+            folder,
+            connected,
+            added: added.iter().any(|a| a.eq_ignore_ascii_case(&file)),
+            file,
+        }
     };
-    all.into_iter().map(profile).collect()
+    files(added).into_iter().map(profile).collect()
 }
 
-/// The folder of a profile, short enough to tell it from the others.
-fn detail(file: &Path) -> String {
+/// What to call a profile, and its folder, short enough to tell it from the others.
+fn names(file: &Path, home: Option<&Path>) -> (String, String) {
     let folder = file.parent().unwrap_or(Path::new(""));
-    if !folder.is_dir() {
-        return "Not used on this PC yet".into();
-    }
-    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
-    match (folder.parent(), name(folder)) {
-        (parent, Some(own)) if parent == home.as_deref() => own,
+    let own = name(folder).unwrap_or_else(|| folder.display().to_string());
+    match folder.parent().filter(|p| Some(*p) != home).and_then(name) {
         // For example a project's own settings.
-        (Some(parent), Some(own)) => match name(parent) {
-            Some(above) => format!("{above}\\{own}"),
-            None => folder.display().to_string(),
-        },
-        _ => folder.display().to_string(),
+        Some(above) if own.starts_with('.') => (profile_name(&above), format!("{above}\\{own}")),
+        _ => (profile_name(&own), own),
     }
 }
 

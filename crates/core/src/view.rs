@@ -3,7 +3,7 @@
 
 use crate::ask::{Ask, Question};
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
-use crate::claude::Agent;
+use crate::claude::{Agent, Event};
 use crate::look::{Choice, STYLES, Style};
 use crate::motion::smooth;
 use crate::state::{
@@ -42,14 +42,25 @@ const PAD: f32 = 18.0;
 const CHIP_H: f32 = 22.0;
 /// The settings: a bar with their parts, then the lines of one part.
 const BAR_H: f32 = 42.0;
-const SWITCH_H: f32 = 50.0;
-const BUTTON_W: f32 = 104.0;
-const STYLES_H: f32 = 72.0;
-const CHOICE_H: f32 = 36.0;
+/// The lines stand in groups, each on a ground of its own.
+const GROUP_X: f32 = 10.0;
+const GROUP_R: f32 = 14.0;
+/// Where the text in a group begins and, from the other side, ends.
+const EDGE: f32 = 23.0;
+const ICON_W: f32 = 26.0;
+const LABEL_X: f32 = EDGE + ICON_W + 10.0;
+const AGENT_H: f32 = 46.0;
+const ERRAND_H: f32 = 50.0;
+const PROFILE_H: f32 = 38.0;
+const BACK_H: f32 = 34.0;
+const NOTE_H: f32 = 40.0;
+const BUTTON_W: f32 = 84.0;
+const STYLES_H: f32 = 74.0;
+const CHOICE_H: f32 = 40.0;
 /// The buttons of a choice, all answers together.
 const ANSWERS_W: f32 = 216.0;
 /// The row with a small picture of each screen.
-const SCREENS_H: f32 = 60.0;
+const SCREENS_H: f32 = 62.0;
 
 const BLACK: u32 = 0xff00_0000;
 const WHITE: u32 = 0xffff_ffff;
@@ -62,6 +73,8 @@ const TILE: u32 = 0x1f1c_1c1e;
 const CLAUDE: u32 = 0xffe5_8461;
 /// Codex, which has no colour of its own.
 const CODEX: u32 = 0xff9d_b2ff;
+/// The same, dark enough for a white sign.
+const CODEX_TILE: u32 = 0xff5b_74e6;
 const ORANGE: u32 = 0xffff_9f0a;
 const GREEN: u32 = 0xff30_d158;
 const BLUE: u32 = 0xff40_a0ff;
@@ -292,7 +305,7 @@ fn body_height(body: Body) -> f32 {
                 player + if body.meeting { MEETING_H } else { 0.0 }
             }
             Page::Focus => FOCUS_H,
-            Page::Settings => BAR_H + settings_rows(body).iter().map(|r| r.height()).sum::<f32>() + LIST_PAD,
+            Page::Settings => BAR_H + settings_rows(body).1 + 13.0,
             _ if body.items == 0 => EMPTY_H,
             Page::Shelf => body.items.div_ceil(SHELF_COLUMNS) as f32 * TILE_H + LIST_PAD,
             Page::Clipboard => body.items as f32 * ROW_H + LIST_PAD,
@@ -395,8 +408,11 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                 out.push((Rect { y: r.y + top, ..r }, Action::Tab(tab)));
             }
             top += BAR_H;
-            for row in settings_rows(body) {
-                let mut add = |r: Rect, action| out.push((Rect { y: r.y + top, ..r }, action));
+            for (row, y) in settings_rows(body).0 {
+                let mut add = |r: Rect, action| {
+                    let y = r.y + top + y;
+                    out.push((Rect { y, ..r }, action));
+                };
                 match row {
                     Row::Styles => {
                         for (i, style) in STYLES.into_iter().enumerate() {
@@ -411,14 +427,21 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     Row::Screens => {
                         (0..body.screens).for_each(|i| add(screen(i, body.screens), Action::Screen(i)));
                     }
-                    // The whole line switches it.
-                    Row::Profile(i) => add(
-                        Rect::new(PAD, 2.0, OPEN_W - PAD * 2.0, SWITCH_H - 4.0),
-                        Action::Connect(i),
-                    ),
-                    Row::Button(action) => add(row_button(), action),
+                    Row::Agent(agent) => add(line(AGENT_H), Action::Assistant(Some(agent))),
+                    Row::Back(_) => add(line(BACK_H), Action::Assistant(None)),
+                    Row::Profile(i) => {
+                        if body.added >> i & 1 == 1 {
+                            add(
+                                Rect::new(OPEN_W - EDGE - 18.0, 3.0, 28.0, PROFILE_H - 6.0),
+                                Action::ForgetProfile(i),
+                            );
+                        }
+                        add(line(PROFILE_H), Action::Connect(i));
+                    }
+                    Row::Find => add(line(PROFILE_H), Action::FindProfile),
+                    Row::Errand(action) => add(row_button(), action),
+                    Row::Note(_) | Row::Gap => {}
                 }
-                top += row.height();
             }
         }
         Page::Shelf => {
@@ -454,8 +477,8 @@ fn focus_circles(adjust: bool) -> &'static [(Action, f32)] {
 
 /// The middle of a style's swatch.
 fn swatch(i: usize) -> (f32, f32) {
-    let step = (OPEN_W - PAD * 2.0 - 24.0) / (STYLES.len() - 1) as f32;
-    (PAD + 12.0 + step * i as f32, 46.0)
+    let step = (OPEN_W - EDGE * 2.0 - 24.0) / (STYLES.len() - 1) as f32;
+    (EDGE + 12.0 + step * i as f32, 46.0)
 }
 
 const TABS: [(Tab, &str); 4] = [
@@ -466,15 +489,24 @@ const TABS: [(Tab, &str); 4] = [
 ];
 
 /// A line of the settings.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Row {
     Styles,
     Choice(Choice),
     Screens,
-    /// Whether this profile of an assistant is connected.
+    /// Leads to the profiles of an assistant.
+    Agent(Agent),
+    /// Leads back from them.
+    Back(Agent),
+    /// Whether this one of the visible profiles is connected.
     Profile(usize),
+    /// Leads to a file that is not in the list.
+    Find,
     /// Something to do, with a button for it.
-    Button(Action),
+    Errand(Action),
+    Note(Agent),
+    /// Between two groups.
+    Gap,
 }
 
 impl Row {
@@ -483,53 +515,96 @@ impl Row {
             Row::Styles => STYLES_H,
             Row::Choice(_) => CHOICE_H,
             Row::Screens => SCREENS_H,
-            Row::Profile(_) | Row::Button(_) => SWITCH_H,
+            Row::Agent(_) => AGENT_H,
+            Row::Back(_) => BACK_H,
+            Row::Profile(_) | Row::Find => PROFILE_H,
+            Row::Errand(_) => ERRAND_H,
+            Row::Note(_) => NOTE_H,
+            Row::Gap => GAP,
+        }
+    }
+
+    /// Whether it stands on the ground of a group.
+    fn grouped(self) -> bool {
+        !matches!(self, Row::Back(_) | Row::Note(_) | Row::Gap)
+    }
+
+    /// Where the text begins, and with it the line that separates it from the row above.
+    fn indent(self) -> f32 {
+        match self {
+            Row::Agent(_) | Row::Errand(_) => LABEL_X,
+            Row::Profile(_) | Row::Find => PROFILE_X,
+            _ => EDGE,
         }
     }
 }
 
-fn settings_rows(body: Body) -> Vec<Row> {
-    match body.tab {
-        Tab::Look => vec![
+/// The lines below the bar, each with its top, and the height of all.
+fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
+    let rows = match (body.tab, body.assistant) {
+        (Tab::Look, _) => vec![
             Row::Styles,
+            Row::Gap,
             Row::Choice(Choice::Shape),
             Row::Choice(Choice::Music),
         ],
-        Tab::Place if body.screens > 0 => vec![Row::Choice(Choice::Place), Row::Screens],
-        Tab::Place => vec![Row::Choice(Choice::Place)],
-        Tab::Claude => {
-            let mut rows: Vec<Row> = (0..body.profiles).map(Row::Profile).collect();
-            rows.push(Row::Button(Action::FindProfile));
-            rows.push(Row::Choice(Choice::Alerts));
+        (Tab::Place, _) if body.screens > 0 => vec![Row::Choice(Choice::Place), Row::Screens],
+        (Tab::Place, _) => vec![Row::Choice(Choice::Place)],
+        (Tab::Claude, None) => vec![
+            Row::Agent(Agent::Claude),
+            Row::Agent(Agent::Codex),
+            Row::Gap,
+            Row::Choice(Choice::Alerts),
+        ],
+        (Tab::Claude, Some(agent)) => {
+            let mut rows = vec![Row::Back(agent)];
+            rows.extend((0..body.items).map(Row::Profile));
+            rows.extend([Row::Find, Row::Note(agent)]);
             rows
         }
-        Tab::App => [Action::CheckUpdate, Action::Calendar, Action::ForgetClips]
-            .map(Row::Button)
-            .to_vec(),
-    }
+        (Tab::App, _) => vec![
+            Row::Errand(Action::CheckUpdate),
+            Row::Errand(Action::Calendar),
+            Row::Errand(Action::ForgetClips),
+        ],
+    };
+    let mut y = 0.0;
+    let placed = rows.into_iter().map(|row| {
+        let top = y;
+        y += row.height();
+        (row, top)
+    });
+    (placed.collect(), y)
+}
+
+const PROFILE_X: f32 = EDGE + 28.0;
+
+/// All of a line that is one large button.
+fn line(height: f32) -> Rect {
+    Rect::new(GROUP_X, 0.0, OPEN_W - GROUP_X * 2.0, height)
 }
 
 /// The button for one part of the settings, below the island's tabs.
 fn tab_button(i: usize) -> Rect {
-    let w = (OPEN_W - PAD * 2.0) / TABS.len() as f32;
-    Rect::new(PAD + w * i as f32, 2.0, w, 30.0)
+    let w = (OPEN_W - GROUP_X * 2.0) / TABS.len() as f32;
+    Rect::new(GROUP_X + w * i as f32, 2.0, w, 30.0)
 }
 
 /// The button for one answer, within its line.
 fn answer(i: usize, of: usize) -> Rect {
     let w = ANSWERS_W / of as f32;
-    let x = OPEN_W - PAD - ANSWERS_W + w * i as f32;
-    Rect::new(x, 4.0, w, 28.0)
+    let x = OPEN_W - EDGE + 7.0 - ANSWERS_W + w * i as f32;
+    Rect::new(x, 6.0, w, 28.0)
 }
 
 fn row_button() -> Rect {
-    Rect::new(OPEN_W - PAD - BUTTON_W, 9.0, BUTTON_W, 32.0)
+    Rect::new(OPEN_W - EDGE + 5.0 - BUTTON_W, 10.0, BUTTON_W, 30.0)
 }
 
 /// The place of one screen's picture, within its line.
 fn screen(i: usize, of: usize) -> Rect {
     let w = ANSWERS_W / SCREEN_COUNT as f32;
-    let x = OPEN_W - PAD - w * (of - i) as f32;
+    let x = OPEN_W - EDGE + 7.0 - w * (of - i) as f32;
     Rect::new(x, 4.0, w, SCREENS_H - 8.0)
 }
 
@@ -1115,20 +1190,22 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         }
     }
 
+    fn agent_icon(&mut self, agent: Agent, x: f32, y: f32, u: f32, color: u32) {
+        if agent == Agent::Claude {
+            return self.spark(x, y, u, color);
+        }
+        // A prompt that waits for input.
+        self.line((x - 5.2 * u, y - 4.2 * u), (x - 1.0 * u, y), 1.9 * u, color);
+        self.line((x - 1.0 * u, y), (x - 5.2 * u, y + 4.2 * u), 1.9 * u, color);
+        let y = y + 4.4 * u;
+        self.line((x + 0.8 * u, y), (x + 5.4 * u, y), 1.9 * u, color);
+    }
+
     fn source_icon(&mut self, source: &Source, x: f32, y: f32, u: f32, color: u32) {
         match source {
-            Source::Claude(e) if e.agent == Agent::Codex => {
-                // A prompt that waits for input.
-                self.line((x - 5.2 * u, y - 4.2 * u), (x - 1.0 * u, y), 1.9 * u, color);
-                self.line((x - 1.0 * u, y), (x - 5.2 * u, y + 4.2 * u), 1.9 * u, color);
-                self.line(
-                    (x + 0.8 * u, y + 4.4 * u),
-                    (x + 5.4 * u, y + 4.4 * u),
-                    1.9 * u,
-                    color,
-                );
+            Source::Claude(Event { agent, .. }) | Source::Connection(agent) => {
+                self.agent_icon(*agent, x, y, u, color)
             }
-            Source::Claude(_) => self.spark(x, y, u, color),
             Source::Meeting(_) => self.calendar(x, y, u, color),
             Source::Focus => self.timer(x, y, u, color),
             Source::Device(_) => self.bluetooth(x, y, u, color),
@@ -1761,20 +1838,169 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             self.segment(tab_button(i), label, Action::Tab(tab), tab == body.tab);
         }
         self.y += BAR_H;
-        for row in settings_rows(body) {
+        let (rows, _) = settings_rows(body);
+        for group in rows.split(|(row, _)| !row.grouped()).filter(|g| !g.is_empty()) {
+            let h = group.iter().map(|(row, _)| row.height()).sum();
+            let (x, y) = (GROUP_X, group[0].1);
+            self.fill(x, y, OPEN_W - x * 2.0, h, GROUP_R, TILE);
+            for (row, y) in &group[1..] {
+                let (x, s) = (row.indent(), self.frame.scale);
+                // One pixel, however large the screen shows things.
+                self.tint(x, *y, OPEN_W - GROUP_X - x, 1.0 / s, 0.0, WHITE, 0.09);
+            }
+        }
+        let top = self.y;
+        for (row, y) in rows {
+            self.y = top + y;
             match row {
                 Row::Styles => self.styles(),
                 Row::Choice(choice) => self.choice(choice),
                 Row::Screens => {
-                    self.text("Screens", PAD, 25.0, 13.0, Weight::Regular, WHITE, 100.0);
+                    self.text("Screens", EDGE, 27.0, 13.0, Weight::Regular, WHITE, 100.0);
                     for i in 0..body.screens {
                         self.screen(i, body.screens);
                     }
                 }
-                Row::Profile(i) => self.connection(i),
-                Row::Button(action) => self.errand(action),
+                Row::Agent(agent) => self.assistant(agent),
+                Row::Back(agent) => self.back(agent),
+                Row::Profile(i) => self.profile(i),
+                Row::Find => self.find(),
+                Row::Errand(action) => self.errand(action),
+                Row::Note(agent) => self.note(agent),
+                Row::Gap => {}
             }
-            self.y += row.height();
+        }
+        if let Some(agent) = body.assistant {
+            self.y = top + BACK_H;
+            let total = self.state.profiles(agent).count();
+            self.scrollbar(body.items, total, body.items as f32 * PROFILE_H);
+        }
+        self.y = top;
+    }
+
+    /// Lights up a line that is one large button.
+    fn highlight(&mut self, height: f32, action: Action) {
+        let (r, glow) = (line(height), self.glow(action));
+        self.tint(
+            r.x + 3.0,
+            3.0,
+            r.w - 6.0,
+            r.h - 6.0,
+            GROUP_R - 3.0,
+            WHITE,
+            0.09 * glow,
+        );
+    }
+
+    /// A white sign on a coloured tile.
+    fn badge(&mut self, middle: f32, color: u32) -> (f32, f32) {
+        self.fill(EDGE, middle - ICON_W / 2.0, ICON_W, ICON_W, 7.5, color);
+        (EDGE + ICON_W / 2.0, middle)
+    }
+
+    fn chevron(&mut self, x: f32, y: f32, way: f32, color: u32) {
+        self.line((x - 2.2 * way, y - 4.4), (x + 2.2 * way, y), 1.8, color);
+        self.line((x + 2.2 * way, y), (x - 2.2 * way, y + 4.4), 1.8, color);
+    }
+
+    fn assistant(&mut self, agent: Agent) {
+        let action = Action::Assistant(Some(agent));
+        self.highlight(AGENT_H, action);
+        let middle = AGENT_H / 2.0;
+        let (x, y) = self.badge(
+            middle,
+            if agent == Agent::Claude {
+                CLAUDE
+            } else {
+                CODEX_TILE
+            },
+        );
+        self.agent_icon(agent, x, y, 1.05, WHITE);
+        self.text(
+            agent.product(),
+            LABEL_X,
+            middle,
+            13.0,
+            Weight::Regular,
+            WHITE,
+            120.0,
+        );
+        let mut on = self.state.profiles(agent).filter(|p| p.connected);
+        let status = match (on.next(), on.count()) {
+            (None, _) => "Off".into(),
+            (Some(one), 0) => one.name.clone(),
+            (Some(_), more) => format!("{} profiles", more + 1),
+        };
+        let edge = OPEN_W - EDGE;
+        self.aligned(
+            &status,
+            edge - 13.0,
+            middle,
+            13.0,
+            Weight::Regular,
+            GREY,
+            130.0,
+            1.0,
+        );
+        let color = self.lit(GREY, action);
+        self.chevron(edge - 2.0, middle, 1.0, color);
+    }
+
+    fn back(&mut self, agent: Agent) {
+        let action = Action::Assistant(None);
+        let color = self.lit(GREY, action);
+        let y = BACK_H / 2.0 - 3.0;
+        self.chevron(EDGE - 3.0, y, -1.0, color);
+        self.text(agent.product(), EDGE + 8.0, y, 13.5, Weight::Bold, WHITE, 200.0);
+    }
+
+    fn profile(&mut self, i: usize) {
+        let Some(profile) = self.state.profile(i) else {
+            return;
+        };
+        let action = Action::Connect(i);
+        self.highlight(PROFILE_H, action);
+        let (x, y) = (EDGE + 9.0, PROFILE_H / 2.0);
+        let k = self.press(action);
+        if profile.connected {
+            self.circle(x, y, 9.0 * k, GREEN, 1.0);
+            self.line((x - 3.8, y + 0.2), (x - 1.0, y + 3.0), 1.9, WHITE);
+            self.line((x - 1.0, y + 3.0), (x + 4.0, y - 3.2), 1.9, WHITE);
+        } else {
+            let (r, color) = (8.3 * k, self.lit(GREY, action));
+            self.outline(x - r, y - r, r * 2.0, r * 2.0, r, 1.4, color);
+        }
+        self.text(&profile.name, PROFILE_X, y, 13.0, Weight::Regular, WHITE, 120.0);
+        let mut edge = OPEN_W - EDGE;
+        if profile.added {
+            let action = Action::ForgetProfile(i);
+            let color = self.lit(GREY, action);
+            self.cross(edge - 4.0, y, 3.6 * self.press(action), 1.5, color);
+            edge -= 18.0;
+        }
+        let room = edge - PROFILE_X - 128.0;
+        self.aligned(&profile.folder, edge, y, 11.5, Weight::Regular, GREY, room, 1.0);
+    }
+
+    fn find(&mut self) {
+        let action = Action::FindProfile;
+        self.highlight(PROFILE_H, action);
+        let (x, y) = (EDGE + 9.0, PROFILE_H / 2.0);
+        let r = 5.0 * self.press(action);
+        self.line((x - r, y), (x + r, y), 1.7, BLUE);
+        self.line((x, y - r), (x, y + r), 1.7, BLUE);
+        let label = "Add a profile...";
+        self.text(label, PROFILE_X, y, 13.0, Weight::Regular, BLUE, 200.0);
+    }
+
+    fn note(&mut self, agent: Agent) {
+        let second = match agent {
+            Agent::Claude => "Restart sessions that are already open.",
+            Agent::Codex => "Codex asks once if you trust the island.",
+        };
+        let first = "Click a profile to connect it. A copy of its settings is kept.";
+        for (text, y) in [(first, 15.0), (second, 30.0)] {
+            self.text(text, EDGE, y, 11.0, Weight::Regular, GREY, OPEN_W - EDGE * 2.0);
         }
     }
 
@@ -1790,13 +2016,13 @@ impl<R: Rasterize> Pen<'_, '_, R> {
 
     fn styles(&mut self) {
         let look = self.state.look;
-        self.text("Look", PAD, 16.0, 13.0, Weight::Bold, WHITE, 120.0);
+        self.text("Look", EDGE, 16.0, 13.0, Weight::Regular, WHITE, 120.0);
         // The name follows the pointer, since a swatch alone does not say it.
         let named = match self.frame.pointer {
             Some(Action::Style(style)) => style,
             _ => look.style,
         };
-        let edge = OPEN_W - PAD;
+        let edge = OPEN_W - EDGE;
         self.aligned(named.name(), edge, 16.0, 12.5, Weight::Regular, GREY, 180.0, 1.0);
         for (i, style) in STYLES.into_iter().enumerate() {
             let (x, y) = swatch(i);
@@ -1820,10 +2046,10 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         let middle = all.y + all.h / 2.0;
         let hint = choice == Choice::Place && look.manual();
         let y = middle - if hint { 7.0 } else { 0.0 };
-        self.text(choice.label(), PAD, y, 13.0, Weight::Regular, WHITE, 100.0);
+        self.text(choice.label(), EDGE, y, 13.0, Weight::Regular, WHITE, 100.0);
         if hint {
             let y = middle + 8.0;
-            self.text("Drag the island", PAD, y, 11.0, Weight::Regular, GREY, 100.0);
+            self.text("Drag the island", EDGE, y, 11.0, Weight::Regular, GREY, 100.0);
         }
         self.fill(all.x, all.y, all.w, all.h, 9.0, TILE);
         let answers = choice.answers();
@@ -1831,30 +2057,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             let action = Action::Choose(choice, i);
             self.segment(answer(i, answers.len()), label, action, look.answer(choice) == i);
         }
-    }
-
-    /// A title with a line of explanation, left of a control.
-    fn titled(&mut self, title: &str, detail: &str) {
-        self.text(title, PAD, 17.0, 13.0, Weight::Regular, WHITE, 200.0);
-        self.text(detail, PAD, 34.0, 11.5, Weight::Regular, GREY, 208.0);
-    }
-
-    fn connection(&mut self, i: usize) {
-        let Some(profile) = self.state.links.profiles.get(i) else {
-            return;
-        };
-        let name = match profile.agent {
-            Agent::Claude => "Claude Code",
-            Agent::Codex => "Codex",
-        };
-        let on = profile.connected;
-        self.titled(name, &profile.detail);
-        let (x, y) = (OPEN_W - PAD - 42.0, SWITCH_H / 2.0 - 12.0);
-        let action = Action::Connect(i);
-        self.fill(x, y, 42.0, 24.0, 12.0, if on { GREEN } else { RAISED });
-        self.tint(x, y, 42.0, 24.0, 12.0, WHITE, 0.15 * self.glow(action));
-        let knob = if on { x + 30.0 } else { x + 12.0 };
-        self.circle(knob, y + 12.0, 10.0 * self.press(action), WHITE, 1.0);
     }
 
     fn errand(&mut self, action: Action) {
@@ -1868,7 +2070,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                     Updates::Installing => (version, "Installing the new version".into(), "Wait..."),
                 }
             }
-            Action::FindProfile => ("Another profile", "Pick its settings file".into(), "Choose..."),
             Action::Calendar if links.calendar => ("Calendar", "Connected".into(), "Remove"),
             Action::Calendar => ("Calendar", "Copy your iCal link first".into(), "Use link"),
             _ => {
@@ -1880,7 +2081,21 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 ("Clipboard history", detail, "Clear")
             }
         };
-        self.titled(title, &detail);
+        let color = match action {
+            Action::CheckUpdate => BLUE,
+            Action::Calendar => RED,
+            _ => ORANGE,
+        };
+        let middle = ERRAND_H / 2.0;
+        let (x, y) = self.badge(middle, color);
+        match action {
+            Action::CheckUpdate => self.tray(x, y, 1.0, WHITE),
+            Action::Calendar => self.calendar(x, y, 1.0, WHITE),
+            _ => self.clipboard_icon(x, y, 1.0, WHITE),
+        }
+        let room = row_button().x - LABEL_X - 6.0;
+        self.text(title, LABEL_X, middle - 8.5, 13.0, Weight::Regular, WHITE, room);
+        self.text(&detail, LABEL_X, middle + 8.5, 11.5, Weight::Regular, GREY, room);
         self.button(row_button(), action, label, false);
     }
 
@@ -1941,6 +2156,7 @@ fn file_color(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PROFILE_ROWS;
 
     struct Blocks;
     impl Rasterize for Blocks {
@@ -1965,7 +2181,8 @@ mod tests {
             adjust: page == Page::Focus,
             screens: if page == Page::Settings { 2 } else { 0 },
             tab: Tab::Look,
-            profiles: 3,
+            assistant: None,
+            added: 0,
         };
         Shape::Open {
             alert: alert.then_some(Card::Plain),
@@ -2061,6 +2278,19 @@ mod tests {
         Shape::Open { alert, body }
     }
 
+    fn profiles(items: usize) -> Shape {
+        let Shape::Open { alert, body } = settings(Tab::Claude) else {
+            unreachable!()
+        };
+        let body = body.map(|b| Body {
+            items,
+            assistant: Some(Agent::Claude),
+            added: 1,
+            ..b
+        });
+        Shape::Open { alert, body }
+    }
+
     fn frame(shape: Shape) -> Frame {
         Frame {
             shape,
@@ -2099,6 +2329,7 @@ mod tests {
             settings(Tab::Place),
             settings(Tab::Claude),
             settings(Tab::App),
+            profiles(PROFILE_ROWS),
         ] {
             let (full, room) = (size(shape), margin(shape));
             // One pixel of slack around what the platform would allocate.
@@ -2166,6 +2397,7 @@ mod tests {
             settings(Tab::Place),
             settings(Tab::Claude),
             settings(Tab::App),
+            profiles(PROFILE_ROWS),
         ] {
             let (w, h) = size(shape);
             for (r, action) in targets(shape) {
@@ -2230,10 +2462,13 @@ mod tests {
         let profile = |agent| crate::state::Profile {
             agent,
             file: "f".into(),
-            detail: "d".into(),
-            connected: false,
+            name: "n".into(),
+            folder: "d".into(),
+            connected: true,
+            added: true,
         };
-        state.links.profiles = [Agent::Claude, Agent::Claude, Agent::Codex].map(profile).to_vec();
+        state.links.profiles = [Agent::Claude; 3].map(profile).to_vec();
+        (state.tab, state.assistant) = (Tab::Claude, Some(Agent::Claude));
         let (question, first) = asking(largest_question());
         let (permit, second) = asking(largest_permit());
         for (state, shape, pointer) in [
@@ -2246,7 +2481,10 @@ mod tests {
         for (shape, pointer, only) in [
             (look, Action::Style(Style::Plum), None),
             (settings(Tab::Place), Action::Screen(1), None),
-            (settings(Tab::Claude), Action::Connect(2), None),
+            (settings(Tab::Claude), Action::Assistant(Some(Agent::Codex)), None),
+            (profiles(3), Action::Connect(2), None),
+            (profiles(3), Action::ForgetProfile(0), None),
+            (profiles(3), Action::FindProfile, None),
             (settings(Tab::App), Action::CheckUpdate, None),
             (home, Action::PlayPause, None),
             (home, Action::PlayPause, wave_spot(home)),

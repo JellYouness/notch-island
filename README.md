@@ -18,8 +18,8 @@ as Windows' own "Animation effects" setting allows.
   quitting. Copies that password managers mark as private are skipped.
 - **Meetings:** copy your calendar's private iCal link, then choose "Use link" under Settings, App. The link is
   stored encrypted for your Windows account.
-- **Claude Code and Codex:** under Settings, Claude, every profile found on this PC has its own
-  switch. If yours is missing, choose "Another profile" and pick its settings file. When a session on this PC wants to run
+- **Claude Code and Codex:** under Settings, Claude, open one of the two and click the profiles to connect. If yours
+  is missing, choose "Add a profile..." and pick its settings file. When a session on this PC wants to run
   something, a card shows what it is, with Deny, Allow and, where Claude offers it, Always allow. Questions with
   options can be answered there too. Closing a card leaves the decision to the session's own window.
   - Claude Code shows its own prompt at the same time, and whichever you answer first counts.

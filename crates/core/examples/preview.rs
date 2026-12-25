@@ -326,25 +326,50 @@ fn open(s: &mut State, page: Page) {
 
 type Scene = fn(&mut State) -> Option<Action>;
 
-fn scenes() -> [Scene; 33] {
+fn profiles() -> Vec<Profile> {
+    [
+        (Agent::Claude, "Default", ".claude", false),
+        (Agent::Claude, "Work", ".claude-work-be5f86", true),
+        (Agent::Claude, "Goodprint", "goodprint\\.claude", false),
+        (Agent::Claude, "Personal", ".claude-personal", false),
+        (Agent::Claude, "School", ".claude-school", false),
+        (Agent::Claude, "Test", ".claude-test", false),
+        (Agent::Claude, "Old", ".claude-old", false),
+        (Agent::Codex, "Default", ".codex", false),
+    ]
+    .map(|(agent, name, folder, connected)| Profile {
+        agent,
+        file: String::new(),
+        name: name.into(),
+        folder: folder.into(),
+        connected,
+        added: name == "Goodprint",
+    })
+    .to_vec()
+}
+
+fn scenes() -> [Scene; 35] {
     use serde_json::json;
     [
         |s| {
-            s.links.profiles = [
-                (Agent::Claude, ".claude", false),
-                (Agent::Claude, ".claude-work-be5f86", true),
-                (Agent::Codex, "Not used on this PC yet", false),
-            ]
-            .map(|(agent, detail, connected)| Profile {
-                agent,
-                file: String::new(),
-                detail: detail.into(),
-                connected,
-            })
-            .to_vec();
+            s.links.profiles = profiles();
             s.tab = Tab::Claude;
             open(s, Page::Settings);
-            Some(Action::Connect(0))
+            Some(Action::Assistant(Some(Agent::Claude)))
+        },
+        |s| {
+            s.links.profiles = profiles();
+            open(s, Page::Settings);
+            s.act(Action::Tab(Tab::Claude), NOW);
+            s.act(Action::Assistant(Some(Agent::Claude)), NOW);
+            Some(Action::Connect(2))
+        },
+        |s| {
+            s.links.profiles = profiles();
+            open(s, Page::Settings);
+            s.act(Action::Tab(Tab::Claude), NOW);
+            s.act(Action::Assistant(Some(Agent::Codex)), NOW);
+            None
         },
         |s| {
             s.links.updates = Updates::Found("0.6.0".into());
