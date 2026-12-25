@@ -372,6 +372,8 @@ fn start(updated: bool) -> Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // The number it has in build.rs.
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _))?,
             lpszClassName: CLASS,
             ..Default::default()
         };

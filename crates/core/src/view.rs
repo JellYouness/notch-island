@@ -2483,6 +2483,21 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         (EDGE + ICON_W / 2.0, middle)
     }
 
+    /// The app's own icon, in place of a badge.
+    fn logo(&mut self, middle: f32) {
+        // Its drawing is 1024 wide: left, top, width, height, corner and colour.
+        let k = ICON_W / 1024.0;
+        for (x, y, w, h, r, color) in [
+            (0.0, 0.0, 1024.0, 1024.0, 295.0, 0xff0b_4d9e),
+            (142.0, 190.0, 740.0, 644.0, 206.0, 0xff2a_a0f8),
+            (230.0, 252.0, 564.0, 408.0, 160.0, 0xff7e_d8f6),
+            (318.0, 314.0, 388.0, 164.0, 82.0, WHITE),
+        ] {
+            let top = middle - ICON_W / 2.0;
+            self.fill(EDGE + x * k, top + y * k, w * k, h * k, r * k, color);
+        }
+    }
+
     fn chevron(&mut self, x: f32, y: f32, way: f32, color: u32) {
         self.line((x - 2.2 * way, y - 4.4), (x + 2.2 * way, y), 1.8, color);
         self.line((x + 2.2 * way, y), (x - 2.2 * way, y + 4.4), 1.8, color);
@@ -2814,15 +2829,12 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 ("Clipboard history", detail, "Clear")
             }
         };
-        let color = match action {
-            Action::CheckUpdate => BLUE,
-            _ => ORANGE,
-        };
         let middle = ERRAND_H / 2.0;
-        let (x, y) = self.badge(middle, color);
-        match action {
-            Action::CheckUpdate => self.tray(x, y, 1.0, WHITE),
-            _ => self.clipboard_icon(x, y, 1.0, WHITE),
+        if action == Action::CheckUpdate {
+            self.logo(middle);
+        } else {
+            let (x, y) = self.badge(middle, ORANGE);
+            self.clipboard_icon(x, y, 1.0, WHITE);
         }
         let room = row_button().x - LABEL_X - 6.0;
         self.text(title, LABEL_X, middle - 8.5, 13.0, Weight::Regular, WHITE, room);
