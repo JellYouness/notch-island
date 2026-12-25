@@ -1,6 +1,6 @@
 {
-  "version": "0.4.0",
-  "file": "notch-island-0.4.0.exe",
-  "sha256": "b0ddee0bc06ab0f36e366a15dea7594ec5d8eda7692539b07b686bbdbdd68c9f",
-  "notes": "Drag the island anywhere, choose its screen, and no more shifting text in settings."
+  "version": "0.5.0",
+  "file": "jazeera-notch-0.5.0.exe",
+  "sha256": "3ca33b42c67f092776fdc0347e8c1e527ee453c833f7281c892acf741381babc",
+  "notes": "Allow, deny and answer Claude Code and Codex from the island. Show it on one or both screens. Settings are now sorted into tabs. New name: Jazeera Notch."
 }
