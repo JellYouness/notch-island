@@ -20,7 +20,8 @@ as Windows' own "Animation effects" setting allows.
 - **Claude Code:** right-click the island, then "Connect Claude Code...". This adds hooks to Claude Code's
   `settings.json` and keeps a copy of the original beside it. It covers sessions on this PC, not cloud sessions.
   Connect again if you move the program.
-- **Settings:** three kinds of glass, plain colours or your own picture; notch or floating; left, middle or right;
+- **Settings:** three kinds of glass, plain colours or your own picture; notch or floating; left, middle, right or
+  dragged anywhere; which screen;
   whether music shows while closed; whether Claude and meetings open a card or only show an icon. Glass copies the
   part of the screen behind the island once a second while something is on show. The copy never leaves memory.
 - **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when

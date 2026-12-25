@@ -16,6 +16,8 @@ pub struct Settings {
     pub look: Look,
     /// The picture behind the island, for the style that shows one.
     pub picture: Option<String>,
+    /// The name of the screen the island is on, if not the main one.
+    pub screen: Option<String>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -51,6 +53,7 @@ impl Settings {
             calendar: v["calendar"].as_str().and_then(decrypt),
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
+            screen: v["screen"].as_str().map(String::from),
         }
     }
 
@@ -62,6 +65,7 @@ impl Settings {
             "calendar": calendar,
             "look": self.look.encode(),
             "picture": self.picture,
+            "screen": self.screen,
         });
         write_file(&path, &format!("{v:#}\n"))
     }

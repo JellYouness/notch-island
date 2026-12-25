@@ -30,6 +30,8 @@ const SHELF_COUNT: usize = 40;
 pub const SHELF_ROWS: usize = 2;
 pub const SHELF_COLUMNS: usize = 4;
 pub const CLIP_ROWS: usize = 5;
+/// How many screens there is room to show.
+pub const SCREEN_COUNT: usize = 4;
 
 /// What is playing, for when it has no cover.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -147,6 +149,8 @@ pub enum Action {
     Style(Style),
     /// The number of the answer.
     Choose(Choice, usize),
+    /// Counted from the left.
+    Screen(usize),
 }
 
 /// Things only the platform can do.
@@ -175,6 +179,8 @@ pub struct Body {
     pub track: bool,
     /// The focus timer's length can be changed.
     pub adjust: bool,
+    /// Screens to choose from, or 0 when there is only one.
+    pub screens: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -182,6 +188,8 @@ pub enum Shape {
     /// A thin handle on the edge of the screen.
     #[default]
     Rest,
+    /// The same away from the edge, where it has to be easier to point at.
+    Grip,
     /// The cover and a moving wave.
     MusicChip,
     AlertChip,
@@ -257,6 +265,10 @@ pub struct State {
     pub look: Look,
     /// What the island is filled with, toned already: what is behind glass, or a picture.
     pub backdrop: Option<Image>,
+    /// The width of each screen for a height of 1, from left to right.
+    pub screens: Vec<f32>,
+    /// The one the island is on.
+    pub screen: usize,
     /// The person has chosen a picture before.
     pub has_picture: bool,
     pub track: Option<Track>,
@@ -326,6 +338,10 @@ impl State {
                 meeting,
                 track: self.track.is_some(),
                 adjust: self.focus.adjustable(),
+                screens: match self.screens.len() {
+                    2.. if self.page == Page::Settings => self.screens.len().min(SCREEN_COUNT),
+                    _ => 0,
+                },
             });
             return Shape::Open { alert, body };
         }
@@ -347,7 +363,11 @@ impl State {
         if self.look.music_pill() && self.track.as_ref().is_some_and(|t| t.playing) {
             return Shape::MusicChip;
         }
-        Shape::Rest
+        if self.look.detached() {
+            Shape::Grip
+        } else {
+            Shape::Rest
+        }
     }
 
     pub fn set_art(&mut self, art: Option<Image>) {
@@ -635,6 +655,10 @@ impl State {
             }
             Action::Choose(choice, answer) => {
                 self.look.choose(choice, answer);
+                return Some(Effect::Save);
+            }
+            Action::Screen(i) => {
+                self.screen = i.min(self.screens.len().saturating_sub(1));
                 return Some(Effect::Save);
             }
             Action::FocusToggle => self.focus.toggle(now),

@@ -13,6 +13,8 @@ mod glass;
 #[cfg(windows)]
 mod island;
 #[cfg(windows)]
+mod screens;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod surface;

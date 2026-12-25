@@ -2,9 +2,11 @@
 
 use crate::text::bitmap_info;
 use island_core::canvas::Canvas;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
+};
 use windows::core::Result;
 
 pub struct Surface {
@@ -47,11 +49,12 @@ impl Surface {
         // SAFETY: the bitmap holds exactly w * h 32-bit pixels, and `self` is
         // borrowed for as long as the canvas is used.
         let px = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h) };
-        Canvas { w, h, px }
+        Canvas::new(w, h, px)
     }
 
-    /// Shows the pixels with the window's top left corner at `x`, 0.
-    pub fn present(&self, hwnd: HWND, x: i32) -> Result<()> {
+    /// Shows the pixels with the window's top left corner at `at`. `changed` says
+    /// which ones differ from last time, if not all.
+    pub fn present(&self, hwnd: HWND, at: POINT, changed: Option<RECT>) -> Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             SourceConstantAlpha: 255,
@@ -60,20 +63,21 @@ impl Surface {
         };
         // SAFETY: the pointers are to locals that outlive the call.
         unsafe {
-            UpdateLayeredWindow(
-                hwnd,
-                None,
-                Some(&POINT { x, y: 0 }),
-                Some(&SIZE {
+            let info = UPDATELAYEREDWINDOWINFO {
+                cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                pptDst: &at,
+                psize: &SIZE {
                     cx: self.w,
                     cy: self.h,
-                }),
-                Some(self.dc),
-                Some(&POINT::default()),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )
+                },
+                hdcSrc: self.dc,
+                pptSrc: &POINT::default(),
+                pblend: &blend,
+                dwFlags: ULW_ALPHA,
+                prcDirty: changed.as_ref().map_or(std::ptr::null(), |r| r),
+                ..Default::default()
+            };
+            UpdateLayeredWindowIndirect(hwnd, &info).ok()
         }
     }
 }

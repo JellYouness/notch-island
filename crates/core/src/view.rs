@@ -2,10 +2,11 @@
 //! screen's scale when drawn.
 
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
-use crate::look::{CHOICES, STYLES, Style};
+use crate::look::{CHOICES, Choice, STYLES, Style};
 use crate::motion::smooth;
 use crate::state::{
-    Action, Alert, Body, Media, Page, Run, SHELF_COLUMNS, Shape, Source, State, Tone, clock, countdown,
+    Action, Alert, Body, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Shape, Source, State, Tone, clock,
+    countdown,
 };
 
 const OPEN_W: f32 = 360.0;
@@ -31,7 +32,9 @@ const CHIP_H: f32 = 22.0;
 const STYLES_H: f32 = 72.0;
 const CHOICE_H: f32 = 36.0;
 /// The buttons of a choice, all answers together.
-const ANSWERS_W: f32 = 178.0;
+const ANSWERS_W: f32 = 216.0;
+/// The row with a small picture of each screen.
+const SCREENS_H: f32 = 60.0;
 
 const BLACK: u32 = 0xff00_0000;
 const WHITE: u32 = 0xffff_ffff;
@@ -132,7 +135,10 @@ fn body_height(body: Body) -> f32 {
                 player + if body.meeting { MEETING_H } else { 0.0 }
             }
             Page::Focus => FOCUS_H,
-            Page::Settings => STYLES_H + CHOICE_H * CHOICES.len() as f32 + LIST_PAD,
+            Page::Settings => {
+                let screens = if body.screens > 0 { SCREENS_H } else { 0.0 };
+                STYLES_H + CHOICE_H * CHOICES.len() as f32 + screens + LIST_PAD
+            }
             _ if body.items == 0 => EMPTY_H,
             Page::Shelf => body.items.div_ceil(SHELF_COLUMNS) as f32 * TILE_H + LIST_PAD,
             Page::Clipboard => body.items as f32 * ROW_H + LIST_PAD,
@@ -142,6 +148,7 @@ fn body_height(body: Body) -> f32 {
 pub fn size(shape: Shape) -> (f32, f32) {
     match shape {
         Shape::Rest => (60.0, 4.0),
+        Shape::Grip => (56.0, 10.0),
         Shape::MusicChip => (56.0, CHIP_H),
         Shape::FocusChip => (72.0, CHIP_H),
         Shape::AlertChip => (34.0, CHIP_H),
@@ -165,6 +172,11 @@ pub fn margin(shape: Shape) -> (f32, f32) {
 fn flare(height: f32) -> f32 {
     (height * 0.3).min(12.0)
 }
+
+/// The left edge, middle, number of bars and height of the wave.
+type Wave = (f32, f32, usize, f32);
+const CHIP_WAVE: Wave = (33.0, CHIP_H / 2.0, 4, 11.0);
+const PLAYER_WAVE: Wave = (OPEN_W - PAD - 22.4, 33.0, 6, 20.0);
 
 /// Whether the shape has a wave that moves with the music.
 pub fn has_wave(shape: Shape) -> bool {
@@ -225,6 +237,10 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     Action::Style(style),
                 ));
             }
+            for i in 0..body.screens {
+                let r = screen(i, body.screens);
+                out.push((Rect { y: r.y + top, ..r }, Action::Screen(i)));
+            }
             for (row, choice) in CHOICES.into_iter().enumerate() {
                 let of = choice.answers().len();
                 for i in 0..of {
@@ -275,6 +291,14 @@ fn answer(row: usize, i: usize, of: usize) -> Rect {
     let w = ANSWERS_W / of as f32;
     let x = OPEN_W - PAD - ANSWERS_W + w * i as f32;
     Rect::new(x, STYLES_H + CHOICE_H * row as f32 + 4.0, w, 28.0)
+}
+
+/// The place of one screen's picture, below the tabs.
+fn screen(i: usize, of: usize) -> Rect {
+    let w = ANSWERS_W / SCREEN_COUNT as f32;
+    let x = OPEN_W - PAD - w * (of - i) as f32;
+    let y = STYLES_H + CHOICE_H * CHOICES.len() as f32 + 4.0;
+    Rect::new(x, y, w, SCREENS_H - 8.0)
 }
 
 /// The top left corner of a shelf tile, below the tabs.
@@ -361,7 +385,7 @@ impl Transition {
 
 /// The part of the screen a backdrop covers, from the middle of its top edge.
 /// The largest island fits inside.
-pub const BACKDROP: (f32, f32) = (400.0, 360.0);
+pub const BACKDROP: (f32, f32) = (400.0, 430.0);
 
 /// How one frame should look.
 pub struct Frame {
@@ -383,6 +407,43 @@ pub struct Frame {
     pub travel: f32,
     /// Whether the wave moves.
     pub lively: bool,
+    /// The only part that changed since the last frame, relative to the island's top
+    /// left corner. The canvas must still hold that frame.
+    pub only: Option<Rect>,
+}
+
+/// The part of the island that changes while `action` lights up or is pressed.
+pub fn reach(shape: Shape, action: Action) -> Option<Rect> {
+    let action = match action {
+        // Its whole tile lights up.
+        Action::ShelfRemove(i) => Action::ShelfOpen(i),
+        other => other,
+    };
+    targets(shape).into_iter().find(|t| t.1 == action).map(|t| t.0)
+}
+
+/// Where the tab marker slides.
+pub fn tab_bar(shape: Shape) -> Option<Rect> {
+    let Shape::Open { alert, body: Some(_) } = shape else {
+        return None;
+    };
+    let top = if alert { ALERT_H } else { 0.0 };
+    Some(Rect::new(0.0, top, OPEN_W, TABS_H))
+}
+
+/// Where the wave moves.
+pub fn wave_spot(shape: Shape) -> Option<Rect> {
+    if !has_wave(shape) {
+        return None;
+    }
+    let (x, middle, bars, height) = if shape == Shape::MusicChip {
+        CHIP_WAVE
+    } else {
+        PLAYER_WAVE
+    };
+    let top = tab_bar(shape).map_or(0.0, |r| r.y + r.h);
+    let y = top + middle - height / 2.0;
+    Some(Rect::new(x, y, 4.0 * bars as f32, height))
 }
 
 /// Draws the island centred at the top of the canvas. Returns where the cover is.
@@ -393,8 +454,13 @@ pub fn draw<R: Rasterize>(
     lines: &mut Lines<R>,
     canvas: &mut Canvas,
 ) -> Option<ArtSpot> {
-    canvas.clear(0);
     let top = state.look.top();
+    if let Some(r) = f.only {
+        let left = canvas.w as f32 / f.scale / 2.0 - size(f.shape).0 / 2.0;
+        let r = Rect::new(r.x + left - 1.0, r.y + top - 1.0, r.w + 2.0, r.h + 2.0);
+        canvas.limit(r.scaled(f.scale));
+    }
+    canvas.clear();
     let mut spot = art_spot(f.shape);
     let middle = canvas.w as f32 / f.scale / 2.0;
     if let Some(t) = transition {
@@ -405,11 +471,7 @@ pub fn draw<R: Rasterize>(
         (layer.w, layer.h) = (canvas.w, canvas.h);
         layer.px.clear();
         layer.px.resize(canvas.w * canvas.h, 0);
-        let mut on_layer = Canvas {
-            w: canvas.w,
-            h: canvas.h,
-            px: &mut layer.px,
-        };
+        let mut on_layer = Canvas::new(canvas.w, canvas.h, &mut layer.px);
         if !hidden {
             content(state, f, lines, &mut on_layer, middle, None);
         }
@@ -534,6 +596,7 @@ fn content<R: Rasterize>(
     };
     match f.shape {
         Shape::Rest => {}
+        Shape::Grip => p.fill(18.0, 4.0, 20.0, 2.0, 1.0, GREY),
         Shape::MusicChip => p.music_chip(),
         Shape::AlertChip => p.alert_chip(),
         Shape::MeetingChip => p.meeting_chip(),
@@ -552,7 +615,7 @@ fn content<R: Rasterize>(
                     Page::Shelf => p.shelf(body.items),
                     Page::Clipboard => p.clipboard(body.items),
                     Page::Focus => p.focus(body.adjust),
-                    Page::Settings => p.settings(),
+                    Page::Settings => p.settings(body.screens),
                 }
             }
         }
@@ -850,7 +913,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
     }
 
     /// Bars that rise and fall with the music, in the cover's colour.
-    fn wave(&mut self, x: f32, middle: f32, bars: usize, height: f32) {
+    fn wave(&mut self, (x, middle, bars, height): Wave) {
         let playing = self.state.track.as_ref().is_some_and(|t| t.playing);
         let color = self.state.accent.unwrap_or(WHITE);
         let t = if self.frame.lively {
@@ -877,8 +940,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
     // Closed shapes.
 
     fn music_chip(&mut self) {
-        let w = size(self.frame.shape).0;
-        self.wave(w - 23.0, CHIP_H / 2.0, 4, 11.0);
+        self.wave(CHIP_WAVE);
     }
 
     fn alert_chip(&mut self) {
@@ -1062,7 +1124,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         if artist > 0.0 {
             self.text(&t.artist, 86.0, artist, 13.0, Weight::Regular, GREY, 214.0);
         }
-        self.wave(OPEN_W - PAD - 22.4, 33.0, 6, 20.0);
+        self.wave(PLAYER_WAVE);
 
         let (x, w, y) = (62.0, OPEN_W - 124.0, 76.0);
         self.fill(x, y - 2.5, w, 5.0, 2.5, RAISED);
@@ -1297,7 +1359,32 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         }
     }
 
-    fn settings(&mut self) {
+    /// One screen in its own proportions, on a stand.
+    fn screen(&mut self, i: usize, of: usize) {
+        let Some(&shape) = self.state.screens.get(i) else {
+            return;
+        };
+        let (r, k) = (screen(i, of), self.press(Action::Screen(i)));
+        let (x, y) = (r.x + r.w / 2.0, r.y + 21.0);
+        // As large as fits, whether it stands or lies.
+        let h = (46.0 / shape).min(30.0) * k;
+        let w = h * shape;
+        let chosen = self.state.screen == i;
+        let (ink, light) = if chosen {
+            (WHITE, 0.3)
+        } else {
+            (self.lit(GREY, Action::Screen(i)), 0.08)
+        };
+        self.tint(x - w / 2.0, y - h / 2.0, w, h, 3.5, WHITE, light);
+        self.outline(x - w / 2.0, y - h / 2.0, w, h, 3.5, 1.5, ink);
+        let foot = y + h / 2.0 + 4.0 * k;
+        self.line((x, y + h / 2.0), (x, foot), 1.5, ink);
+        self.line((x - 5.0 * k, foot), (x + 5.0 * k, foot), 1.5, ink);
+        let number = (i + 1).to_string();
+        self.aligned(&number, x, y, 12.0, Weight::Bold, ink, 20.0, 0.5);
+    }
+
+    fn settings(&mut self, screens: usize) {
         let look = self.state.look;
         self.text("Look", PAD, 16.0, 13.0, Weight::Bold, WHITE, 120.0);
         // The name follows the pointer, since a swatch alone does not say it.
@@ -1325,7 +1412,13 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             let of = choice.answers().len();
             let all = answer(row, 0, 1);
             let middle = all.y + all.h / 2.0;
-            self.text(choice.label(), PAD, middle, 13.0, Weight::Regular, WHITE, 140.0);
+            let hint = choice == Choice::Place && look.manual();
+            let y = middle - if hint { 7.0 } else { 0.0 };
+            self.text(choice.label(), PAD, y, 13.0, Weight::Regular, WHITE, 100.0);
+            if hint {
+                let y = middle + 8.0;
+                self.text("Drag the island", PAD, y, 11.0, Weight::Regular, GREY, 100.0);
+            }
             self.fill(all.x, all.y, all.w, all.h, 9.0, TILE);
             for (i, label) in choice.answers().iter().enumerate() {
                 let r = answer(row, i, of);
@@ -1340,6 +1433,13 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 };
                 let x = r.x + r.w / 2.0;
                 self.aligned(label, x, middle, 12.5, Weight::Regular, color, r.w - 8.0, 0.5);
+            }
+        }
+        if screens > 0 {
+            let r = screen(0, screens);
+            self.text("Screen", PAD, r.y + 21.0, 13.0, Weight::Regular, WHITE, 100.0);
+            for i in 0..screens {
+                self.screen(i, screens);
             }
         }
     }
@@ -1423,6 +1523,7 @@ mod tests {
             meeting: home,
             track: home,
             adjust: page == Page::Focus,
+            screens: if page == Page::Settings { 2 } else { 0 },
         };
         Shape::Open {
             alert,
@@ -1443,6 +1544,7 @@ mod tests {
             tab: 0.0,
             travel: 1.0,
             lively: true,
+            only: None,
         }
     }
 
@@ -1453,6 +1555,7 @@ mod tests {
         state.add_clip("hello".into());
         for shape in [
             Shape::Rest,
+            Shape::Grip,
             Shape::MusicChip,
             Shape::AlertChip,
             Shape::MeetingChip,
@@ -1469,7 +1572,7 @@ mod tests {
             let w = ((full.0 + room.0 * 2.0) * 1.5).ceil() as usize + 2;
             let h = ((full.1 + room.1) * 1.5).ceil() as usize + 1;
             let mut px = vec![0; w * h];
-            let mut canvas = Canvas { w, h, px: &mut px };
+            let mut canvas = Canvas::new(w, h, &mut px);
             draw(&state, &frame(shape), None, &mut Lines::new(Blocks), &mut canvas);
             for y in 0..h {
                 assert!(
@@ -1492,7 +1595,7 @@ mod tests {
         let render = |transition: Option<&mut Transition>| {
             let (w, h) = (620, 260);
             let mut px = vec![0; w * h];
-            let mut canvas = Canvas { w, h, px: &mut px };
+            let mut canvas = Canvas::new(w, h, &mut px);
             draw(
                 &state,
                 &frame(shape),
@@ -1545,5 +1648,49 @@ mod tests {
         assert_eq!(hit(70.0, ALERT_H + 20.0), Some(Action::Show(Page::Shelf)));
         assert_eq!(hit(170.0, ALERT_H + TABS_H + 10.0), Some(Action::ShelfRemove(1)));
         assert_eq!(hit(140.0, ALERT_H + TABS_H + 40.0), Some(Action::ShelfOpen(1)));
+    }
+
+    #[test]
+    fn a_partial_frame_matches_a_whole_one() {
+        let mut state = State::default();
+        state.track = Some(crate::state::Track {
+            playing: true,
+            ..Default::default()
+        });
+        state.backdrop = Some(Image {
+            w: 7,
+            h: 5,
+            px: (0..35).map(|i| 0xff00_0000 | (i * 0x03_0507)).collect(),
+        });
+        let (home, settings) = (open(true, Page::Home, 0), open(false, Page::Settings, 0));
+        for (shape, pointer, only) in [
+            (settings, Action::Style(Style::Plum), None),
+            (home, Action::PlayPause, None),
+            (home, Action::PlayPause, wave_spot(home)),
+            (Shape::MusicChip, Action::Join, wave_spot(Shape::MusicChip)),
+        ] {
+            let (w, h) = (620, 560);
+            let mut px = vec![0; w * h];
+            let mut lines = Lines::new(Blocks);
+            let mut render = |px: &mut [u32], glow, now, only| {
+                let f = Frame {
+                    pointer: Some(pointer),
+                    glow,
+                    now,
+                    only,
+                    ..frame(shape)
+                };
+                draw(&state, &f, None, &mut lines, &mut Canvas::new(w, h, px));
+            };
+            // Only one of the two changes: the light under the pointer, or the wave.
+            let (glow, now) = if only.is_none() { (1.0, 0) } else { (0.0, 700) };
+            render(&mut px, 0.0, 0, None);
+            let before = px.clone();
+            render(&mut px, glow, now, only.or(reach(shape, pointer)));
+            let mut whole = vec![0; w * h];
+            render(&mut whole, glow, now, None);
+            assert!(px == whole, "{pointer:?} in {shape:?}");
+            assert!(px != before, "{pointer:?} in {shape:?} changed nothing");
+        }
     }
 }

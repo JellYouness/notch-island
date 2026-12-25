@@ -100,11 +100,7 @@ fn main() -> std::io::Result<()> {
         h: CELL.1,
         px: vec![0xff00_0000; CELL.0 * CELL.1],
     };
-    let mut canvas = Canvas {
-        w: old.w,
-        h: old.h,
-        px: &mut old.px,
-    };
+    let mut canvas = Canvas::new(old.w, old.h, &mut old.px);
     draw(
         &state,
         &frame(from, None, Page::Home),
@@ -129,11 +125,7 @@ fn main() -> std::io::Result<()> {
         f.size = (size_now.0.value, size_now.1.value);
         f.travel = size_now.2.value;
         let mut px = vec![0; CELL.0 * CELL.1];
-        let mut canvas = Canvas {
-            w: CELL.0,
-            h: CELL.1,
-            px: &mut px,
-        };
+        let mut canvas = Canvas::new(CELL.0, CELL.1, &mut px);
         let started = std::time::Instant::now();
         draw(
             &state,
@@ -154,7 +146,7 @@ fn main() -> std::io::Result<()> {
 const SCALE: f32 = 1.5;
 const MINUTE: u64 = 60_000;
 const NOW: u64 = 1_000 * MINUTE;
-const CELL: (usize, usize) = (610, 480);
+const CELL: (usize, usize) = (610, 560);
 
 fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
     let tab = PAGES.iter().position(|p| *p == page);
@@ -170,6 +162,7 @@ fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
         tab: tab.unwrap_or(0) as f32,
         travel: 1.0,
         lively: true,
+        only: None,
     }
 }
 
@@ -213,11 +206,7 @@ impl Sheet {
 
     fn draw(&mut self, f: impl FnOnce(&mut Canvas)) {
         let mut px = vec![0; CELL.0 * CELL.1];
-        f(&mut Canvas {
-            w: CELL.0,
-            h: CELL.1,
-            px: &mut px,
-        });
+        f(&mut Canvas::new(CELL.0, CELL.1, &mut px));
         self.add(&px);
     }
 
@@ -430,6 +419,9 @@ fn scenes() -> [Scene; 25] {
         },
         |s| {
             s.look.style = Style::Plum;
+            s.screens = vec![16.0 / 9.0, 1.6, 0.5625];
+            s.screen = 1;
+            s.look.choose(Choice::Place, 3);
             s.look.choose(Choice::Shape, 1);
             open(s, Page::Settings);
             None
