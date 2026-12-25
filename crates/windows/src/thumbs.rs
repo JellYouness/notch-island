@@ -15,7 +15,7 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
-use windows::core::{HSTRING, PWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
 pub const ARG: &str = "thumbs";
 /// A preview handler that hangs must not keep the process around.
@@ -128,16 +128,33 @@ pub fn load(notify: Notify, paths: Vec<String>, (w, h): (u32, u32), event: fn(St
     });
 }
 
-/// The child process that lets the person choose a picture, and prints its path.
+/// The child process that lets the person choose a file, and prints its path.
 /// The system's dialog loads a great deal that the island should not keep.
-pub fn pick() -> i32 {
+pub fn pick(what: Option<&str>) -> i32 {
+    let (filter, title) = if what == Some(PROFILE) {
+        (
+            w!(
+                "Settings of Claude Code or Codex\0settings.json;settings.local.json;hooks.json;config.toml\0"
+            ),
+            w!("Choose the settings file of the profile"),
+        )
+    } else {
+        (
+            w!("Pictures\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.heic;*.avif\0"),
+            w!("Choose a picture for Jazeera Notch"),
+        )
+    };
+    // Profiles are folders in the person's own folder.
+    let home = std::env::var_os("USERPROFILE").filter(|_| what == Some(PROFILE));
+    let home = home.map(|h| HSTRING::from(h.as_os_str()));
     let mut path = [0u16; 1024];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: w!("Pictures\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.heic;*.avif\0"),
+        lpstrFilter: filter,
         lpstrFile: PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
-        lpstrTitle: w!("Choose a picture for Jazeera Notch"),
+        lpstrInitialDir: home.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr())),
+        lpstrTitle: title,
         Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
         ..Default::default()
     };
@@ -152,11 +169,20 @@ pub fn pick() -> i32 {
 }
 
 pub const PICK_ARG: &str = "pick";
+const PROFILE: &str = "profile";
 
 pub fn choose_picture(notify: Notify) {
     std::thread::spawn(move || {
         if let Ok(path) = crate::web::child(&[PICK_ARG]) {
             notify.send(UiEvent::PictureChosen(path));
+        }
+    });
+}
+
+pub fn choose_profile(notify: Notify) {
+    std::thread::spawn(move || {
+        if let Ok(path) = crate::web::child(&[PICK_ARG, PROFILE]) {
+            notify.send(UiEvent::ProfileChosen(path));
         }
     });
 }

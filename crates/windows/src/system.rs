@@ -45,6 +45,8 @@ pub enum UiEvent {
     Glass(Option<Image>),
     /// The picture the person chose to fill the island with, once by name and then drawn.
     PictureChosen(String),
+    /// A settings file of an assistant that the person pointed to.
+    ProfileChosen(String),
     Picture(Image),
     DeviceConnected {
         name: String,

@@ -38,7 +38,7 @@ fn main() {
         Some(island_core::claude::HOOK_ARG) => claude::run_hook(args.get(1).map(String::as_str)),
         Some(calendar::ARG) => std::process::exit(calendar::run()),
         Some(thumbs::ARG) => thumbs::run(args.get(1).map(String::as_str)),
-        Some(thumbs::PICK_ARG) => std::process::exit(thumbs::pick()),
+        Some(thumbs::PICK_ARG) => std::process::exit(thumbs::pick(args.get(1).map(String::as_str))),
         Some(update::ARG) => std::process::exit(update::run(args.get(1).map(String::as_str))),
         first => island::run(first == Some(update::UPDATED_ARG)),
     }

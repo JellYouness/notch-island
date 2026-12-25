@@ -412,9 +412,9 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                         (0..body.screens).for_each(|i| add(screen(i, body.screens), Action::Screen(i)));
                     }
                     // The whole line switches it.
-                    Row::Agent(agent) => add(
+                    Row::Profile(i) => add(
                         Rect::new(PAD, 2.0, OPEN_W - PAD * 2.0, SWITCH_H - 4.0),
-                        Action::Connect(agent),
+                        Action::Connect(i),
                     ),
                     Row::Button(action) => add(row_button(), action),
                 }
@@ -471,8 +471,8 @@ enum Row {
     Styles,
     Choice(Choice),
     Screens,
-    /// Whether an assistant is connected.
-    Agent(Agent),
+    /// Whether this profile of an assistant is connected.
+    Profile(usize),
     /// Something to do, with a button for it.
     Button(Action),
 }
@@ -483,7 +483,7 @@ impl Row {
             Row::Styles => STYLES_H,
             Row::Choice(_) => CHOICE_H,
             Row::Screens => SCREENS_H,
-            Row::Agent(_) | Row::Button(_) => SWITCH_H,
+            Row::Profile(_) | Row::Button(_) => SWITCH_H,
         }
     }
 }
@@ -498,8 +498,8 @@ fn settings_rows(body: Body) -> Vec<Row> {
         Tab::Place if body.screens > 0 => vec![Row::Choice(Choice::Place), Row::Screens],
         Tab::Place => vec![Row::Choice(Choice::Place)],
         Tab::Claude => {
-            let mut rows = vec![Row::Agent(Agent::Claude)];
-            rows.extend(body.codex.then_some(Row::Agent(Agent::Codex)));
+            let mut rows: Vec<Row> = (0..body.profiles).map(Row::Profile).collect();
+            rows.push(Row::Button(Action::FindProfile));
             rows.push(Row::Choice(Choice::Alerts));
             rows
         }
@@ -1771,7 +1771,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                         self.screen(i, body.screens);
                     }
                 }
-                Row::Agent(agent) => self.connection(agent),
+                Row::Profile(i) => self.connection(i),
                 Row::Button(action) => self.errand(action),
             }
             self.y += row.height();
@@ -1839,21 +1839,18 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.text(detail, PAD, 34.0, 11.5, Weight::Regular, GREY, 208.0);
     }
 
-    fn connection(&mut self, agent: Agent) {
-        let (name, on) = match agent {
-            Agent::Claude => ("Claude Code", self.state.links.claude),
-            Agent::Codex => ("Codex", self.state.links.codex == Some(true)),
+    fn connection(&mut self, i: usize) {
+        let Some(profile) = self.state.links.profiles.get(i) else {
+            return;
         };
-        self.titled(
-            name,
-            if on {
-                "Asks you on the island"
-            } else {
-                "Allow, deny and answer from here"
-            },
-        );
+        let name = match profile.agent {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+        };
+        let on = profile.connected;
+        self.titled(name, &profile.detail);
         let (x, y) = (OPEN_W - PAD - 42.0, SWITCH_H / 2.0 - 12.0);
-        let action = Action::Connect(agent);
+        let action = Action::Connect(i);
         self.fill(x, y, 42.0, 24.0, 12.0, if on { GREEN } else { RAISED });
         self.tint(x, y, 42.0, 24.0, 12.0, WHITE, 0.15 * self.glow(action));
         let knob = if on { x + 30.0 } else { x + 12.0 };
@@ -1871,6 +1868,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                     Updates::Installing => (version, "Installing the new version".into(), "Wait..."),
                 }
             }
+            Action::FindProfile => ("Another profile", "Pick its settings file".into(), "Choose..."),
             Action::Calendar if links.calendar => ("Calendar", "Connected".into(), "Remove"),
             Action::Calendar => ("Calendar", "Copy your iCal link first".into(), "Use link"),
             _ => {
@@ -1967,7 +1965,7 @@ mod tests {
             adjust: page == Page::Focus,
             screens: if page == Page::Settings { 2 } else { 0 },
             tab: Tab::Look,
-            codex: true,
+            profiles: 3,
         };
         Shape::Open {
             alert: alert.then_some(Card::Plain),
@@ -2229,6 +2227,13 @@ mod tests {
         state.backdrop = Some(image.into());
         let (home, look) = (open(true, Page::Home, 0), open(false, Page::Settings, 0));
         (state.screens, state.chosen) = (vec![1.6, 1.8], vec![true, false]);
+        let profile = |agent| crate::state::Profile {
+            agent,
+            file: "f".into(),
+            detail: "d".into(),
+            connected: false,
+        };
+        state.links.profiles = [Agent::Claude, Agent::Claude, Agent::Codex].map(profile).to_vec();
         let (question, first) = asking(largest_question());
         let (permit, second) = asking(largest_permit());
         for (state, shape, pointer) in [
@@ -2241,7 +2246,7 @@ mod tests {
         for (shape, pointer, only) in [
             (look, Action::Style(Style::Plum), None),
             (settings(Tab::Place), Action::Screen(1), None),
-            (settings(Tab::Claude), Action::Connect(Agent::Codex), None),
+            (settings(Tab::Claude), Action::Connect(2), None),
             (settings(Tab::App), Action::CheckUpdate, None),
             (home, Action::PlayPause, None),
             (home, Action::PlayPause, wave_spot(home)),

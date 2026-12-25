@@ -10,7 +10,7 @@ use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Media, Page, Shape, State, Tab, Track, Updates};
+use island_core::state::{Action, Media, Page, Profile, Shape, State, Tab, Track, Updates};
 use island_core::view::{
     BACKDROP, Frame, Lines, PAGES, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
 };
@@ -330,11 +330,21 @@ fn scenes() -> [Scene; 33] {
     use serde_json::json;
     [
         |s| {
-            s.links.claude = true;
-            s.links.codex = Some(false);
+            s.links.profiles = [
+                (Agent::Claude, ".claude", false),
+                (Agent::Claude, ".claude-work-be5f86", true),
+                (Agent::Codex, "Not used on this PC yet", false),
+            ]
+            .map(|(agent, detail, connected)| Profile {
+                agent,
+                file: String::new(),
+                detail: detail.into(),
+                connected,
+            })
+            .to_vec();
             s.tab = Tab::Claude;
             open(s, Page::Settings);
-            Some(Action::Connect(Agent::Codex))
+            Some(Action::Connect(0))
         },
         |s| {
             s.links.updates = Updates::Found("0.6.0".into());
