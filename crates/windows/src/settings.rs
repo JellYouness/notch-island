@@ -2,6 +2,7 @@
 //! The link gives read access to the calendar, so it is stored encrypted for
 //! this Windows account. Clipboard history is never written to disk.
 
+use island_core::feature::Features;
 use island_core::look::Look;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ pub struct Settings {
     pub screens: Vec<String>,
     /// Settings files of Claude Code and Codex that the person pointed to.
     pub profiles: Vec<String>,
+    pub features: Features,
 }
 
 fn path() -> Option<PathBuf> {
@@ -62,6 +64,7 @@ impl Settings {
             picture: v["picture"].as_str().map(String::from),
             screens: strings(&v["screens"]).into_iter().chain(one).collect(),
             profiles: strings(&v["profiles"]),
+            features: Features::decode(&strings(&v["off"])),
         }
     }
 
@@ -75,6 +78,7 @@ impl Settings {
             "picture": self.picture,
             "screens": self.screens,
             "profiles": self.profiles,
+            "off": self.features.encode(),
         });
         write_file(&path, &format!("{v:#}\n"))
     }

@@ -5,6 +5,7 @@ use crate::ask::{Answer, Ask, Question};
 use crate::calendar::Meeting;
 use crate::canvas::Image;
 use crate::claude::{Agent, Event, Kind};
+use crate::feature::{Feature, Features};
 use crate::look::{Choice, Look, Style};
 use std::rc::Rc;
 
@@ -27,6 +28,8 @@ const MENTION_BEFORE: u64 = 15 * MINUTE;
 /// How long the "join" reminders stay useful after a meeting has started.
 const JOIN_AFTER: u64 = 2 * MINUTE;
 const BREAK_MINUTES: u64 = 5;
+/// How long the volume stays on show after it changed.
+const LEVEL_FOR: u64 = 1_600;
 
 /// Clipboard history limits. Together they bound the memory it can take.
 const CLIP_COUNT: usize = 20;
@@ -99,7 +102,48 @@ pub enum Source {
     Update,
     /// A profile of this assistant was connected.
     Connection(Agent),
+    /// A program began to use one of these.
+    Privacy(Sensor),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sensor {
+    Microphone,
+    Camera,
+}
+
+/// Something that goes from nothing to full.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Level {
+    /// In percent, and whether it is muted.
+    Volume(u8, bool),
+    Brightness(u8),
+}
+
+/// A key that answers the card in front, together with Alt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    pub action: Action,
+    pub label: &'static str,
+    /// Its number in Windows, which on every keyboard is that of the letter or digit.
+    pub code: u16,
+}
+
+const fn key(action: Action, label: &'static str, code: u16) -> Key {
+    Key { action, label, code }
+}
+
+pub const KEYS: [Key; 9] = [
+    key(Action::Allow, "Alt+Y", b'Y' as u16),
+    key(Action::Deny, "Alt+N", b'N' as u16),
+    key(Action::Always, "Alt+A", b'A' as u16),
+    key(Action::Continue, "Alt+Enter", 13),
+    key(Action::Pick(0), "Alt+1", b'1' as u16),
+    key(Action::Pick(1), "Alt+2", b'2' as u16),
+    key(Action::Pick(2), "Alt+3", b'3' as u16),
+    key(Action::Pick(3), "Alt+4", b'4' as u16),
+    key(Action::Pick(4), "Alt+5", b'5' as u16),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Alert {
@@ -192,6 +236,7 @@ pub enum Tab {
     #[default]
     Look,
     Place,
+    Features,
     Claude,
     App,
 }
@@ -202,6 +247,8 @@ pub struct Links {
     pub profiles: Vec<Profile>,
     pub calendar: bool,
     pub updates: Updates,
+    /// The island starts with Windows.
+    pub startup: bool,
 }
 
 /// One set of settings of an assistant, which can be connected on its own.
@@ -261,6 +308,8 @@ pub enum Action {
     Calendar,
     ForgetClips,
     CheckUpdate,
+    Startup,
+    Feature(Feature),
     /// Answers to a permission request.
     Allow,
     Always,
@@ -300,6 +349,8 @@ pub enum Effect {
     /// Disconnect it and take it off the list.
     ForgetProfile(Agent, String),
     FindProfile,
+    /// Start with Windows, or no longer.
+    Startup,
     /// Use the copied link, or forget the one in use.
     Calendar,
 }
@@ -322,6 +373,7 @@ pub struct Body {
     pub assistant: Option<Agent>,
     /// Which of the visible profiles can be taken off the list, one bit for each.
     pub added: u8,
+    pub features: Features,
 }
 
 /// The alert at the top of the open island.
@@ -352,6 +404,12 @@ pub enum Shape {
     AlertChip,
     MeetingChip,
     FocusChip,
+    /// The volume or brightness just changed.
+    Level,
+    /// The microphone, the camera or both are in use.
+    Privacy {
+        both: bool,
+    },
     /// Small news, such as the battery's charge after plugging in.
     Notice,
     Open {
@@ -447,6 +505,13 @@ pub struct State {
     thumbs: Vec<(String, Image)>,
     pub clips: Vec<String>,
     pub focus: Focus,
+    pub features: Features,
+    /// Which of `KEYS` work right now, one bit for each.
+    pub keys: u16,
+    /// What changed last, and until when it is on show.
+    pub level: Option<(Level, u64)>,
+    /// The programs that use the microphone and the camera.
+    pub sensors: [Option<String>; 2],
     /// Battery charge in percent and whether it is plugged in, on a computer with a battery.
     pub power: Option<(u8, bool)>,
     /// This computer's offset from UTC, for showing times.
@@ -456,6 +521,8 @@ pub struct State {
     announced: Vec<(u64, String)>,
     scroll: usize,
     open_until: u64,
+    /// A key has opened the card, even if cards should stay closed.
+    called_until: u64,
     /// The hook whose card is in front, its question, and since when.
     facing: (u64, usize, u64),
     /// Sessions whose card was put away unanswered. Their own reminder that they
@@ -537,6 +604,7 @@ impl State {
                 _ => 0,
             };
             let meeting = self.page == Page::Home && self.meeting(now).is_some();
+            let features = self.features;
             let body = Some(Body {
                 page: self.page,
                 items,
@@ -553,15 +621,25 @@ impl State {
                     let added = assistant.is_some() && self.profile(i).is_some_and(|p| p.added);
                     bits | (added as u8) << i
                 }),
+                features,
             });
             return Shape::Open { alert, body };
+        }
+        let level = self.level.is_some_and(|(_, until)| now < until);
+        let open = now < self.called_until || (now < self.open_until && self.look.cards());
+        if level && !(asks && open) {
+            return Shape::Level;
         }
         if let Some(top) = self.alert() {
             let brief = matches!(
                 top.source,
-                Source::Power | Source::Device(_) | Source::Update | Source::Connection(_)
+                Source::Power
+                    | Source::Device(_)
+                    | Source::Update
+                    | Source::Connection(_)
+                    | Source::Privacy(_)
             );
-            return match now < self.open_until && self.look.cards() {
+            return match open {
                 _ if brief => Shape::Notice,
                 true => Shape::Open { alert, body: None },
                 false => Shape::AlertChip,
@@ -573,6 +651,14 @@ impl State {
         let soon = |m: &Meeting| now + MENTION_BEFORE >= m.start && now < m.start + JOIN_AFTER;
         if self.meeting(now).is_some_and(soon) {
             return Shape::MeetingChip;
+        }
+        match &self.sensors {
+            [None, None] => {}
+            both => {
+                return Shape::Privacy {
+                    both: both.iter().all(Option::is_some),
+                };
+            }
         }
         if self.look.music_pill() && self.track.as_ref().is_some_and(|t| t.playing) {
             return Shape::MusicChip;
@@ -757,6 +843,116 @@ impl State {
         );
     }
 
+    pub fn set_level(&mut self, level: Level, now: u64) {
+        self.level = Some((level, now + LEVEL_FOR));
+    }
+
+    /// Takes the names of the programs that use the microphone and the camera.
+    pub fn set_sensors(&mut self, sensors: [Option<String>; 2], now: u64) {
+        let before = std::mem::replace(&mut self.sensors, sensors);
+        // The camera last, so that it is in front.
+        for (sensor, before) in [Sensor::Microphone, Sensor::Camera].into_iter().zip(before) {
+            let program = self.sensors[sensor as usize].clone();
+            match program {
+                Some(program) if Some(&program) != before.as_ref() => {
+                    let title = "In use".into();
+                    let source = Source::Privacy(sensor);
+                    self.notice(source, title, &program, Tone::Info, now, 4 * SECOND);
+                }
+                Some(_) => {}
+                None => self.alerts.retain(|a| a.source != Source::Privacy(sensor)),
+            }
+        }
+    }
+
+    /// The pages there are, in their order.
+    pub fn pages(features: Features) -> impl Iterator<Item = Page> {
+        let on = move |f| features.on(f);
+        let all = [
+            (Page::Home, on(Feature::Music) || on(Feature::Meetings)),
+            (Page::Shelf, on(Feature::Shelf)),
+            (Page::Clipboard, on(Feature::Clipboard)),
+            (Page::Focus, on(Feature::Focus)),
+            (Page::Settings, true),
+        ];
+        all.into_iter().filter(|p| p.1).map(|p| p.0)
+    }
+
+    /// Forgets everything that belongs to a feature that is off.
+    pub fn clear_features(&mut self) {
+        let off = |f| !self.features.on(f);
+        if off(Feature::Music) {
+            (self.track, self.art, self.accent) = (None, None, None);
+        }
+        if off(Feature::Clipboard) {
+            self.clips = Vec::new();
+        }
+        if off(Feature::Meetings) {
+            self.meetings = Vec::new();
+            self.alerts.retain(|a| !matches!(a.source, Source::Meeting(_)));
+        }
+        if off(Feature::Focus) {
+            self.focus = Focus {
+                minutes: self.focus.minutes,
+                ..Default::default()
+            };
+            self.alerts.retain(|a| a.source != Source::Focus);
+        }
+        if off(Feature::Devices) {
+            self.power = None;
+        }
+        if off(Feature::Assistants) {
+            self.alerts.retain(|a| a.session().is_none());
+            self.set_aside = Vec::new();
+        }
+        if off(Feature::Levels) {
+            self.level = None;
+        }
+        if off(Feature::Privacy) {
+            self.sensors = [None, None];
+            self.alerts.retain(|a| !matches!(a.source, Source::Privacy(_)));
+        }
+        if off(Feature::Shelf) {
+            self.thumbs = Vec::new();
+        }
+    }
+
+    /// Which of `KEYS` would do something now, one bit for each.
+    pub fn wanted_keys(&self) -> u16 {
+        let Some(card) = self.alert().map(Alert::card) else {
+            return 0;
+        };
+        let on = self.features.on(Feature::Shortcuts);
+        let fits = |action| match (card, action) {
+            (Card::Permit { always, .. }, Action::Always) => always,
+            (Card::Permit { .. }, Action::Allow | Action::Deny) => true,
+            (Card::Question { options, .. }, Action::Pick(i)) => i < options,
+            (Card::Question { multi, .. }, Action::Continue) => multi,
+            _ => false,
+        };
+        let bit = |(i, key): (usize, Key)| ((on && fits(key.action)) as u16) << i;
+        KEYS.into_iter().enumerate().map(bit).sum()
+    }
+
+    /// Somebody pressed one of `KEYS`. The first press only opens a card that has
+    /// closed again, so that nobody answers what they cannot see.
+    pub fn press_key(&mut self, i: usize, now: u64) -> Option<Effect> {
+        let key = KEYS.get(i).filter(|_| self.wanted_keys() >> i & 1 == 1)?;
+        let seen = matches!(self.shape(now), Shape::Open { alert: Some(_), .. });
+        // Time to read the next question, too.
+        self.called_until = now + ANSWER_FOR;
+        if !seen {
+            self.facing = (0, 0, now);
+            self.face(now);
+            return None;
+        }
+        let effect = self.act(key.action, now);
+        if self.wanted_keys() == 0 {
+            self.called_until = 0;
+        }
+        effect
+    }
+
     pub fn update_ready(&mut self, version: &str, now: u64) {
         let title = "Update ready".into();
         self.notice(Source::Update, title, version, Tone::Info, now, 12 * SECOND);
@@ -931,6 +1127,12 @@ impl State {
             Action::FindProfile => return Some(Effect::FindProfile),
             Action::Calendar => return Some(Effect::Calendar),
             Action::ForgetClips => self.clear_clips(),
+            Action::Startup => return Some(Effect::Startup),
+            Action::Feature(feature) => {
+                self.features.toggle(feature);
+                self.clear_features();
+                return Some(Effect::Save);
+            }
             Action::CheckUpdate => {
                 return match self.links.updates {
                     Updates::None => Some(Effect::CheckUpdate),
@@ -1104,6 +1306,11 @@ impl State {
             );
         }
         self.alerts.retain(|a| a.expires.is_none_or(|t| now < t));
+        self.level = self.level.filter(|(_, until)| now < *until);
+        if !Self::pages(self.features).any(|p| p == self.page) {
+            let first = Self::pages(self.features).next();
+            self.show(first.unwrap_or(Page::Settings));
+        }
         self.face(now);
     }
 
@@ -1112,8 +1319,9 @@ impl State {
     pub fn next_change(&self, now: u64) -> Option<u64> {
         let mut times: Vec<u64> = self.alerts.iter().filter_map(|a| a.expires).collect();
         if !self.alerts.is_empty() {
-            times.push(self.open_until);
+            times.extend([self.open_until, self.called_until]);
         }
+        times.extend(self.level.map(|l| l.1));
         let shape = self.shape(now);
         let focus_page = matches!(
             shape,
@@ -1565,5 +1773,70 @@ mod tests {
         // "Updated" is news, not an offer.
         s.updated("0.3.0", 0);
         assert_eq!(s.act(Action::OpenAlert, 1), None);
+    }
+
+    #[test]
+    fn keys_answer_only_what_is_on_show() {
+        let mut s = State::default();
+        assert_eq!(s.wanted_keys(), 0);
+        s.claude(asking(5, permit()), 0, false);
+        assert_eq!(s.wanted_keys(), 0b11, "allow and deny");
+        assert_eq!(s.press_key(4, 1_000), None, "there is nothing to pick");
+        // Long after the card has closed, the first press opens it again.
+        s.tick(20_000);
+        assert_eq!(s.shape(20_000), Shape::AlertChip);
+        assert_eq!(s.press_key(0, 20_000), None);
+        assert!(matches!(s.shape(20_000), Shape::Open { .. }));
+        assert_eq!(s.press_key(0, 20_100), None, "nobody reads that fast");
+        assert!(matches!(
+            s.press_key(0, 21_000),
+            Some(Effect::Answer {
+                hook: 5,
+                answer: Answer::Allow,
+                ..
+            })
+        ));
+        assert_eq!(s.wanted_keys(), 0);
+        s.claude(asking(6, permit()), 30_000, false);
+        s.act(Action::Feature(Feature::Shortcuts), 30_000);
+        assert_eq!(s.wanted_keys(), 0);
+    }
+
+    #[test]
+    fn a_feature_that_is_off_leaves_nothing_behind() {
+        let mut s = State::default();
+        s.add_clip("a".into());
+        s.set_sensors([Some("Zoom".into()), None], 0);
+        assert_eq!(s.shape(0), Shape::Notice);
+        s.tick(5_000);
+        assert_eq!(s.shape(5_000), Shape::Privacy { both: false });
+        for f in [
+            Feature::Clipboard,
+            Feature::Privacy,
+            Feature::Music,
+            Feature::Meetings,
+        ] {
+            s.act(Action::Feature(f), 5_000);
+        }
+        s.tick(5_000);
+        assert!(s.clips.is_empty());
+        assert_eq!(s.shape(5_000), Shape::Rest);
+        assert_eq!(s.page, Page::Shelf, "the first page that is left");
+    }
+
+    #[test]
+    fn the_volume_shows_for_a_moment() {
+        let mut s = State::default();
+        s.set_level(Level::Volume(40, false), 0);
+        assert_eq!(s.shape(100), Shape::Level);
+        assert_eq!(s.next_change(100), Some(LEVEL_FOR));
+        s.tick(LEVEL_FOR);
+        assert_eq!(s.shape(LEVEL_FOR), Shape::Rest);
+        s.claude(asking(5, permit()), 9_000, false);
+        s.set_level(Level::Volume(42, false), 9_000);
+        assert!(
+            matches!(s.shape(9_100), Shape::Open { .. }),
+            "a question matters more"
+        );
     }
 }

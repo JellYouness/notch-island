@@ -4,11 +4,12 @@
 use crate::ask::{Ask, Question};
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
 use crate::claude::{Agent, Event};
+use crate::feature::{FEATURES, Feature, Features};
 use crate::look::{Choice, STYLES, Style};
 use crate::motion::smooth;
 use crate::state::{
-    Action, Alert, Body, Card, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Shape, Source, State, Tab,
-    Tone, Updates, clock, countdown,
+    Action, Alert, Body, Card, KEYS, Level, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Sensor, Shape,
+    Source, State, Tab, Tone, Updates, clock, countdown,
 };
 
 const OPEN_W: f32 = 360.0;
@@ -80,20 +81,35 @@ const GREEN: u32 = 0xff30_d158;
 const BLUE: u32 = 0xff40_a0ff;
 const RED: u32 = 0xffff_453a;
 
-pub const PAGES: [Page; 5] = [
-    Page::Home,
-    Page::Shelf,
-    Page::Clipboard,
-    Page::Focus,
-    Page::Settings,
-];
 const TAB_W: f32 = 40.0;
+
+fn feature_color(feature: Feature) -> u32 {
+    match feature {
+        Feature::Music => 0xffff_375f,
+        Feature::Shelf | Feature::Levels => BLUE,
+        Feature::Clipboard | Feature::Focus => ORANGE,
+        Feature::Meetings => RED,
+        Feature::Devices => GREEN,
+        Feature::Assistants => CLAUDE,
+        Feature::Shortcuts => CODEX_TILE,
+        Feature::Privacy => 0xffbf_5af2,
+    }
+}
+
+/// The colours that phones use for this.
+fn sensor_color(sensor: Sensor) -> u32 {
+    match sensor {
+        Sensor::Microphone => ORANGE,
+        Sensor::Camera => GREEN,
+    }
+}
 
 fn alert_color(alert: &Alert) -> u32 {
     match (&alert.source, alert.tone) {
         (Source::Claude(e), Tone::Ask) if e.agent == Agent::Codex => CODEX,
         (Source::Claude(_), Tone::Ask) => CLAUDE,
         (Source::Focus, _) => ORANGE,
+        (Source::Privacy(sensor), _) => sensor_color(*sensor),
         (_, Tone::Ask) => ORANGE,
         (_, Tone::Good) => GREEN,
         (_, Tone::Info) => BLUE,
@@ -301,7 +317,12 @@ fn body_height(body: Body) -> f32 {
     TABS_H
         + match body.page {
             Page::Home => {
-                let player = if body.track { PLAYER_H } else { SILENCE_H };
+                let player = match (body.track, body.features.on(Feature::Music)) {
+                    (true, _) => PLAYER_H,
+                    // With only meetings to show, one is enough.
+                    (_, false) if body.meeting => 0.0,
+                    _ => SILENCE_H,
+                };
                 player + if body.meeting { MEETING_H } else { 0.0 }
             }
             Page::Focus => FOCUS_H,
@@ -321,6 +342,8 @@ pub fn size(shape: Shape) -> (f32, f32) {
         Shape::AlertChip => (34.0, CHIP_H),
         Shape::MeetingChip => (92.0, CHIP_H),
         Shape::Notice => (100.0, CHIP_H),
+        Shape::Level => (164.0, 26.0),
+        Shape::Privacy { both } => (if both { 50.0 } else { 34.0 }, CHIP_H),
         Shape::Open { alert, body } => (
             OPEN_W,
             alert.map_or(0.0, card_height) + body.map_or(0.0, body_height),
@@ -374,7 +397,7 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
         top = card_height(card);
     }
     let Some(body) = body else { return out };
-    for (i, page) in PAGES.into_iter().enumerate() {
+    for (i, page) in State::pages(body.features).enumerate() {
         out.push((
             Rect::new(12.0 + TAB_W * i as f32, top + 6.0, TAB_W, 34.0),
             Action::Show(page),
@@ -389,7 +412,7 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                 }
             }
             if body.meeting {
-                top += if body.track { PLAYER_H } else { SILENCE_H };
+                top += body_height(body) - TABS_H - MEETING_H;
                 out.push((Rect::new(OPEN_W - 78.0, top + 11.0, 60.0, 30.0), Action::Join));
             }
         }
@@ -440,6 +463,12 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     }
                     Row::Find => add(line(PROFILE_H), Action::FindProfile),
                     Row::Errand(action) => add(row_button(), action),
+                    Row::Startup => add(line(AGENT_H), Action::Startup),
+                    Row::Features => {
+                        for (i, feature) in FEATURES.into_iter().enumerate() {
+                            add(feature_tile(i), Action::Feature(feature));
+                        }
+                    }
                     Row::Note(_) | Row::Gap => {}
                 }
             }
@@ -481,9 +510,10 @@ fn swatch(i: usize) -> (f32, f32) {
     (EDGE + 12.0 + step * i as f32, 46.0)
 }
 
-const TABS: [(Tab, &str); 4] = [
+const TABS: [(Tab, &str); 5] = [
     (Tab::Look, "Look"),
     (Tab::Place, "Place"),
+    (Tab::Features, "Features"),
     (Tab::Claude, "Claude"),
     (Tab::App, "App"),
 ];
@@ -504,6 +534,10 @@ enum Row {
     Find,
     /// Something to do, with a button for it.
     Errand(Action),
+    /// Whether the island starts with Windows.
+    Startup,
+    /// All features, each on a tile that turns it on or off.
+    Features,
     Note(Agent),
     /// Between two groups.
     Gap,
@@ -515,7 +549,11 @@ impl Row {
             Row::Styles => STYLES_H,
             Row::Choice(_) => CHOICE_H,
             Row::Screens => SCREENS_H,
-            Row::Agent(_) => AGENT_H,
+            Row::Agent(_) | Row::Startup => AGENT_H,
+            Row::Features => {
+                let rows = FEATURES.len().div_ceil(FEATURE_COLUMNS);
+                rows as f32 * (FEATURE_H + FEATURE_GAP) + FEATURE_NOTE_H
+            }
             Row::Back(_) => BACK_H,
             Row::Profile(_) | Row::Find => PROFILE_H,
             Row::Errand(_) => ERRAND_H,
@@ -526,13 +564,13 @@ impl Row {
 
     /// Whether it stands on the ground of a group.
     fn grouped(self) -> bool {
-        !matches!(self, Row::Back(_) | Row::Note(_) | Row::Gap)
+        !matches!(self, Row::Back(_) | Row::Note(_) | Row::Gap | Row::Features)
     }
 
     /// Where the text begins, and with it the line that separates it from the row above.
     fn indent(self) -> f32 {
         match self {
-            Row::Agent(_) | Row::Errand(_) => LABEL_X,
+            Row::Agent(_) | Row::Errand(_) | Row::Startup => LABEL_X,
             Row::Profile(_) | Row::Find => PROFILE_X,
             _ => EDGE,
         }
@@ -562,8 +600,10 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             rows.extend([Row::Find, Row::Note(agent)]);
             rows
         }
+        (Tab::Features, _) => vec![Row::Features],
         (Tab::App, _) => vec![
             Row::Errand(Action::CheckUpdate),
+            Row::Startup,
             Row::Errand(Action::Calendar),
             Row::Errand(Action::ForgetClips),
         ],
@@ -578,6 +618,22 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
 }
 
 const PROFILE_X: f32 = EDGE + 28.0;
+
+const FEATURE_COLUMNS: usize = 3;
+const FEATURE_H: f32 = 60.0;
+const FEATURE_GAP: f32 = 6.0;
+const FEATURE_NOTE_H: f32 = 18.0;
+
+fn feature_tile(i: usize) -> Rect {
+    let w = (OPEN_W - GROUP_X * 2.0 + FEATURE_GAP) / FEATURE_COLUMNS as f32;
+    let (row, column) = (i / FEATURE_COLUMNS, i % FEATURE_COLUMNS);
+    Rect::new(
+        GROUP_X + w * column as f32,
+        (FEATURE_H + FEATURE_GAP) * row as f32,
+        w - FEATURE_GAP,
+        FEATURE_H,
+    )
+}
 
 /// All of a line that is one large button.
 fn line(height: f32) -> Rect {
@@ -909,6 +965,8 @@ fn content<R: Rasterize>(
         Shape::MeetingChip => p.meeting_chip(),
         Shape::FocusChip => p.focus_chip(),
         Shape::Notice => p.notice(),
+        Shape::Level => p.level(),
+        Shape::Privacy { .. } => p.privacy(),
         Shape::Open { alert, body } => {
             if let Some(card) = alert {
                 p.alert(body.is_some());
@@ -916,7 +974,7 @@ fn content<R: Rasterize>(
                 p.y += card_height(card);
             }
             if let Some(body) = body {
-                p.tabs(body.page);
+                p.tabs(body.page, body.features);
                 p.y += TABS_H;
                 match body.page {
                     Page::Home => p.home(body),
@@ -1206,6 +1264,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             Source::Claude(Event { agent, .. }) | Source::Connection(agent) => {
                 self.agent_icon(*agent, x, y, u, color)
             }
+            Source::Privacy(sensor) => self.sensor(*sensor, x, y, u, color),
             Source::Meeting(_) => self.calendar(x, y, u, color),
             Source::Focus => self.timer(x, y, u, color),
             Source::Device(_) => self.bluetooth(x, y, u, color),
@@ -1274,6 +1333,109 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             self.circle(24.0, 6.5, 4.6, color, 1.0);
             let count = waiting.to_string();
             self.aligned(&count, 24.0, 6.5, 7.5, Weight::Bold, BLACK, 10.0, 0.5);
+        }
+    }
+
+    fn level(&mut self) {
+        let Some((level, _)) = self.state.level else {
+            return;
+        };
+        let (w, h) = size(Shape::Level);
+        let middle = h / 2.0;
+        let (percent, muted) = match level {
+            Level::Volume(percent, muted) => (percent, muted),
+            Level::Brightness(percent) => (percent, false),
+        };
+        let color = if muted { GREY } else { WHITE };
+        match level {
+            Level::Volume(..) => self.speaker(17.0, middle, percent, muted, color),
+            Level::Brightness(_) => self.sun(17.0, middle, 0.85, color),
+        }
+        let (x, bar) = (32.0, w - 32.0 - 36.0);
+        self.fill(x, middle - 2.5, bar, 5.0, 2.5, DIM);
+        let filled = bar * percent.min(100) as f32 / 100.0;
+        if filled > 0.0 {
+            self.fill(x, middle - 2.5, filled.max(5.0), 5.0, 2.5, color);
+        }
+        let label = percent.to_string();
+        self.aligned(&label, w - 11.0, middle, 11.5, Weight::Bold, color, 26.0, 1.0);
+    }
+
+    fn privacy(&mut self) {
+        let mut x = 17.0;
+        for sensor in [Sensor::Microphone, Sensor::Camera] {
+            if self.state.sensors[sensor as usize].is_some() {
+                self.sensor(sensor, x, 11.0, 0.75, sensor_color(sensor));
+                x += 16.0;
+            }
+        }
+    }
+
+    fn sensor(&mut self, sensor: Sensor, x: f32, y: f32, u: f32, color: u32) {
+        match sensor {
+            Sensor::Microphone => {
+                self.fill(x - 2.4 * u, y - 6.6 * u, 4.8 * u, 8.4 * u, 2.4 * u, color);
+                let w = 1.5 * u;
+                for (a, b) in [
+                    ((-4.6, -1.0), (-4.2, 1.2)),
+                    ((-4.2, 1.2), (-2.4, 3.2)),
+                    ((-2.4, 3.2), (0.0, 3.9)),
+                    ((0.0, 3.9), (2.4, 3.2)),
+                    ((2.4, 3.2), (4.2, 1.2)),
+                    ((4.2, 1.2), (4.6, -1.0)),
+                    ((0.0, 3.9), (0.0, 6.4)),
+                ] {
+                    self.line((x + a.0 * u, y + a.1 * u), (x + b.0 * u, y + b.1 * u), w, color);
+                }
+            }
+            Sensor::Camera => {
+                self.fill(x - 7.0 * u, y - 4.6 * u, 9.4 * u, 9.2 * u, 2.4 * u, color);
+                let lens = [
+                    (x + 3.8 * u, y - 0.9 * u),
+                    (x + 7.0 * u, y - 3.6 * u),
+                    (x + 7.0 * u, y + 3.6 * u),
+                    (x + 3.8 * u, y + 0.9 * u),
+                ];
+                self.polygon(&lens, 0.5 * u, color);
+            }
+        }
+    }
+
+    fn speaker(&mut self, x: f32, y: f32, percent: u8, muted: bool, color: u32) {
+        let body = [
+            (x - 7.0, y - 2.0),
+            (x - 4.4, y - 2.0),
+            (x - 1.2, y - 4.8),
+            (x - 1.2, y + 4.8),
+            (x - 4.4, y + 2.0),
+            (x - 7.0, y + 2.0),
+        ];
+        self.polygon(&body, 0.6, color);
+        if muted {
+            return self.cross(x + 4.0, y, 2.4, 1.5, color);
+        }
+        for (r, from) in [(3.0, 1), (6.0, 50)] {
+            if percent >= from {
+                // An arc in three strokes.
+                let p = |t: f32| (x + 0.6 + r * t.cos(), y + r * t.sin());
+                for t in [-0.75_f32, -0.25, 0.25] {
+                    self.line(p(t), p(t + 0.5), 1.4, color);
+                }
+            }
+        }
+    }
+
+    fn sun(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        self.circle(x, y, 3.1 * u, color, 1.0);
+        for i in 0..8 {
+            let (sin, cos) = (std::f32::consts::FRAC_PI_4 * i as f32).sin_cos();
+            let (a, b) = (5.0 * u, 6.8 * u);
+            self.line(
+                (x + cos * a, y + sin * a),
+                (x + cos * b, y + sin * b),
+                1.4 * u,
+                color,
+            );
         }
     }
 
@@ -1424,16 +1586,26 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             self.tint(x, y, w, h, 11.0, WHITE, 0.10 * glow);
         }
         let middle = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        self.aligned(
-            label,
-            middle.0,
+        let hint = self.hint(
+            action,
+            r.x + r.w - 10.0,
             middle.1,
-            13.0,
-            Weight::Bold,
-            ink,
-            r.w - 20.0,
-            0.5,
+            if main { 0x99_3c3c43 } else { GREY },
         );
+        // The label stays in the middle for as long as both fit.
+        let room = r.w - 20.0 - 2.0 * hint;
+        self.aligned(label, middle.0, middle.1, 13.0, Weight::Bold, ink, room, 0.5);
+    }
+
+    /// Writes the key for an action, ending at `right`, and returns the room it takes.
+    fn hint(&mut self, action: Action, right: f32, middle: f32, color: u32) -> f32 {
+        let key = KEYS.into_iter().enumerate().find(|(_, k)| k.action == action);
+        let Some((i, key)) = key.filter(|(i, _)| self.state.keys >> i & 1 == 1) else {
+            return 0.0;
+        };
+        self.aligned(key.label, right, middle, 10.5, Weight::Regular, color, 60.0, 1.0);
+        // Alt+Enter is the only long one.
+        if i == 3 { 50.0 } else { 34.0 }
     }
 
     /// One possible answer to a question.
@@ -1448,6 +1620,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.fill(x, y, w, h, 11.0, TILE);
         self.tint(x, y, w, h, 11.0, WHITE, 0.12 * self.glow(action));
         let mut room = r.w - 24.0;
+        let right = r.x + r.w - if question.multi { 40.0 } else { 12.0 };
+        room -= self.hint(action, right, r.y + r.h / 2.0, GREY);
         if question.multi {
             let (cx, cy) = (r.x + r.w - 22.0, r.y + r.h / 2.0);
             room -= 28.0;
@@ -1470,7 +1644,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.text(detail, x, middle + 9.0, 11.5, Weight::Regular, GREY, room);
     }
 
-    fn tabs(&mut self, current: Page) {
+    fn tabs(&mut self, current: Page, features: Features) {
         self.fill(
             14.0 + TAB_W * self.frame.tab,
             9.0,
@@ -1479,7 +1653,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             14.0,
             RAISED,
         );
-        for (i, page) in PAGES.into_iter().enumerate() {
+        for (i, page) in State::pages(features).enumerate() {
             let x = 12.0 + TAB_W * (i as f32 + 0.5);
             let color = if page == current {
                 WHITE
@@ -1518,6 +1692,10 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         if body.track {
             self.player();
             self.y += PLAYER_H;
+        } else if !body.features.on(Feature::Music) {
+            if !body.meeting {
+                self.empty(Page::Home, "No meeting soon", "Your next one shows up here", GREY);
+            }
         } else {
             self.fill(PAD, 6.0, 48.0, 48.0, 11.0, TILE);
             for (n, h) in [8.0, 18.0, 12.0].into_iter().enumerate() {
@@ -1539,7 +1717,9 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             return;
         };
         let when = self.state.when(m.start, self.frame.now);
-        self.fill(PAD, 0.0, OPEN_W - PAD * 2.0, 0.8, 0.0, RAISED);
+        if body.features.on(Feature::Music) {
+            self.fill(PAD, 0.0, OPEN_W - PAD * 2.0, 0.8, 0.0, RAISED);
+        }
         self.fill(PAD, 11.0, 3.5, 30.0, 1.75, BLUE);
         let room = if m.link.is_some() { 230.0 } else { 300.0 };
         self.text(&m.title, 31.0, 17.0, 13.0, Weight::Bold, WHITE, room);
@@ -1866,6 +2046,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 Row::Profile(i) => self.profile(i),
                 Row::Find => self.find(),
                 Row::Errand(action) => self.errand(action),
+                Row::Startup => self.startup(),
+                Row::Features => self.features(body.features),
                 Row::Note(agent) => self.note(agent),
                 Row::Gap => {}
             }
@@ -2059,6 +2241,85 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         }
     }
 
+    fn startup(&mut self) {
+        let (action, on) = (Action::Startup, self.state.links.startup);
+        self.highlight(AGENT_H, action);
+        let middle = AGENT_H / 2.0;
+        let (x, y) = self.badge(middle, GREEN);
+        // The sign for power.
+        let p = |t: f32| (x + 5.4 * t.sin(), y + 0.6 - 5.4 * t.cos());
+        for n in 0..10 {
+            let t = 0.65 + 0.4983 * n as f32;
+            self.line(p(t), p(t + 0.4983), 1.7, WHITE);
+        }
+        self.line((x, y - 6.4), (x, y - 0.6), 1.7, WHITE);
+        let label = "Start with Windows";
+        self.text(label, LABEL_X, middle, 13.0, Weight::Regular, WHITE, 200.0);
+        let (x, y) = (OPEN_W - EDGE - 37.0, middle - 11.0);
+        self.fill(x, y, 38.0, 22.0, 11.0, if on { GREEN } else { DIM });
+        let knob = if on { x + 27.0 } else { x + 11.0 };
+        self.circle(knob, middle, 9.0 * self.press(action), WHITE, 1.0);
+    }
+
+    fn features(&mut self, features: Features) {
+        for (i, feature) in FEATURES.into_iter().enumerate() {
+            let (action, on) = (Action::Feature(feature), features.on(feature));
+            let r = feature_tile(i);
+            let shrink = (1.0 - self.press(action)) * 14.0;
+            let (x, y) = (r.x + shrink, r.y + shrink / 2.0);
+            let (w, h) = (r.w - shrink * 2.0, r.h - shrink);
+            self.fill(x, y, w, h, GROUP_R, TILE);
+            let light = if on { 0.07 } else { 0.0 } + 0.08 * self.glow(action);
+            self.tint(x, y, w, h, GROUP_R, WHITE, light);
+            let (cx, cy) = (r.x + r.w / 2.0, r.y + 22.0);
+            let (ink, label) = if on { (WHITE, WHITE) } else { (GREY, GREY) };
+            let color = if on { feature_color(feature) } else { DIM };
+            self.fill(cx - 13.0, cy - 13.0, 26.0, 26.0, 13.0, color);
+            self.feature_icon(feature, cx, cy, ink);
+            self.aligned(
+                feature.label(),
+                cx,
+                r.y + 47.0,
+                11.5,
+                Weight::Regular,
+                label,
+                w - 8.0,
+                0.5,
+            );
+        }
+        let detail = match self.frame.pointer {
+            Some(Action::Feature(feature)) => feature.detail(),
+            _ => "Click to turn a part on or off",
+        };
+        let y = Row::Features.height() - 9.0;
+        self.aligned(detail, OPEN_W / 2.0, y, 11.5, Weight::Regular, GREY, 320.0, 0.5);
+    }
+
+    fn feature_icon(&mut self, feature: Feature, x: f32, y: f32, color: u32) {
+        match feature {
+            Feature::Music => {
+                for (n, h) in [5.0, 12.0, 8.0, 3.6].into_iter().enumerate() {
+                    self.fill(x - 6.6 + 3.8 * n as f32, y - h / 2.0, 1.9, h, 0.95, color);
+                }
+            }
+            Feature::Shelf => self.tray(x, y, 0.95, color),
+            Feature::Clipboard => self.clipboard_icon(x, y, 0.95, color),
+            Feature::Meetings => self.calendar(x, y, 0.95, color),
+            Feature::Focus => self.timer(x, y, 0.95, color),
+            Feature::Devices => self.source_icon(&Source::Power, x, y, 0.95, color),
+            Feature::Assistants => self.spark(x, y, 0.95, color),
+            Feature::Shortcuts => {
+                self.outline(x - 7.5, y - 5.0, 15.0, 10.0, 2.4, 1.4, color);
+                for n in 0..3 {
+                    self.circle(x - 3.8 + 3.8 * n as f32, y - 1.6, 0.9, color, 1.0);
+                }
+                self.line((x - 3.0, y + 2.0), (x + 3.0, y + 2.0), 1.4, color);
+            }
+            Feature::Levels => self.speaker(x, y, 100, false, color),
+            Feature::Privacy => self.sensor(Sensor::Microphone, x, y, 0.95, color),
+        }
+    }
+
     fn errand(&mut self, action: Action) {
         let links = &self.state.links;
         let (title, detail, label) = match action {
@@ -2183,6 +2444,7 @@ mod tests {
             tab: Tab::Look,
             assistant: None,
             added: 0,
+            features: Features::default(),
         };
         Shape::Open {
             alert: alert.then_some(Card::Plain),
@@ -2325,6 +2587,9 @@ mod tests {
             open(true, Page::Clipboard, 5),
             open(false, Page::Shelf, 1),
             open(false, Page::Focus, 0),
+            Shape::Level,
+            Shape::Privacy { both: true },
+            settings(Tab::Features),
             settings(Tab::Look),
             settings(Tab::Place),
             settings(Tab::Claude),
@@ -2393,6 +2658,9 @@ mod tests {
             open(true, Page::Home, 0),
             open(true, Page::Shelf, 8),
             open(false, Page::Focus, 0),
+            Shape::Level,
+            Shape::Privacy { both: true },
+            settings(Tab::Features),
             settings(Tab::Look),
             settings(Tab::Place),
             settings(Tab::Claude),
@@ -2486,6 +2754,7 @@ mod tests {
             (profiles(3), Action::ForgetProfile(0), None),
             (profiles(3), Action::FindProfile, None),
             (settings(Tab::App), Action::CheckUpdate, None),
+            (settings(Tab::App), Action::Startup, None),
             (home, Action::PlayPause, None),
             (home, Action::PlayPause, wave_spot(home)),
             (Shape::MusicChip, Action::Join, wave_spot(Shape::MusicChip)),
