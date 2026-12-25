@@ -8,6 +8,7 @@ use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
 use crate::{claude, clipboard, drag, glass, levels, notices, privacy, startup, thumbs};
+use island_core::calendar::Fetched;
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::feature::{Feature, Features};
@@ -104,7 +105,6 @@ const VOLUME_KEYS: [(VIRTUAL_KEY, levels::Turn); 3] = [
 ];
 
 const MENU_CALENDAR: usize = 2;
-const MENU_CALENDAR_OFF: usize = 3;
 const MENU_CLEAR: usize = 4;
 const MENU_QUIT: usize = 5;
 const MENU_UPDATE: usize = 6;
@@ -254,7 +254,6 @@ struct Island {
     pane: Pane,
     /// Those on other screens.
     others: Vec<Pane>,
-    calendar: Option<String>,
     /// Settings files of assistants that the person pointed to.
     profiles: Vec<String>,
     system: Option<Sender<Request>>,
@@ -392,12 +391,12 @@ fn start(updated: bool) -> Result<()> {
         state.features = settings.features;
         state.notes.all = settings.notes;
         state.apps = settings.apps;
+        state.calendars = settings.calendars;
         let island = Island {
             root: hwnd,
             state,
             pane: Pane::new(hwnd, 0),
             others: Vec::new(),
-            calendar: settings.calendar,
             system: None,
             following: Default::default(),
             running: Features::NONE,
@@ -639,7 +638,6 @@ impl Island {
         self.state.tick(now());
         self.release_hooks();
         self.hold_keys();
-        self.state.links.calendar = self.calendar.is_some();
         self.state.links.updates = match &self.offer {
             _ if self.updating => Updates::Installing,
             Some(offer) => Updates::Found(offer.version.clone()),
@@ -692,8 +690,8 @@ impl Island {
             }
         }
         match change(Feature::Meetings) {
-            Some(true) if self.calendar.is_some() => {
-                calendar::refresh(notify, false);
+            Some(true) if !self.state.calendars.is_empty() => {
+                calendar::refresh(notify, None);
                 self.timer(TIMER_CALENDAR, CALENDAR_MS);
             }
             Some(false) => self.stop_timer(TIMER_CALENDAR),
@@ -1439,7 +1437,7 @@ impl Island {
     fn save(&self) -> Option<Later> {
         let settings = Settings {
             shelf: self.state.shelf.clone(),
-            calendar: self.calendar.clone(),
+            calendars: self.state.calendars.clone(),
             look: self.state.look,
             picture: self.picture.clone(),
             screens: self.chosen.clone(),
@@ -1470,7 +1468,7 @@ impl Island {
             }
             TIMER_CALENDAR => {
                 self.state.utc_offset_minutes = utc_offset_minutes();
-                calendar::refresh(Notify::new(self.root), false);
+                calendar::refresh(Notify::new(self.root), None);
             }
             TIMER_UPDATE => update::look(Notify::new(self.root), false),
             TIMER_HOVER if self.busy || self.dragging.is_some() => {}
@@ -1488,7 +1486,10 @@ impl Island {
     }
 
     fn read_clipboard(&mut self) {
-        let is_calendar = |text: &str| self.calendar.is_some() && calendar::clean_link(text) == self.calendar;
+        let is_calendar = |text: &str| {
+            let link = calendar::clean_link(text);
+            link.is_some_and(|link| self.state.calendars.iter().any(|c| c.link == link))
+        };
         match clipboard::read(self.pane.hwnd, false) {
             Ok(Some(text)) if !is_calendar(&text) => {
                 self.state.add_clip(text);
@@ -1605,31 +1606,15 @@ impl Island {
             UiEvent::DeviceConnected { name, battery } => self.state.device_connected(&name, battery, now()),
             UiEvent::DeviceDisconnected { name } => self.state.device_disconnected(&name, now()),
             UiEvent::DeviceLow { name, battery } => self.state.device_low(&name, battery, now()),
-            UiEvent::Meetings { result: Ok(_), .. } if self.calendar.is_none() => {}
             UiEvent::Meetings {
-                result: Ok(meetings),
+                result: Ok(all),
                 asked,
-            } => {
-                if asked {
-                    let next = match meetings.first() {
-                        Some(m) => format!("Next: {}, {}.", m.title, self.state.when(m.start, now())),
-                        None => "Nothing is planned in the next day and a half.".into(),
-                    };
-                    later = Some(Later::Message(format!("Your calendar is connected.\n\n{next}")));
-                }
-                self.state.set_meetings(meetings);
-            }
-            // Without a network the last known meetings are still the best guess.
+            } => later = self.take_calendars(all, asked),
             UiEvent::Meetings {
                 result: Err(reason),
-                asked: true,
+                asked: Some(id),
             } => {
-                self.calendar = None;
-                self.stop_timer(TIMER_CALENDAR);
-                self.save();
-                later = Some(Later::Message(format!(
-                    "The calendar could not be read: {reason}\n\nThe link was not kept."
-                )));
+                later = self.take_calendars(vec![(id, Err(reason))], Some(id));
             }
             UiEvent::Meetings { .. } => {}
             UiEvent::Update {
@@ -1667,30 +1652,62 @@ impl Island {
         later
     }
 
-    fn set_calendar(&mut self, link: Option<String>) -> Option<Later> {
-        self.calendar = link;
-        self.state.set_meetings(Vec::new());
-        // Somebody who gives a calendar wants to see their meetings.
-        if self.calendar.is_some() && !self.state.features.on(Feature::Meetings) {
+    fn add_calendar(&mut self, link: String) -> Option<Later> {
+        // The link is a secret, so it does not belong in the history.
+        self.state
+            .clips
+            .retain(|c| calendar::clean_link(c).as_ref() != Some(&link));
+        let id = match self.state.add_calendar(link, now()) {
+            Ok(id) => id,
+            Err(reason) => return Some(Later::Message(reason)),
+        };
+        // Somebody who adds a calendar wants to see it.
+        if !self.state.features.on(Feature::Meetings) {
             self.state.features.toggle(Feature::Meetings);
             self.running.toggle(Feature::Meetings);
         }
-        match &self.calendar {
-            Some(link) => {
-                // The link is a secret, so it does not belong in the history.
-                self.state
-                    .clips
-                    .retain(|c| calendar::clean_link(c).as_ref() != Some(link));
-                self.timer(TIMER_CALENDAR, CALENDAR_MS);
-            }
-            None => self.stop_timer(TIMER_CALENDAR),
-        }
+        self.timer(TIMER_CALENDAR, CALENDAR_MS);
+        // The download reads the link from the settings.
         let failed = self.save();
-        if failed.is_none() && self.calendar.is_some() {
-            calendar::refresh(Notify::new(self.root), true);
+        if failed.is_none() {
+            calendar::refresh(Notify::new(self.root), Some(id));
         }
         self.update();
         failed
+    }
+
+    fn forget_calendar(&mut self, id: u64) -> Option<Later> {
+        self.state.forget_calendar(id);
+        if self.state.calendars.is_empty() {
+            self.stop_timer(TIMER_CALENDAR);
+        }
+        self.update();
+        self.save()
+    }
+
+    /// Takes what was downloaded. `asked` is a calendar that was just added.
+    fn take_calendars(&mut self, all: Vec<Fetched>, asked: Option<u64>) -> Option<Later> {
+        let mut later = None;
+        let mut renamed = false;
+        for (id, result) in all {
+            match result {
+                Ok(feed) => {
+                    renamed |= self.state.set_feed(id, feed);
+                    if asked == Some(id) {
+                        self.state.calendar_added(id, now());
+                    }
+                }
+                Err(reason) if asked == Some(id) => {
+                    later = self.forget_calendar(id);
+                    later = later.or(Some(Later::Message(format!(
+                        "The calendar could not be read: {reason}\n\nThe link was not kept."
+                    ))));
+                }
+                // Without a network the last known events are still the best guess.
+                Err(_) => self.state.feed_failed(id),
+            }
+        }
+        if renamed { self.save().or(later) } else { later }
     }
 
     /// Another window has gone full screen, or no longer is.
@@ -1777,7 +1794,8 @@ fn run_later(hwnd: HWND, later: Later) {
                 .flatten();
             }
         }
-        Later::Do(Effect::Calendar) => next = switch_calendar(hwnd),
+        Later::Do(Effect::AddCalendar) => next = use_calendar(hwnd),
+        Later::Do(Effect::ForgetCalendar(id)) => next = remove_calendar(hwnd, id),
         Later::Do(effect) => do_effect(hwnd, effect),
         Later::DragOut(path) => {
             // SAFETY: gives the mouse back before the drag takes it.
@@ -1808,7 +1826,7 @@ fn offer_update(hwnd: HWND) {
         return;
     };
     let question = format!(
-        "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Your shelf, calendar and \
+        "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Your shelf, calendars and \
          connections stay. Clipboard history and a running focus timer start over.",
         offer.version, offer.notes
     );
@@ -1858,7 +1876,8 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             thumbs::choose_picture(Notify::new(root()));
         }
         // Handled before it gets here.
-        Effect::Connect(..) | Effect::ForgetProfile(..) | Effect::Calendar => {}
+        Effect::Connect(..) | Effect::ForgetProfile(..) | Effect::AddCalendar | Effect::ForgetCalendar(_) => {
+        }
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save | Effect::Startup => {}
     }
 }
@@ -1892,7 +1911,7 @@ fn open(hwnd: HWND, target: &str) {
 }
 
 fn menu(hwnd: HWND) -> Option<Later> {
-    let (has_calendar, updating) = with(|i| (i.calendar.is_some(), i.updating))?;
+    let updating = with(|i| i.updating)?;
     let offered = with(|i| i.offer.as_ref().map(|o| o.version.clone())).flatten();
     let update_text = HSTRING::from(match &offered {
         _ if updating => "Updating...".into(),
@@ -1905,10 +1924,7 @@ fn menu(hwnd: HWND) -> Option<Later> {
         let add = |id: usize, text: PCWSTR| {
             let _ = AppendMenuW(menu, MF_STRING, id, text);
         };
-        add(MENU_CALENDAR, w!("Use the calendar link I copied"));
-        if has_calendar {
-            add(MENU_CALENDAR_OFF, w!("Remove calendar"));
-        }
+        add(MENU_CALENDAR, w!("Add the calendar link I copied"));
         add(MENU_CLEAR, w!("Clear clipboard history"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let state = if updating { MF_GRAYED } else { MF_ENABLED };
@@ -1924,7 +1940,6 @@ fn menu(hwnd: HWND) -> Option<Later> {
     };
     match chosen {
         MENU_CALENDAR => use_calendar(hwnd),
-        MENU_CALENDAR_OFF => with(|i| i.set_calendar(None)).flatten(),
         MENU_CLEAR => {
             with(|i| {
                 i.state.clear_clips();
@@ -1948,26 +1963,25 @@ fn menu(hwnd: HWND) -> Option<Later> {
     }
 }
 
-/// Uses the calendar link that was copied.
+/// Adds the calendar whose link was copied.
 fn use_calendar(hwnd: HWND) -> Option<Later> {
     let link = clipboard::read(hwnd, true).ok().flatten();
     let Some(link) = link.as_deref().and_then(calendar::clean_link) else {
         return Some(Later::Message(
-            "Copy your calendar's private iCal link first, then choose this again.\n\n\
+            "Copy your calendar's private iCal link first, then come back and add it here.\n\n\
              Google Calendar: Settings, your calendar, \"Secret address in iCal format\".\n\
-             Outlook: Settings, Shared calendars, Publish a calendar, the ICS link."
+             Outlook: Settings, Shared calendars, Publish a calendar, the ICS link.\n\
+             iCloud: share the calendar as a public calendar, then copy its link."
                 .into(),
         ));
     };
-    with(|i| i.set_calendar(Some(link))).flatten()
+    with(|i| i.add_calendar(link)).flatten()
 }
 
-fn switch_calendar(hwnd: HWND) -> Option<Later> {
-    if !with(|i| i.calendar.is_some())? {
-        return use_calendar(hwnd);
-    }
-    let sure = confirm(hwnd, "Remove your calendar from the island?");
-    sure.then(|| with(|i| i.set_calendar(None)).flatten()).flatten()
+fn remove_calendar(hwnd: HWND, id: u64) -> Option<Later> {
+    let name = with(|i| i.state.calendar(id).map(|c| c.name.clone())).flatten()?;
+    let sure = confirm(hwnd, &format!("Remove \"{name}\" from the island?"));
+    sure.then(|| with(|i| i.forget_calendar(id)).flatten()).flatten()
 }
 
 /// Connects or disconnects a profile. The settings show the result, so there is only

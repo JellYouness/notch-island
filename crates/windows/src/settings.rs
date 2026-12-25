@@ -1,7 +1,8 @@
-//! What survives a restart: the paths on the shelf, the look and the calendar link.
-//! The link gives read access to the calendar, so it is stored encrypted for
+//! What survives a restart: the paths on the shelf, the look and the calendars.
+//! Their links give read access to them, so these are stored encrypted for
 //! this Windows account. Clipboard history is never written to disk.
 
+use island_core::calendar::{CALENDARS, Calendar, name_of};
 use island_core::feature::Features;
 use island_core::look::Look;
 use island_core::notes::Note;
@@ -15,7 +16,7 @@ use windows::core::PCWSTR;
 #[derive(Default)]
 pub struct Settings {
     pub shelf: Vec<String>,
-    pub calendar: Option<String>,
+    pub calendars: Vec<Calendar>,
     pub look: Look,
     /// The picture behind the island, for the style that shows one.
     pub picture: Option<String>,
@@ -74,11 +75,32 @@ impl Settings {
                 muted: v["off"].as_bool()?,
             })
         };
+        let calendar = |v: Value| {
+            Some(Calendar {
+                id: v["id"].as_u64()?,
+                name: v["name"].as_str()?.into(),
+                link: decrypt(v["link"].as_str()?)?,
+                color: v["color"].as_u64()? as usize % CALENDARS,
+                hidden: v["off"].as_bool()?,
+                ..Default::default()
+            })
+        };
+        // Up to 0.7 there was only one, without a name.
+        let first = v["calendar"].as_str().and_then(decrypt).map(|link| Calendar {
+            id: 1,
+            name: name_of(&link).into(),
+            link,
+            ..Default::default()
+        });
         // Up to 0.4 there was only one.
         let one = v["screen"].as_str().map(String::from);
         Self {
             shelf: strings(&v["shelf"]),
-            calendar: v["calendar"].as_str().and_then(decrypt),
+            calendars: list(&v["calendars"])
+                .into_iter()
+                .filter_map(calendar)
+                .chain(first)
+                .collect(),
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
             screens: strings(&v["screens"]).into_iter().chain(one).collect(),
@@ -91,12 +113,12 @@ impl Settings {
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = path().ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
-        let calendar = self.calendar.as_deref().and_then(encrypt);
+        let calendar = |c: &Calendar| json!({ "id": c.id, "name": c.name, "color": c.color, "off": c.hidden, "link": encrypt(&c.link) });
         let note = |n: &Note| json!({ "text": n.text, "done": n.done });
         let app = |a: &App| json!({ "id": a.id, "name": a.name, "off": a.muted });
         let v = json!({
             "shelf": self.shelf,
-            "calendar": calendar,
+            "calendars": self.calendars.iter().map(calendar).collect::<Vec<_>>(),
             "look": self.look.encode(),
             "picture": self.picture,
             "screens": self.screens,

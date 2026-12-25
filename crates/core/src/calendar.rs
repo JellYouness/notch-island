@@ -7,8 +7,35 @@
 use serde_json::{Value, json};
 
 const DAY: i64 = 86_400;
+/// Events kept of one calendar, which bounds the memory it can take.
+const MOST: usize = 100;
 
-#[derive(Clone, Debug, PartialEq)]
+/// How many calendars there can be, which is also how many colours there are.
+pub const CALENDARS: usize = 6;
+
+/// One of the person's calendars.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Calendar {
+    pub id: u64,
+    pub name: String,
+    /// Gives read access, so it is a secret.
+    pub link: String,
+    /// The number of its colour.
+    pub color: usize,
+    pub hidden: bool,
+    /// The last try to read it failed.
+    pub stale: bool,
+}
+
+/// What a calendar's link returned.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Feed {
+    /// Empty if the calendar does not say.
+    pub name: String,
+    pub meetings: Vec<Meeting>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Meeting {
     /// Unix time in milliseconds.
     pub start: u64,
@@ -16,6 +43,40 @@ pub struct Meeting {
     pub title: String,
     /// Where to join, if the event has a link to a known meeting service.
     pub link: Option<String>,
+    /// It has no time of day.
+    pub all_day: bool,
+    /// This computer's offset from UTC when it starts, in minutes.
+    pub offset: i64,
+    /// The calendar it comes from.
+    pub calendar: u64,
+}
+
+impl Meeting {
+    /// The day it starts on here, in days since 1970-01-01.
+    pub fn day(&self) -> i64 {
+        (self.start as i64 / 60_000 + self.offset).div_euclid(1440)
+    }
+}
+
+/// A day as "Mon 28".
+pub fn day_name(day: i64) -> String {
+    const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    format!("{} {}", NAMES[weekday(day) as usize], civil(day).2)
+}
+
+/// What to call a calendar that does not say its name.
+pub fn name_of(link: &str) -> &'static str {
+    let host = link.split('/').nth(2).unwrap_or_default();
+    let known = [
+        ("google.com", "Google"),
+        ("office365.com", "Outlook"),
+        ("office.com", "Outlook"),
+        ("outlook.com", "Outlook"),
+        ("live.com", "Outlook"),
+        ("icloud.com", "iCloud"),
+    ];
+    let name = known.iter().find(|(end, _)| host.ends_with(end));
+    name.map_or("Calendar", |k| k.1)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -372,20 +433,28 @@ impl Zone {
     }
 }
 
-struct Zones {
+/// This computer's offset from UTC at a Unix time, both in seconds.
+pub type Here<'a> = &'a dyn Fn(i64) -> i64;
+
+struct Zones<'a> {
     zones: Vec<Zone>,
-    /// This computer's offset, for times without a zone.
-    here: i64,
+    /// For times without a zone.
+    here: Here<'a>,
 }
 
-impl Zones {
+impl Zones<'_> {
+    fn offset_here(&self, local: i64) -> i64 {
+        (self.here)(local - (self.here)(local))
+    }
+
     fn offset(&self, zone: &ZoneRef, local: i64) -> i64 {
         match zone {
             ZoneRef::Utc => 0,
-            ZoneRef::Floating => self.here,
+            ZoneRef::Floating => self.offset_here(local),
             ZoneRef::Named(name) => {
                 let zone = self.zones.iter().find(|z| z.name == *name);
-                zone.and_then(|z| z.offset(local)).unwrap_or(self.here)
+                zone.and_then(|z| z.offset(local))
+                    .unwrap_or_else(|| self.offset_here(local))
             }
         }
     }
@@ -460,6 +529,7 @@ struct Reader {
     entry: Entry,
     entries: Vec<Entry>,
     zones: Vec<Zone>,
+    name: String,
     /// Events that ended before this local time are not kept.
     cutoff: i64,
 }
@@ -497,6 +567,10 @@ impl Reader {
             }
             _ => match self.inside.last().map(String::as_str) {
                 Some("VEVENT") => self.event_line(name, tzid, value),
+                Some("VCALENDAR") if name == "X-WR-CALNAME" => {
+                    let words = unescape(value).split_whitespace().collect::<Vec<_>>().join(" ");
+                    self.name = words.chars().take(60).collect();
+                }
                 Some("VTIMEZONE") if name == "TZID" => {
                     if let Some(zone) = self.zones.last_mut() {
                         zone.name = value.into();
@@ -544,9 +618,9 @@ impl Reader {
     }
 }
 
-/// Meetings that end after `now` and start within `ahead` seconds, soonest first.
-/// `now` is Unix time in seconds and `here` is this computer's offset from UTC.
-pub fn upcoming(feed: &str, now: i64, here: i64, ahead: i64) -> Result<Vec<Meeting>, String> {
+/// Events that end after `now` and start within `ahead` seconds, soonest first.
+/// `now` is Unix time in seconds.
+pub fn upcoming(feed: &str, now: i64, here: Here, ahead: i64) -> Result<Feed, String> {
     if !feed
         .trim_start_matches('\u{feff}')
         .trim_start()
@@ -578,13 +652,14 @@ pub fn upcoming(feed: &str, now: i64, here: i64, ahead: i64) -> Result<Vec<Meeti
     let entries = reader.entries;
     let mut out = Vec::new();
     for e in &entries {
-        let Some(start) = e.start.as_ref().filter(|t| !t.date_only && !e.cancelled) else {
+        let Some(start) = e.start.as_ref().filter(|_| !e.cancelled) else {
             continue;
         };
         let first = zones.utc(start);
         let length = match (&e.end, e.duration) {
             (Some(end), _) => zones.utc(end) - first,
             (None, Some(d)) => d,
+            _ if start.date_only => DAY,
             _ => 0,
         }
         .max(0);
@@ -605,7 +680,12 @@ pub fn upcoming(feed: &str, now: i64, here: i64, ahead: i64) -> Result<Vec<Meeti
             };
             starts = dates.into_iter().map(real).collect();
         }
-        starts.extend(e.added.iter().filter(|t| !t.date_only).map(|t| zones.utc(t)));
+        starts.extend(
+            e.added
+                .iter()
+                .filter(|t| t.date_only == start.date_only)
+                .map(|t| zones.utc(t)),
+        );
         let skipped: Vec<i64> = e.skipped.iter().map(|t| zones.utc(t)).collect();
         for at in starts {
             let replaced = || {
@@ -619,38 +699,61 @@ pub fn upcoming(feed: &str, now: i64, here: i64, ahead: i64) -> Result<Vec<Meeti
                     start: at as u64 * 1000,
                     end: (at + length) as u64 * 1000,
                     title: if e.title.is_empty() {
-                        "Meeting".into()
+                        "Busy".into()
                     } else {
                         e.title.clone()
                     },
                     link: e.link.clone(),
+                    all_day: start.date_only,
+                    offset: here(at) / 60,
+                    calendar: 0,
                 });
             }
         }
     }
     out.sort_by(|a, b| (a.start, &a.title).cmp(&(b.start, &b.title)));
     out.dedup();
-    Ok(out)
+    out.truncate(MOST);
+    Ok(Feed {
+        name: reader.name,
+        meetings: out,
+    })
 }
+
+/// What came of downloading a calendar, by its id.
+pub type Fetched = (u64, Result<Feed, String>);
 
 /// The form passed from the short-lived calendar process to the island.
-pub fn encode(meetings: &[Meeting]) -> String {
-    let list: Vec<_> = meetings
-        .iter()
-        .map(|m| json!([m.start, m.end, m.title, m.link]))
-        .collect();
-    Value::from(list).to_string()
+pub fn encode(all: &[Fetched]) -> String {
+    let meeting = |m: &Meeting| json!([m.start, m.end, m.title, m.link, m.all_day, m.offset]);
+    let one = |(id, result): &Fetched| match result {
+        Ok(f) => json!([id, f.name, f.meetings.iter().map(meeting).collect::<Vec<_>>()]),
+        Err(reason) => json!([id, reason]),
+    };
+    Value::from(all.iter().map(one).collect::<Vec<_>>()).to_string()
 }
 
-pub fn decode(s: &str) -> Option<Vec<Meeting>> {
+pub fn decode(s: &str) -> Option<Vec<Fetched>> {
     let v: Value = serde_json::from_str(s).ok()?;
-    let one = |m: &Value| {
-        Some(Meeting {
-            start: m.get(0)?.as_u64()?,
-            end: m.get(1)?.as_u64()?,
-            title: m.get(2)?.as_str()?.into(),
-            link: m.get(3)?.as_str().map(String::from),
-        })
+    let one = |v: &Value| {
+        let id = v.get(0)?.as_u64()?;
+        let text = v.get(1)?.as_str()?.to_string();
+        let Some(list) = v.get(2) else {
+            return Some((id, Err(text)));
+        };
+        let meeting = |m: &Value| {
+            Some(Meeting {
+                start: m.get(0)?.as_u64()?,
+                end: m.get(1)?.as_u64()?,
+                title: m.get(2)?.as_str()?.into(),
+                link: m.get(3)?.as_str().map(String::from),
+                all_day: m.get(4)?.as_bool()?,
+                offset: m.get(5)?.as_i64()?,
+                calendar: id,
+            })
+        };
+        let meetings = list.as_array()?.iter().map(meeting).collect::<Option<_>>()?;
+        Some((id, Ok(Feed { name: text, meetings })))
     };
     v.as_array()?.iter().map(one).collect()
 }
@@ -677,8 +780,8 @@ mod tests {
 
     /// Start times found in the day after `now`, as UTC.
     fn starts(events: &[&str], now: &str, ahead_days: i64) -> Vec<i64> {
-        let found = upcoming(&feed(events), utc(now), 0, ahead_days * DAY).unwrap();
-        found.iter().map(|m| m.start as i64 / 1000).collect()
+        let found = upcoming(&feed(events), utc(now), &|_| 0, ahead_days * DAY).unwrap();
+        found.meetings.iter().map(|m| m.start as i64 / 1000).collect()
     }
 
     #[test]
@@ -781,26 +884,70 @@ mod tests {
     }
 
     #[test]
-    fn a_running_meeting_is_kept_and_all_day_events_are_not() {
+    fn a_running_meeting_is_kept() {
         let running = "UID:1\r\nDTSTART:20261225T120000Z\r\nDTEND:20261225T130000Z";
-        let all_day = "UID:2\r\nDTSTART;VALUE=DATE:20261225\r\nDTEND;VALUE=DATE:20261226";
         assert_eq!(
-            starts(&[running, all_day], "20261225T123000Z", 1),
+            starts(&[running], "20261225T123000Z", 1),
             [utc("20261225T120000Z")]
         );
         assert!(starts(&[running], "20261225T130000Z", 1).is_empty());
     }
 
     #[test]
+    fn a_day_lasts_from_midnight_to_midnight_here() {
+        // The clock goes forward by an hour in the night to the 29th.
+        let here = |at: i64| if at < utc("20260329T010000Z") { 3600 } else { 7200 };
+        let days = "UID:1\r\nDTSTART;VALUE=DATE:20260328\r\nRRULE:FREQ=DAILY;COUNT=3";
+        let call = "UID:2\r\nDTSTART:20260330T090000\r\nDURATION:PT1H";
+        let found = upcoming(&feed(&[days, call]), utc("20260328T120000Z"), &here, 7 * DAY).unwrap();
+        let found: Vec<_> = found
+            .meetings
+            .iter()
+            .map(|m| (m.start / 1000, m.day(), m.all_day))
+            .collect();
+        let first = days_of("20260328");
+        assert_eq!(
+            found,
+            [
+                (utc("20260327T230000Z") as u64, first, true),
+                (utc("20260328T230000Z") as u64, first + 1, true),
+                (utc("20260329T220000Z") as u64, first + 2, true),
+                (utc("20260330T070000Z") as u64, first + 2, false),
+            ]
+        );
+        assert_eq!(day_name(first), "Sat 28");
+    }
+
+    fn days_of(date: &str) -> i64 {
+        parse_time(date, None).unwrap().local / DAY
+    }
+
+    #[test]
+    fn a_calendar_says_its_name() {
+        let named = feed(&[]).replacen("\r\n", "\r\nX-WR-CALNAME:Work\\, team\r\n", 1);
+        assert_eq!(upcoming(&named, 0, &|_| 0, DAY).unwrap().name, "Work, team");
+        assert_eq!(
+            name_of("https://calendar.google.com/calendar/ical/a/basic.ics"),
+            "Google"
+        );
+        assert_eq!(
+            name_of("https://outlook.office365.com/owa/calendar/a/calendar.ics"),
+            "Outlook"
+        );
+        assert_eq!(name_of("https://example.com/google.com"), "Calendar");
+    }
+
+    #[test]
     fn titles_and_links_survive_folding_and_alarms() {
         let e = "UID:1\r\nDTSTART:20261225T120000Z\r\nSUMMARY:Plan\\, re\r\n view\r\nDESCRIPTION:Notes https://example.com/a\\nJoin: https://us02web.zoom.us/j/1\r\n 23?pwd=x\\nBye\r\nBEGIN:VALARM\r\nDESCRIPTION:Reminder\r\nSUMMARY:Alarm\r\nEND:VALARM";
-        let found = upcoming(&feed(&[e]), utc("20261225T110000Z"), 0, DAY).unwrap();
-        assert_eq!(found[0].title, "Plan, review");
+        let found = upcoming(&feed(&[e]), utc("20261225T110000Z"), &|_| 0, DAY).unwrap();
+        assert_eq!(found.meetings[0].title, "Plan, review");
         assert_eq!(
-            found[0].link.as_deref(),
+            found.meetings[0].link.as_deref(),
             Some("https://us02web.zoom.us/j/123?pwd=x")
         );
-        assert_eq!(decode(&encode(&found)), Some(found));
+        let all = vec![(0, Ok(found)), (7, Err("gone".into()))];
+        assert_eq!(decode(&encode(&all)), Some(all));
     }
 
     #[test]
@@ -819,6 +966,6 @@ mod tests {
 
     #[test]
     fn a_web_page_is_not_a_calendar() {
-        assert!(upcoming("<!DOCTYPE html>", 0, 0, DAY).is_err());
+        assert!(upcoming("<!DOCTYPE html>", 0, &|_| 0, DAY).is_err());
     }
 }

@@ -2,7 +2,7 @@
 //! Every time is Unix time in milliseconds and is passed in.
 
 use crate::ask::{Answer, Ask, Question};
-use crate::calendar::Meeting;
+use crate::calendar::{CALENDARS, Calendar, Feed, Meeting, day_name, name_of};
 use crate::canvas::Image;
 use crate::claude::{Agent, Event, Kind};
 use crate::feature::{Feature, Features};
@@ -28,6 +28,8 @@ const REMIND_BEFORE: u64 = 5 * MINUTE;
 const MENTION_BEFORE: u64 = 15 * MINUTE;
 /// How long the "join" reminders stay useful after a meeting has started.
 const JOIN_AFTER: u64 = 2 * MINUTE;
+/// How far ahead the next meeting is mentioned outside the agenda.
+const NEXT_WITHIN: u64 = 36 * 60 * MINUTE;
 const BREAK_MINUTES: u64 = 5;
 /// How long the volume stays on show after it changed.
 const LEVEL_FOR: u64 = 1_600;
@@ -43,6 +45,7 @@ const SHELF_COUNT: usize = 40;
 pub const SHELF_ROWS: usize = 2;
 pub const SHELF_COLUMNS: usize = 4;
 pub const CLIP_ROWS: usize = 5;
+pub const EVENT_ROWS: usize = 5;
 /// Profiles of an assistant that are visible at once.
 pub const PROFILE_ROWS: usize = 5;
 /// How many screens there is room to show.
@@ -105,6 +108,8 @@ pub enum Source {
     Update,
     /// A profile of this assistant was connected.
     Connection(Agent),
+    /// A calendar was added.
+    Calendar,
     /// A notification of the app with this name in Windows.
     App(String),
     /// A program began to use one of these.
@@ -230,6 +235,7 @@ impl Alert {
 pub enum Page {
     #[default]
     Home,
+    Calendar,
     Shelf,
     Clipboard,
     Notes,
@@ -248,11 +254,18 @@ pub enum Tab {
     App,
 }
 
+/// A list that the settings show in place of a tab.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum List {
+    /// The apps with notifications.
+    Apps,
+    Calendars,
+}
+
 /// What the settings say about things outside the island.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Links {
     pub profiles: Vec<Profile>,
-    pub calendar: bool,
     pub updates: Updates,
     /// The island starts with Windows.
     pub startup: bool,
@@ -322,7 +335,12 @@ pub enum Action {
     ForgetProfile(usize),
     /// Look for a profile that is not in the list.
     FindProfile,
-    Calendar,
+    AddCalendar,
+    /// Shows or hides the events of one, counted from the first.
+    ShowCalendar(usize),
+    ForgetCalendar(usize),
+    /// Joins the meeting on this row.
+    Event(usize),
     ForgetClips,
     /// Shows the notes, or the things to do.
     PlainNotes(bool),
@@ -333,8 +351,8 @@ pub enum Action {
     CheckUpdate,
     Startup,
     Feature(Feature),
-    /// Shows the list of apps with notifications, or leaves it.
-    Apps(bool),
+    /// Opens a list of the settings, or leaves it.
+    List(Option<List>),
     /// Turns the notifications of the app on this row on or off.
     App(usize),
     /// Answers to a permission request.
@@ -378,8 +396,10 @@ pub enum Effect {
     FindProfile,
     /// Start with Windows, or no longer.
     Startup,
-    /// Use the copied link, or forget the one in use.
-    Calendar,
+    /// Use the copied link.
+    AddCalendar,
+    /// The one with this id.
+    ForgetCalendar(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -403,8 +423,10 @@ pub struct Body {
     /// Lines of the field for notes, and whether notes or things to do are on show.
     pub lines: usize,
     pub plain: bool,
-    /// The settings show the apps with notifications.
-    pub apps: bool,
+    /// The settings show this list.
+    pub list: Option<List>,
+    /// On the pages that show them, how many there are.
+    pub calendars: usize,
     pub features: Features,
 }
 
@@ -541,7 +563,7 @@ pub struct State {
     pub apps: Vec<App>,
     /// The picture of the app that sent the last one.
     pub app_icon: Option<Image>,
-    choosing_apps: bool,
+    pub list: Option<List>,
     pub focus: Focus,
     pub features: Features,
     /// Which of `KEYS` work right now, one bit for each.
@@ -554,7 +576,11 @@ pub struct State {
     pub power: Option<(u8, bool)>,
     /// This computer's offset from UTC, for showing times.
     pub utc_offset_minutes: i64,
-    meetings: Vec<Meeting>,
+    pub calendars: Vec<Calendar>,
+    /// What each calendar holds, by its id.
+    fetched: Vec<(u64, Vec<Meeting>)>,
+    /// What is still to come in those on show, soonest first.
+    pub agenda: Vec<Meeting>,
     /// Meetings already announced, by start time and title.
     announced: Vec<(u64, String)>,
     scroll: usize,
@@ -621,8 +647,10 @@ impl State {
     /// The next meeting that is still worth showing.
     pub fn meeting(&self, now: u64) -> Option<&Meeting> {
         // Someone in a long meeting cares about the one after it.
-        let current = |m: &&Meeting| now < m.end && now < m.start + 15 * MINUTE;
-        self.meetings.iter().find(current)
+        let current = |m: &&Meeting| {
+            !m.all_day && now < m.end && now < m.start + 15 * MINUTE && m.start < now + NEXT_WITHIN
+        };
+        self.agenda.iter().find(current)
     }
 
     pub fn shape(&self, now: u64) -> Shape {
@@ -639,7 +667,8 @@ impl State {
                 Page::Shelf => self.shelf.len().min(SHELF_ROWS * SHELF_COLUMNS),
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
                 Page::Notes => self.notes.listed().count().min(NOTE_ROWS),
-                Page::Settings => self.list().0.min(PROFILE_ROWS),
+                Page::Settings => self.length().0.min(PROFILE_ROWS),
+                Page::Calendar => self.agenda.len().min(EVENT_ROWS),
                 _ => 0,
             };
             let meeting = self.page == Page::Home && self.meeting(now).is_some();
@@ -665,7 +694,11 @@ impl State {
                     _ => 0,
                 },
                 plain: self.page == Page::Notes && self.notes.plain,
-                apps: self.page == Page::Settings && self.choosing_apps(),
+                list: self.open_list().filter(|_| self.page == Page::Settings),
+                calendars: match self.page {
+                    Page::Calendar | Page::Settings => self.calendars.len(),
+                    _ => 0,
+                },
                 features,
             });
             return Shape::Open { alert, body };
@@ -682,6 +715,7 @@ impl State {
                     | Source::Device(_)
                     | Source::Update
                     | Source::Connection(_)
+                    | Source::Calendar
                     | Source::Privacy(_)
             );
             return match open {
@@ -914,7 +948,8 @@ impl State {
     pub fn pages(features: Features) -> impl Iterator<Item = Page> {
         let on = move |f| features.on(f);
         let all = [
-            (Page::Home, on(Feature::Music) || on(Feature::Meetings)),
+            (Page::Home, on(Feature::Music)),
+            (Page::Calendar, on(Feature::Meetings)),
             (Page::Shelf, on(Feature::Shelf)),
             (Page::Clipboard, on(Feature::Clipboard)),
             (Page::Notes, on(Feature::Notes)),
@@ -934,7 +969,7 @@ impl State {
             self.clips = Vec::new();
         }
         if off(Feature::Meetings) {
-            self.meetings = Vec::new();
+            (self.fetched, self.agenda) = (Vec::new(), Vec::new());
             self.alerts.retain(|a| !matches!(a.source, Source::Meeting(_)));
         }
         if off(Feature::Focus) {
@@ -963,7 +998,6 @@ impl State {
         }
         if off(Feature::Notifications) {
             self.app_icon = None;
-            self.choosing_apps = false;
             self.alerts.retain(|a| !matches!(a.source, Source::App(_)));
         }
         if off(Feature::Notes) {
@@ -1011,6 +1045,13 @@ impl State {
     pub fn update_ready(&mut self, version: &str, now: u64) {
         let title = "Update ready".into();
         self.notice(Source::Update, title, version, Tone::Info, now, 12 * SECOND);
+    }
+
+    pub fn calendar_added(&mut self, id: u64, now: u64) {
+        if let Some(name) = self.calendar(id).map(|c| c.name.clone()) {
+            let title = "Calendar added".into();
+            self.notice(Source::Calendar, title, &name, Tone::Good, now, 4 * SECOND);
+        }
     }
 
     pub fn connected(&mut self, agent: Agent, profile: &str, now: u64) {
@@ -1070,10 +1111,117 @@ impl State {
         self.notice(Source::Update, title, version, Tone::Good, now, 6 * SECOND);
     }
 
-    pub fn set_meetings(&mut self, meetings: Vec<Meeting>) {
-        self.meetings = meetings;
-        let known = |a: &(u64, String)| self.meetings.iter().any(|m| m.start == a.0 && m.title == a.1);
+    /// Adds a calendar and returns its id, which has to be new.
+    pub fn add_calendar(&mut self, link: String, id: u64) -> Result<u64, String> {
+        if let Some(known) = self.calendars.iter().find(|c| c.link == link) {
+            return Err(format!("\"{}\" is already here.", known.name));
+        }
+        let free = |n: &usize| self.calendars.iter().all(|c| c.color != *n);
+        let Some(color) = (0..CALENDARS).find(free) else {
+            return Err(format!(
+                "There is room for {CALENDARS} calendars. Remove one first."
+            ));
+        };
+        self.calendars.push(Calendar {
+            id,
+            name: name_of(&link).into(),
+            link,
+            color,
+            ..Default::default()
+        });
+        Ok(id)
+    }
+
+    pub fn forget_calendar(&mut self, id: u64) {
+        self.calendars.retain(|c| c.id != id);
+        self.fetched.retain(|f| f.0 != id);
+        self.arrange();
+    }
+
+    /// Takes what a calendar holds now. Returns whether its name changed.
+    pub fn set_feed(&mut self, id: u64, mut feed: Feed) -> bool {
+        // It may have been removed meanwhile.
+        let Some(calendar) = self.calendars.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        calendar.stale = false;
+        let renamed = !feed.name.is_empty() && calendar.name != feed.name;
+        if renamed {
+            calendar.name = feed.name;
+        }
+        self.fetched.retain(|f| f.0 != id);
+        feed.meetings.iter_mut().for_each(|m| m.calendar = id);
+        self.fetched.push((id, feed.meetings));
+        let known = |a: &(u64, String)| {
+            let mut all = self.fetched.iter().flat_map(|f| &f.1);
+            all.any(|m| m.start == a.0 && m.title == a.1)
+        };
         self.announced.retain(known);
+        self.arrange();
+        renamed
+    }
+
+    /// A calendar could not be read. What it held last stays.
+    pub fn feed_failed(&mut self, id: u64) {
+        if let Some(calendar) = self.calendars.iter_mut().find(|c| c.id == id) {
+            calendar.stale = true;
+        }
+    }
+
+    /// Whether an event may be missing because its calendar has not been read.
+    pub fn incomplete(&self) -> bool {
+        let read = |c: &Calendar| !c.stale && self.fetched.iter().any(|f| f.0 == c.id);
+        self.calendars.iter().any(|c| !c.hidden && !read(c))
+    }
+
+    pub fn calendar(&self, id: u64) -> Option<&Calendar> {
+        self.calendars.iter().find(|c| c.id == id)
+    }
+
+    /// Puts the calendars on show together.
+    fn arrange(&mut self) {
+        let shown = |id| self.calendar(id).is_some_and(|c| !c.hidden);
+        let all = self.fetched.iter().filter(|f| shown(f.0));
+        let mut agenda: Vec<Meeting> = all.flat_map(|f| f.1.iter().cloned()).collect();
+        // Of the same meeting in two calendars, the one with a link is kept.
+        let order = |m: &Meeting| (m.start, !m.all_day, m.end, m.title.clone(), m.link.is_none());
+        agenda.sort_by_cached_key(order);
+        agenda.dedup_by(|a, b| (a.start, a.end, &a.title) == (b.start, b.end, &b.title));
+        self.agenda = agenda;
+    }
+
+    /// The event on a visible row.
+    pub fn event(&self, row: usize) -> Option<&Meeting> {
+        self.agenda.get(self.first_item() + row)
+    }
+
+    /// The day of the event on a visible row, if the row above does not say it already.
+    pub fn day(&self, row: usize, now: u64) -> Option<String> {
+        let today = (now as i64 / MINUTE as i64 + self.utc_offset_minutes).div_euclid(1440);
+        let day = |row| self.event(row).map(|m| m.day().max(today));
+        let this = day(row)?;
+        if row > 0 && day(row - 1) == Some(this) {
+            return None;
+        }
+        Some(match this - today {
+            0 => "Today".into(),
+            1 => "Tomorrow".into(),
+            _ => day_name(this),
+        })
+    }
+
+    /// When an event is, as short as possible.
+    pub fn hours(&self, m: &Meeting, now: u64) -> String {
+        match m {
+            Meeting { all_day: true, .. } => "All day".into(),
+            _ if m.start <= now => format!("Now, until {}", time_of_day(m.end, m.offset)),
+            _ if m.end == m.start => time_of_day(m.start, m.offset),
+            _ => format!(
+                "{} – {}",
+                time_of_day(m.start, m.offset),
+                time_of_day(m.end, m.offset)
+            ),
+        }
     }
 
     pub fn add_clip(&mut self, text: String) {
@@ -1121,19 +1269,20 @@ impl State {
     pub fn show(&mut self, page: Page) {
         self.page = page;
         self.assistant = None;
-        self.choosing_apps = false;
+        self.list = None;
         self.scroll = 0;
     }
 
     /// Length, visible rows and items in a row.
-    fn list(&self) -> (usize, usize, usize) {
+    fn length(&self) -> (usize, usize, usize) {
         match self.page {
             Page::Shelf => (self.shelf.len(), SHELF_ROWS, SHELF_COLUMNS),
             Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
+            Page::Calendar => (self.agenda.len(), EVENT_ROWS, 1),
             Page::Notes => (self.notes.listed().count(), NOTE_ROWS, 1),
             Page::Settings => match self.assistant() {
                 Some(agent) => (self.profiles(agent).count(), PROFILE_ROWS, 1),
-                None if self.choosing_apps() => (self.apps.len(), PROFILE_ROWS, 1),
+                None if self.open_list() == Some(List::Apps) => (self.apps.len(), PROFILE_ROWS, 1),
                 None => (0, 0, 1),
             },
             _ => (0, 0, 1),
@@ -1145,8 +1294,13 @@ impl State {
         self.assistant.filter(|_| self.tab == Tab::Claude)
     }
 
-    fn choosing_apps(&self) -> bool {
-        self.choosing_apps && self.tab == Tab::App
+    fn open_list(&self) -> Option<List> {
+        let feature = |list| match list {
+            List::Apps => Feature::Notifications,
+            List::Calendars => Feature::Meetings,
+        };
+        let on = |list: &List| self.tab == Tab::App && self.features.on(feature(*list));
+        self.list.filter(on)
     }
 
     /// The app on a visible row.
@@ -1165,13 +1319,13 @@ impl State {
 
     /// The first visible row.
     pub fn first_row(&self) -> usize {
-        let (len, rows, columns) = self.list();
+        let (len, rows, columns) = self.length();
         self.scroll.min(len.div_ceil(columns).saturating_sub(rows))
     }
 
     /// The index of the first visible item.
     pub fn first_item(&self) -> usize {
-        self.first_row() * self.list().2
+        self.first_row() * self.length().2
     }
 
     pub fn scroll_by(&mut self, rows: i32) {
@@ -1283,7 +1437,7 @@ impl State {
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.assistant = None;
-                self.choosing_apps = false;
+                self.list = None;
                 self.scroll = 0;
             }
             Action::Assistant(assistant) => {
@@ -1299,11 +1453,25 @@ impl State {
                 return Some(Effect::ForgetProfile(profile.agent, profile.file.clone()));
             }
             Action::FindProfile => return Some(Effect::FindProfile),
-            Action::Calendar => return Some(Effect::Calendar),
+            Action::AddCalendar => return Some(Effect::AddCalendar),
+            Action::ShowCalendar(i) => {
+                let calendar = self.calendars.get_mut(i)?;
+                calendar.hidden = !calendar.hidden;
+                self.arrange();
+                return Some(Effect::Save);
+            }
+            Action::ForgetCalendar(i) => {
+                return self.calendars.get(i).map(|c| Effect::ForgetCalendar(c.id));
+            }
+            Action::Event(row) => return self.event(row)?.link.clone().map(Effect::OpenUrl),
             Action::ForgetClips => self.clear_clips(),
             Action::Startup => return Some(Effect::Startup),
-            Action::Apps(open) => {
-                self.choosing_apps = open;
+            Action::List(list) => {
+                if self.page != Page::Settings {
+                    self.show(Page::Settings);
+                    self.tab = Tab::App;
+                }
+                self.list = list;
                 self.scroll = 0;
             }
             Action::App(row) => {
@@ -1472,9 +1640,10 @@ impl State {
             };
             self.notice(Source::Focus, title.into(), detail, Tone::Good, now, 30 * SECOND);
         }
-        let due = |m: &&Meeting| now + REMIND_BEFORE >= m.start && now < m.start + JOIN_AFTER;
+        self.agenda.retain(|m| now < m.end.max(m.start + MINUTE));
+        let due = |m: &&Meeting| !m.all_day && now + REMIND_BEFORE >= m.start && now < m.start + JOIN_AFTER;
         let new = |m: &&Meeting| !self.announced.iter().any(|a| a.0 == m.start && a.1 == m.title);
-        if let Some(m) = self.meetings.iter().filter(due).find(new).cloned() {
+        if let Some(m) = self.agenda.iter().filter(due).find(new).cloned() {
             self.announced.push((m.start, m.title.clone()));
             let detail = match m.link {
                 Some(_) => format!("Starts {} · click to join", starts_in(m.start, now)),
@@ -1539,10 +1708,14 @@ impl State {
                 times.push(now + SECOND - track.position_at(now) % SECOND);
             }
         }
-        for m in &self.meetings {
+        for m in &self.agenda {
+            times.push(m.end.max(m.start + MINUTE));
+            if m.all_day {
+                continue;
+            }
             let marks = [MENTION_BEFORE, REMIND_BEFORE, 0].map(|before| m.start.saturating_sub(before));
             times.extend(marks);
-            times.extend([m.start + JOIN_AFTER, m.start + 15 * MINUTE, m.end]);
+            times.extend([m.start + JOIN_AFTER, m.start + 15 * MINUTE]);
         }
         let shows_meeting = shape == Shape::MeetingChip
             || matches!(
@@ -1559,17 +1732,19 @@ impl State {
     }
 
     /// "in 12 min", or the time of day when it is further away.
-    pub fn when(&self, start: u64, now: u64) -> String {
-        if start > now + 60 * MINUTE {
-            let minutes = start as i64 / MINUTE as i64 + self.utc_offset_minutes;
-            let day = minutes.div_euclid(1440)
-                - (now as i64 / MINUTE as i64 + self.utc_offset_minutes).div_euclid(1440);
-            let (h, m) = (minutes.rem_euclid(1440) / 60, minutes.rem_euclid(60));
-            let day = if day > 0 { "tomorrow at" } else { "at" };
-            return format!("{day} {h:02}:{m:02}");
+    pub fn when(&self, m: &Meeting, now: u64) -> String {
+        if m.start > now + 60 * MINUTE {
+            let today = (now as i64 / MINUTE as i64 + self.utc_offset_minutes).div_euclid(1440);
+            let day = if m.day() > today { "tomorrow at" } else { "at" };
+            return format!("{day} {}", time_of_day(m.start, m.offset));
         }
-        starts_in(start, now)
+        starts_in(m.start, now)
     }
+}
+
+fn time_of_day(at: u64, offset: i64) -> String {
+    let minutes = (at as i64 / MINUTE as i64 + offset).rem_euclid(1440);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn starts_in(start: u64, now: u64) -> String {
@@ -1792,9 +1967,15 @@ mod tests {
             end: start + 30 * MINUTE,
             title: "Sync".into(),
             link: link.clone(),
+            ..Default::default()
+        };
+        let feed = Feed {
+            meetings: vec![m],
+            ..Default::default()
         };
         let mut s = State::default();
-        s.set_meetings(vec![m.clone()]);
+        s.add_calendar("https://a/".into(), 1).unwrap();
+        s.set_feed(1, feed.clone());
         assert_eq!(s.next_change(0), Some(85 * MINUTE));
         assert_eq!(s.shape(85 * MINUTE), Shape::MeetingChip);
         assert_eq!(s.next_change(85 * MINUTE), Some(86 * MINUTE));
@@ -1802,7 +1983,7 @@ mod tests {
         s.tick(95 * MINUTE);
         assert_eq!(s.alert().unwrap().detail, "Starts in 5 min · click to join");
         assert_eq!(s.act(Action::OpenAlert, 95 * MINUTE), link.map(Effect::OpenUrl));
-        s.set_meetings(vec![m]);
+        s.set_feed(1, feed);
         s.tick(96 * MINUTE);
         assert!(s.alerts.is_empty(), "a refresh does not announce it again");
         assert!(s.meeting(start + 16 * MINUTE).is_none());
@@ -1815,9 +1996,86 @@ mod tests {
             ..Default::default()
         };
         let hour = 60 * MINUTE;
-        assert_eq!(s.when(14 * hour + 30 * MINUTE, 8 * hour), "at 15:30");
-        assert_eq!(s.when(23 * hour + 5 * MINUTE, 8 * hour), "tomorrow at 00:05");
-        assert_eq!(s.when(8 * hour, 8 * hour), "now");
+        let when = |start| {
+            let m = Meeting {
+                start,
+                offset: 60,
+                ..Default::default()
+            };
+            s.when(&m, 8 * hour)
+        };
+        assert_eq!(when(14 * hour + 30 * MINUTE), "at 15:30");
+        assert_eq!(when(23 * hour + 5 * MINUTE), "tomorrow at 00:05");
+        assert_eq!(when(8 * hour), "now");
+    }
+
+    #[test]
+    fn calendars_make_one_agenda_and_can_be_hidden() {
+        let hour = 60 * MINUTE;
+        let event = |start: u64, title: &str, link: Option<&str>| Meeting {
+            start: start * hour,
+            end: (start + 1) * hour,
+            title: title.into(),
+            link: link.map(String::from),
+            ..Default::default()
+        };
+        let feed = |name: &str, meetings| Feed {
+            name: name.into(),
+            meetings,
+        };
+        let mut s = State::default();
+        s.show(Page::Calendar);
+        s.add_calendar("https://calendar.google.com/a".into(), 1).unwrap();
+        s.add_calendar("https://outlook.live.com/b".into(), 2).unwrap();
+        assert!(s.add_calendar("https://outlook.live.com/b".into(), 3).is_err());
+        assert_eq!(
+            (s.calendars[1].name.as_str(), s.calendars[1].color),
+            ("Outlook", 1)
+        );
+        let holiday = Meeting {
+            end: 48 * hour,
+            all_day: true,
+            ..event(24, "Holiday", None)
+        };
+        let private = vec![event(10, "Sync", None), event(30, "Dentist", None), holiday];
+        assert!(s.set_feed(1, feed("Me", private)));
+        assert!(!s.set_feed(2, feed("", vec![event(10, "Sync", Some("https://zoom.us/j/1"))])));
+        assert!(!s.incomplete());
+        s.feed_failed(2);
+        assert!(
+            s.incomplete() && s.agenda.len() == 3,
+            "the last known events stay"
+        );
+        assert!(!s.set_feed(9, feed("Gone", vec![event(11, "No", None)])));
+        s.tick(8 * hour);
+        let titles = |s: &State| s.agenda.iter().map(|m| m.title.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            titles(&s),
+            ["Sync", "Holiday", "Dentist"],
+            "the same one shows once"
+        );
+        assert!(s.act(Action::Event(0), 0).is_some(), "with the link");
+        let days: Vec<_> = (0..4).map(|i| s.day(i, 8 * hour)).collect();
+        assert_eq!(days, [Some("Today".into()), Some("Tomorrow".into()), None, None]);
+        assert_eq!(s.hours(&s.agenda[0], 8 * hour), "10:00 – 11:00");
+        assert_eq!(s.hours(&s.agenda[1], 8 * hour), "All day");
+
+        assert_eq!(s.act(Action::ShowCalendar(0), 0), Some(Effect::Save));
+        assert_eq!(titles(&s), ["Sync"]);
+        s.act(Action::ShowCalendar(0), 0);
+        s.tick(23 * hour + 59 * MINUTE);
+        assert_eq!(titles(&s), ["Holiday", "Dentist"]);
+        assert!(s.alert().is_none(), "a whole day is not announced");
+        assert_eq!(s.meeting(24 * hour).unwrap().title, "Dentist");
+        assert_eq!(
+            s.act(Action::ForgetCalendar(0), 0),
+            Some(Effect::ForgetCalendar(1))
+        );
+        s.forget_calendar(1);
+        s.tick(24 * hour);
+        assert!(s.agenda.is_empty());
+        s.add_calendar("https://c/".into(), 4).unwrap();
+        assert_eq!(s.calendars[1].color, 0, "a colour comes free again");
     }
 
     #[test]
@@ -2024,7 +2282,7 @@ mod tests {
         assert_eq!(open, Some(Effect::OpenUrl("shell:AppsFolder\\wa".into())));
         s.page = Page::Settings;
         s.act(Action::Tab(Tab::App), 0);
-        s.act(Action::Apps(true), 0);
+        s.act(Action::List(Some(List::Apps)), 0);
         assert_eq!(s.act(Action::App(0), 0), Some(Effect::Save));
         s.notify("wa", "Sara", "Hello", None, 300);
         assert!(s.alert().is_none());

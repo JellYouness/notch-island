@@ -69,7 +69,8 @@ impl Feature {
             Feature::Levels => "Volume and brightness",
             Feature::Privacy => "Microphone and camera",
             Feature::Devices => "Battery and Bluetooth",
-            Feature::Music | Feature::Meetings | Feature::Focus => self.name(),
+            Feature::Meetings => "Calendar",
+            Feature::Music | Feature::Focus => self.name(),
         }
     }
 
