@@ -7,14 +7,15 @@ use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
-use crate::{claude, clipboard, drag, glass, thumbs};
+use crate::{claude, clipboard, drag, glass, levels, privacy, startup, thumbs};
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
+use island_core::feature::{Feature, Features};
 use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Effect, Page, Profile, Shape, State, Updates};
+use island_core::state::{Action, Effect, KEYS, Level, Page, Profile, Shape, State, Updates};
 use island_core::view::{
-    ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
+    ArtSpot, BACKDROP, Frame, Lines, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
     tab_bar, targets, wave_spot,
 };
 use std::cell::{Cell, RefCell};
@@ -25,17 +26,20 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Power::{
-    GetSystemPowerStatus, RegisterPowerSettingNotification, SYSTEM_POWER_STATUS,
+    GetSystemPowerStatus, HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+    SYSTEM_POWER_STATUS, UnregisterPowerSettingNotification,
 };
-use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::System::SystemServices::{
+    GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
+use windows::core::{BOOL, GUID, HSTRING, PCWSTR, Result, w};
 
 pub const CLASS: PCWSTR = w!("NotchIslandWindow");
 const TITLE: PCWSTR = w!("Jazeera Notch");
@@ -88,6 +92,13 @@ const HOOKS_MS: u32 = 700;
 /// Large enough for the longest side of a backdrop at 200% scaling.
 const PICTURE_SIDE: u32 = 800;
 const UPDATE_MS: u32 = 24 * 60 * 60 * 1000;
+
+/// The keys for the volume, which follow the ones that answer.
+const VOLUME_KEYS: [(VIRTUAL_KEY, levels::Turn); 3] = [
+    (VK_VOLUME_MUTE, levels::Turn::Mute),
+    (VK_VOLUME_DOWN, levels::Turn::Down),
+    (VK_VOLUME_UP, levels::Turn::Up),
+];
 
 const MENU_CALENDAR: usize = 2;
 const MENU_CALENDAR_OFF: usize = 3;
@@ -243,7 +254,17 @@ struct Island {
     calendar: Option<String>,
     /// Settings files of assistants that the person pointed to.
     profiles: Vec<String>,
-    system: Sender<Request>,
+    system: Option<Sender<Request>>,
+    following: system::Wanted,
+    /// The features that are at work.
+    running: Features,
+    /// The keys asked of Windows, one bit for each, and those it gave us.
+    keys: (u16, u16),
+    /// What Windows tells us about the battery and the brightness.
+    power: Vec<HPOWERNOTIFY>,
+    dimmer: Vec<HPOWERNOTIFY>,
+    brightness: Option<u8>,
+    privacy: Option<privacy::Watch>,
     /// The person has not turned animation off in Windows.
     animate: bool,
     /// A menu, message or drag of our own is open, so the pointer may wander.
@@ -358,13 +379,21 @@ fn start(updated: bool) -> Result<()> {
         state.shelf = settings.shelf;
         state.look = settings.look;
         state.has_picture = settings.picture.is_some();
+        state.features = settings.features;
         let island = Island {
             root: hwnd,
             state,
             pane: Pane::new(hwnd, 0),
             others: Vec::new(),
             calendar: settings.calendar,
-            system: system::start(notify),
+            system: None,
+            following: Default::default(),
+            running: Features::NONE,
+            keys: (0, 0),
+            power: Vec::new(),
+            dimmer: Vec::new(),
+            brightness: None,
+            privacy: None,
             animate: animations_on(),
             screens: screens::all(),
             chosen: settings.screens,
@@ -379,25 +408,17 @@ fn start(updated: bool) -> Result<()> {
             restart: false,
             hooks: Vec::new(),
         };
-        let has_calendar = island.calendar.is_some();
         ISLAND.set(Some(island));
 
-        AddClipboardFormatListener(hwnd)?;
-        for setting in [GUID_BATTERY_PERCENTAGE_REMAINING, GUID_ACDC_POWER_SOURCE] {
-            let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &setting, DEVICE_NOTIFY_WINDOW_HANDLE);
-        }
         app_bar(hwnd, true);
         with(|i| {
             i.find_screens();
+            i.switch_features();
             if updated {
                 i.state.updated(update::CURRENT, now());
             }
             i.update();
         });
-        if has_calendar {
-            calendar::refresh(notify, false);
-            SetTimer(Some(hwnd), TIMER_CALENDAR, CALENDAR_MS, None);
-        }
         with(|i| claude::refresh(&i.profiles));
         update::look(notify, false);
         SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
@@ -599,6 +620,7 @@ impl Island {
     fn update(&mut self) {
         self.state.tick(now());
         self.release_hooks();
+        self.hold_keys();
         self.state.links.calendar = self.calendar.is_some();
         self.state.links.updates = match &self.offer {
             _ if self.updating => Updates::Installing,
@@ -608,8 +630,148 @@ impl Island {
         self.each(Self::update_pane);
     }
 
-    /// Looks up which assistants are connected, for the settings to show.
+    /// Starts and stops what the features need from Windows.
+    fn switch_features(&mut self) {
+        let now = self.state.features;
+        let before = std::mem::replace(&mut self.running, now);
+        // Some(true) for one to start, Some(false) for one to stop.
+        let change = |f| (now.on(f) != before.on(f)).then_some(now.on(f));
+        let (hwnd, notify) = (self.root, Notify::new(self.root));
+
+        let following = system::Wanted {
+            music: now.on(Feature::Music),
+            bluetooth: now.on(Feature::Devices),
+        };
+        if following != self.following {
+            self.request(Request::Quit);
+            self.following = following;
+            self.system = (following != Default::default()).then(|| system::start(notify, following));
+        }
+        // SAFETY: undone the same way when the feature goes off, or by Windows when the window goes.
+        unsafe {
+            match change(Feature::Clipboard) {
+                Some(true) => drop(AddClipboardFormatListener(hwnd)),
+                Some(false) => drop(RemoveClipboardFormatListener(hwnd)),
+                None => {}
+            }
+            let follow = |setting: &GUID| {
+                RegisterPowerSettingNotification(HANDLE(hwnd.0), setting, DEVICE_NOTIFY_WINDOW_HANDLE).ok()
+            };
+            let battery = [&GUID_BATTERY_PERCENTAGE_REMAINING, &GUID_ACDC_POWER_SOURCE];
+            let screen = [&GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS];
+            for (feature, settings, held) in [
+                (Feature::Devices, &battery[..], &mut self.power),
+                (Feature::Levels, &screen[..], &mut self.dimmer),
+            ] {
+                if let Some(on) = change(feature) {
+                    for handle in held.drain(..) {
+                        let _ = UnregisterPowerSettingNotification(handle);
+                    }
+                    if on {
+                        held.extend(settings.iter().filter_map(|s| follow(s)));
+                    }
+                }
+            }
+        }
+        match change(Feature::Meetings) {
+            Some(true) if self.calendar.is_some() => {
+                calendar::refresh(notify, false);
+                self.timer(TIMER_CALENDAR, CALENDAR_MS);
+            }
+            Some(false) => self.stop_timer(TIMER_CALENDAR),
+            _ => {}
+        }
+        match change(Feature::Privacy) {
+            Some(true) => {
+                self.privacy = Some(privacy::Watch::new(hwnd));
+                self.look_at_sensors(None);
+            }
+            Some(false) => self.privacy = None,
+            None => {}
+        }
+        if !now.on(Feature::Shelf) {
+            self.pictured = (Vec::new(), 0.0);
+        }
+        if !now.on(Feature::Levels) {
+            self.brightness = None;
+        }
+    }
+
+    /// Looks who uses the microphone and camera, after a change of one of them.
+    fn look_at_sensors(&mut self, changed: Option<usize>) {
+        let Some(watch) = &self.privacy else { return };
+        if let Some(sensor) = changed {
+            watch.again(sensor);
+        }
+        self.state.set_sensors(watch.users(), now());
+    }
+
+    /// Holds the keys that do something now, and gives back the others. A key that we
+    /// hold does not reach other programs.
+    fn hold_keys(&mut self) {
+        let mut wanted = 0;
+        if self.panes().any(|p| !p.fullscreen) {
+            wanted = self.state.wanted_keys();
+            if self.state.features.on(Feature::Levels) {
+                wanted |= 0b111 << KEYS.len();
+            }
+        }
+        let (asked, mut held) = self.keys;
+        for i in (0..u16::BITS as usize).filter(|i| (wanted ^ asked) >> i & 1 == 1) {
+            let (modifiers, code) = match KEYS.get(i) {
+                Some(key) => (MOD_ALT | MOD_NOREPEAT, key.code),
+                None => (HOT_KEY_MODIFIERS(0), VOLUME_KEYS[i - KEYS.len()].0.0),
+            };
+            // SAFETY: plain calls on our own window.
+            unsafe {
+                if wanted >> i & 1 == 0 {
+                    let _ = UnregisterHotKey(Some(self.root), i as i32);
+                    held &= !(1 << i);
+                } else if RegisterHotKey(Some(self.root), i as i32, modifiers, code as u32).is_ok() {
+                    held |= 1 << i;
+                }
+            }
+        }
+        self.keys = (wanted, held);
+        // Another program may have a key already. Then it is not on the button.
+        self.state.keys = held & ((1 << KEYS.len()) - 1);
+    }
+
+    fn key_pressed(&mut self, i: usize) -> Option<Later> {
+        let mut effect = None;
+        match i.checked_sub(KEYS.len()) {
+            None => effect = self.state.press_key(i, now()),
+            Some(i) => {
+                if let Ok((percent, muted)) = levels::turn(VOLUME_KEYS.get(i)?.1) {
+                    self.state.set_level(Level::Volume(percent, muted), now());
+                }
+            }
+        }
+        self.keep_answered(&effect);
+        self.update();
+        effect.map(Later::Do)
+    }
+
+    /// The hook gets its answer, so it must not be sent away.
+    fn keep_answered(&mut self, effect: &Option<Effect>) {
+        if let Some(Effect::Answer { hook, .. }) = effect {
+            self.hooks.retain(|h| h != hook);
+        }
+    }
+
+    fn set_brightness(&mut self, percent: u8) {
+        // Windows begins by telling how it is now.
+        let before = self.brightness.replace(percent);
+        if before.is_some_and(|b| b != percent) {
+            self.state.set_level(Level::Brightness(percent), now());
+            self.update();
+        }
+    }
+
+    /// Looks up which assistants are connected and whether the island starts with
+    /// Windows, for the settings to show.
     fn find_connections(&mut self) {
+        self.state.links.startup = startup::on();
         self.state.links.profiles = claude::profiles(&self.profiles);
     }
 
@@ -621,7 +783,9 @@ impl Island {
             self.change_shape(shape);
             self.set_pointer(self.pointer_position().and_then(|p| self.action_at(p)));
         }
-        self.pane.motion.tab.target = PAGES.iter().position(|p| *p == self.state.page).unwrap_or(0) as f32;
+        self.pane.motion.tab.target = State::pages(self.state.features)
+            .position(|p| p == self.state.page)
+            .unwrap_or(0) as f32;
         if !matches!(shape, Shape::Open { body: Some(_), .. }) {
             self.pane.motion.tab.finish();
         }
@@ -1128,9 +1292,9 @@ impl Island {
         }
         let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
-        if let Some(Effect::Answer { hook, .. }) = &effect {
-            // It gets the answer, so it must not be sent away.
-            self.hooks.retain(|h| h != hook);
+        self.keep_answered(&effect);
+        if let Action::Feature(_) = pressed {
+            self.switch_features();
         }
         if let Action::Show(Page::Settings) | Action::Tab(_) = pressed {
             self.find_connections();
@@ -1153,13 +1317,23 @@ impl Island {
             Effect::PlayPause => self.request(Request::PlayPause),
             Effect::Next => self.request(Request::Next),
             Effect::Save => return self.save(),
+            Effect::Startup => {
+                let result = startup::set(!self.state.links.startup);
+                self.state.links.startup = startup::on();
+                self.update();
+                return result.err().map(|e| {
+                    Later::Message(format!("Windows did not accept this change.\n\n{}", e.message()))
+                });
+            }
             other => return Some(Later::Do(other)),
         }
         None
     }
 
     fn request(&self, request: Request) {
-        let _ = self.system.send(request);
+        if let Some(system) = &self.system {
+            let _ = system.send(request);
+        }
     }
 
     fn save(&self) -> Option<Later> {
@@ -1170,6 +1344,7 @@ impl Island {
             picture: self.picture.clone(),
             screens: self.chosen.clone(),
             profiles: self.profiles.clone(),
+            features: self.state.features,
         };
         let error = settings.save().err()?;
         Some(Later::Message(format!(
@@ -1240,6 +1415,19 @@ impl Island {
 
     fn ui_event(&mut self, event: UiEvent) -> Option<Later> {
         let mut later = None;
+        // Something that was still on its way when its feature went off.
+        let needs = match &event {
+            UiEvent::Track(_) | UiEvent::Art(_) => Some(Feature::Music),
+            UiEvent::DeviceConnected { .. }
+            | UiEvent::DeviceDisconnected { .. }
+            | UiEvent::DeviceLow { .. } => Some(Feature::Devices),
+            UiEvent::Meetings { .. } => Some(Feature::Meetings),
+            UiEvent::Thumb { .. } => Some(Feature::Shelf),
+            _ => None,
+        };
+        if needs.is_some_and(|f| !self.state.features.on(f)) {
+            return None;
+        }
         match event {
             UiEvent::Track(track) => self.state.track = track,
             UiEvent::Thumb { path, image } => self.state.set_thumb(path, image),
@@ -1361,6 +1549,11 @@ impl Island {
     fn set_calendar(&mut self, link: Option<String>) -> Option<Later> {
         self.calendar = link;
         self.state.set_meetings(Vec::new());
+        // Somebody who gives a calendar wants to see their meetings.
+        if self.calendar.is_some() && !self.state.features.on(Feature::Meetings) {
+            self.state.features.toggle(Feature::Meetings);
+            self.running.toggle(Feature::Meetings);
+        }
         match &self.calendar {
             Some(link) => {
                 // The link is a secret, so it does not belong in the history.
@@ -1417,7 +1610,7 @@ fn covered_area() -> Option<RECT> {
 pub fn drag_over(hwnd: HWND, inside: bool) -> bool {
     at(hwnd, |i| {
         // A file from the shelf is already here.
-        let accept = inside && !i.busy;
+        let accept = inside && !i.busy && i.state.features.on(Feature::Shelf);
         i.state.dragging = accept;
         if accept {
             i.state.show(Page::Shelf);
@@ -1545,7 +1738,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
         }
         // Handled before it gets here.
         Effect::Connect(..) | Effect::ForgetProfile(..) | Effect::Calendar => {}
-        Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save => {}
+        Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save | Effect::Startup => {}
     }
 }
 
@@ -1723,7 +1916,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_POWERBROADCAST => {
             handled = LRESULT(1);
-            at(hwnd, Island::read_power);
+            let mut setting = None;
+            if wp.0 as u32 == PBT_POWERSETTINGCHANGE {
+                // SAFETY: with this event the pointer is to such a setting, or null.
+                setting = unsafe { (lp.0 as *const POWERBROADCAST_SETTING).as_ref() };
+            }
+            at(hwnd, |i| match setting {
+                Some(s) if s.PowerSetting == GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS => {
+                    i.set_brightness(s.Data[0]);
+                }
+                _ if i.state.features.on(Feature::Devices) => i.read_power(),
+                _ => {}
+            });
+            None
+        }
+        WM_HOTKEY => at(hwnd, |i| i.key_pressed(wp.0)).flatten(),
+        privacy::WM_SENSOR => {
+            at(hwnd, |i| {
+                i.look_at_sensors(Some(wp.0));
+                i.update();
+            });
             None
         }
         WM_TIMECHANGE => {
@@ -1760,13 +1972,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let text = unsafe { claude::received(lp) };
             if let Some(event) = text.as_deref().and_then(Event::decode) {
                 let shown = at(hwnd, |i| {
+                    if !i.state.features.on(Feature::Assistants) {
+                        return false;
+                    }
                     // SAFETY: plain call.
                     let front = unsafe { GetForegroundWindow() }.0 as usize as u64;
                     let in_view = event.window != 0 && event.window == front;
                     i.state.claude(event, now(), in_view);
                     i.update();
+                    true
                 });
-                handled = LRESULT(shown.is_some() as isize);
+                handled = LRESULT((shown == Some(true)) as isize);
             }
             None
         }

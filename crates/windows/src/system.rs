@@ -105,6 +105,14 @@ pub enum Request {
     Vanished(HSTRING),
     /// The devices connected before we started have all been listed.
     Listed,
+    Quit,
+}
+
+/// What to follow.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Wanted {
+    pub music: bool,
+    pub bluetooth: bool,
 }
 
 pub struct Device {
@@ -113,23 +121,23 @@ pub struct Device {
     container: Option<GUID>,
 }
 
-pub fn start(notify: Notify) -> Sender<Request> {
+pub fn start(notify: Notify, wanted: Wanted) -> Sender<Request> {
     let (sender, receiver) = channel();
     let ours = sender.clone();
     std::thread::spawn(move || {
         let _ = init_mta();
-        run(&notify, &ours, &receiver);
+        run(&notify, wanted, &ours, &receiver);
     });
     sender
 }
 
-fn run(notify: &Notify, sender: &Sender<Request>, requests: &Receiver<Request>) {
-    let mut music = Music::new(sender.clone()).ok();
+fn run(notify: &Notify, wanted: Wanted, sender: &Sender<Request>, requests: &Receiver<Request>) {
+    let mut music = wanted.music.then(|| Music::new(sender.clone()).ok()).flatten();
     if let Some(music) = &mut music {
         music.follow_current();
         music.report(notify, true);
     }
-    let mut bluetooth = Bluetooth::new(sender);
+    let mut bluetooth = Bluetooth::new(sender, wanted.bluetooth);
     loop {
         // Battery levels have no event, so check now and then, but only with
         // something connected.
@@ -139,7 +147,7 @@ fn run(notify: &Notify, sender: &Sender<Request>, requests: &Receiver<Request>) 
             requests.recv_timeout(BATTERY_CHECK)
         };
         match request {
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) | Ok(Request::Quit) => return,
             Err(RecvTimeoutError::Timeout) => bluetooth.check_batteries(notify),
             Ok(Request::Appeared(device)) => bluetooth.appeared(device, notify),
             Ok(Request::Vanished(id)) => bluetooth.vanished(&id, notify),
@@ -165,6 +173,8 @@ type Manager = GlobalSystemMediaTransportControlsSessionManager;
 
 struct Music {
     manager: Manager,
+    /// Stops telling us about another current player.
+    current: i64,
     sender: Sender<Request>,
     /// The session we listen to, with the tokens that stop listening.
     session: Option<(Session, [i64; 3])>,
@@ -174,24 +184,29 @@ impl Music {
     fn new(sender: Sender<Request>) -> Result<Self> {
         let manager = Manager::RequestAsync()?.join()?;
         let changed = sender.clone();
-        manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        let current = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
             let _ = changed.send(Request::SessionChanged);
             Ok(())
         }))?;
         Ok(Self {
             manager,
+            current,
             sender,
             session: None,
         })
     }
 
-    /// Listens to whichever player Windows considers current.
-    fn follow_current(&mut self) {
+    fn let_go(&mut self) {
         if let Some((old, [track, playback, timeline])) = self.session.take() {
             let _ = old.RemoveMediaPropertiesChanged(track);
             let _ = old.RemovePlaybackInfoChanged(playback);
             let _ = old.RemoveTimelinePropertiesChanged(timeline);
         }
+    }
+
+    /// Listens to whichever player Windows considers current.
+    fn follow_current(&mut self) {
+        self.let_go();
         let Ok(session) = self.manager.GetCurrentSession() else {
             return;
         };
@@ -237,6 +252,13 @@ impl Music {
             Request::Next => session.TrySkipNextAsync(),
             _ => session.TryTogglePlayPauseAsync(),
         };
+    }
+}
+
+impl Drop for Music {
+    fn drop(&mut self) {
+        self.let_go();
+        let _ = self.manager.RemoveCurrentSessionChanged(self.current);
     }
 }
 
@@ -413,7 +435,7 @@ fn battery(device: &Device) -> Option<u8> {
 }
 
 impl Bluetooth {
-    fn new(sender: &Sender<Request>) -> Self {
+    fn new(sender: &Sender<Request>, wanted: bool) -> Self {
         let connected = BluetoothConnectionStatus::Connected;
         let selectors = [
             BluetoothDevice::GetDeviceSelectorFromConnectionStatus(connected),
@@ -421,6 +443,7 @@ impl Bluetooth {
         ];
         let watchers: Vec<_> = selectors
             .into_iter()
+            .filter(|_| wanted)
             .flatten()
             .filter_map(|s| watch(&s, sender).ok())
             .collect();

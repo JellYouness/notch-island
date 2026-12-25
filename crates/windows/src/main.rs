@@ -13,9 +13,17 @@ mod glass;
 #[cfg(windows)]
 mod island;
 #[cfg(windows)]
+mod levels;
+#[cfg(windows)]
+mod privacy;
+#[cfg(windows)]
+mod registry;
+#[cfg(windows)]
 mod screens;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod startup;
 #[cfg(windows)]
 mod surface;
 #[cfg(windows)]

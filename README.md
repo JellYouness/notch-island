@@ -1,7 +1,8 @@
 # Jazeera Notch
 
 A small island at the top of the screen: now playing with controls, a file shelf, clipboard history,
-the next meeting, battery and Bluetooth alerts, a focus timer, and cards to answer Claude Code and Codex.
+the next meeting, battery and Bluetooth alerts, a focus timer, volume and brightness, a sign while the microphone or
+camera is in use, and cards to answer Claude Code and Codex.
 Native Rust with no browser engine inside.
 
 ## Use
@@ -28,13 +29,20 @@ as Windows' own "Animation effects" setting allows.
     answer from the island as "Blocked by hook", although it does get the answer.
   - This adds hooks to Claude Code's `settings.json` or Codex's `hooks.json` and keeps a copy of the original
     beside it. Cloud sessions are not covered. Sessions that are already open may need a restart.
-- **Settings:** four tabs.
+  - **Keys:** while a card waits, Alt with the letter or digit on a button answers it. If the card has closed again, the
+    first press only brings it back. At all other times these keys belong to your other programs, and a key that
+    another program already holds is not shown.
+- **Volume and brightness:** the volume keys show on the island in place of Windows' own pop-up. When the
+  brightness changes the island shows it too, but Windows does not let a program replace its brightness pop-up.
+- **Microphone and camera:** an orange or green sign shows while a program uses one, and its name when it begins.
+- **Settings:** five tabs.
   - *Look:* three kinds of glass, plain colours or your own picture; notch or floating; whether music shows while
     closed. Glass copies the part of the screen behind the island once a second while something is on show. The
     copy never leaves memory.
   - *Place:* left, middle, right or dragged anywhere; on which screens, one or several.
+  - *Features:* every part of the island, each with a tile that turns it on or off. One that is off does no work.
   - *Claude:* the connections, and whether requests open a card or only show an icon.
-  - *App:* version and updates, calendar, clipboard history.
+  - *App:* version and updates, starting with Windows, calendar, clipboard history.
 - **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when
   there is one. Update or check yourself under Settings, App, or by right-clicking the island. It downloads the new version, checks it against
   the published SHA-256, swaps the file and restarts. The check only reads a public file.

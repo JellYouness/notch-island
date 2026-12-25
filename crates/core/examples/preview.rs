@@ -8,11 +8,12 @@ use fontdue::Font;
 use island_core::calendar::Meeting;
 use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
+use island_core::feature::Feature;
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Media, Page, Profile, Shape, State, Tab, Track, Updates};
+use island_core::state::{Action, Level, Media, Page, Profile, Shape, State, Tab, Track, Updates};
 use island_core::view::{
-    BACKDROP, Frame, Lines, PAGES, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
+    BACKDROP, Frame, Lines, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
 };
 
 struct Fonts {
@@ -78,6 +79,7 @@ fn main() -> std::io::Result<()> {
     for scene in scenes() {
         let mut state = base();
         let pointer = scene(&mut state);
+        state.keys = state.wanted_keys();
         lay_out(&mut state, &mut lines);
         state.backdrop = sheet.behind(state.look.style).map(Into::into);
         let frame = frame(state.shape(NOW), pointer, state.page);
@@ -152,7 +154,11 @@ const NOW: u64 = 1_000 * MINUTE;
 const CELL: (usize, usize) = (610, 560);
 
 fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
-    let tab = PAGES.iter().position(|p| *p == page);
+    let features = match shape {
+        Shape::Open { body: Some(body), .. } => body.features,
+        _ => Default::default(),
+    };
+    let tab = State::pages(features).position(|p| p == page);
     Frame {
         shape,
         size: size(shape),
@@ -345,9 +351,39 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 35] {
+fn scenes() -> [Scene; 41] {
     use serde_json::json;
     [
+        |s| {
+            open(s, Page::Settings);
+            s.act(Action::Tab(Tab::Features), NOW);
+            for f in [Feature::Clipboard, Feature::Devices] {
+                s.act(Action::Feature(f), NOW);
+            }
+            Some(Action::Feature(Feature::Privacy))
+        },
+        |s| {
+            open(s, Page::Settings);
+            s.links.startup = true;
+            s.act(Action::Tab(Tab::App), NOW);
+            None
+        },
+        |s| {
+            s.set_level(Level::Volume(64, false), NOW);
+            None
+        },
+        |s| {
+            s.set_level(Level::Brightness(35), NOW);
+            None
+        },
+        |s| {
+            s.sensors = [Some("Zoom".into()), Some("Zoom".into())];
+            None
+        },
+        |s| {
+            s.set_sensors([Some("Chrome".into()), None], NOW);
+            None
+        },
         |s| {
             s.links.profiles = profiles();
             s.tab = Tab::Claude;
@@ -369,7 +405,7 @@ fn scenes() -> [Scene; 35] {
             None
         },
         |s| {
-            s.links.updates = Updates::Found("0.6.0".into());
+            s.links.updates = Updates::Found("0.6.1".into());
             s.add_clip("npm run dev".into());
             s.tab = Tab::App;
             open(s, Page::Settings);
