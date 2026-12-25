@@ -1,6 +1,6 @@
 {
-  "version": "0.5.1",
-  "file": "jazeera-notch-0.5.1.exe",
-  "sha256": "8670d8faa0019cb0d5d6ea027ea901271f075d94a6d996bd2e7ff2c5dbfaa9ac",
-  "notes": "Choose which Claude profile to connect, or pick its settings file yourself. Codex is always in the list."
+  "version": "0.5.2",
+  "file": "jazeera-notch-0.5.2.exe",
+  "sha256": "5d1edb81abbb601722dbb9a415b67f06fe147f9b7747e8f5c5f1998fed4af418",
+  "notes": "A cleaner settings view. Claude Code and Codex each have a page with their profiles, and one click connects one."
 }
