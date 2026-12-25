@@ -6,6 +6,7 @@
 pub mod calendar;
 pub mod canvas;
 pub mod claude;
+pub mod look;
 pub mod motion;
 pub mod state;
 pub mod update;

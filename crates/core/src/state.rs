@@ -4,11 +4,12 @@
 use crate::calendar::Meeting;
 use crate::canvas::Image;
 use crate::claude::{Event, Kind};
+use crate::look::{Choice, Look, Style};
 
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 /// How long a new alert stays open before it shrinks to a reminder.
-const OPEN_FOR: u64 = 8 * SECOND;
+const OPEN_FOR: u64 = 6 * SECOND;
 /// The same for a session whose window is already in front. Several sessions can
 /// share one window, so it still opens.
 const GLANCE_FOR: u64 = 3 * SECOND;
@@ -19,8 +20,6 @@ const MENTION_BEFORE: u64 = 15 * MINUTE;
 /// How long the "join" reminders stay useful after a meeting has started.
 const JOIN_AFTER: u64 = 2 * MINUTE;
 const BREAK_MINUTES: u64 = 5;
-/// How long a new song's title stays beside its cover.
-const TITLE_FOR: u64 = 4 * SECOND;
 
 /// Clipboard history limits. Together they bound the memory it can take.
 const CLIP_COUNT: usize = 20;
@@ -28,11 +27,23 @@ const CLIP_BYTES: usize = 64 * 1024;
 const CLIP_TOTAL_BYTES: usize = 256 * 1024;
 const SHELF_COUNT: usize = 40;
 
-pub const SHELF_ROWS: usize = 4;
+pub const SHELF_ROWS: usize = 2;
+pub const SHELF_COLUMNS: usize = 4;
 pub const CLIP_ROWS: usize = 5;
+
+/// What is playing, for when it has no cover.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Media {
+    Song,
+    Video,
+    /// A web page or a player that does not say.
+    #[default]
+    Other,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
+    pub media: Media,
     pub title: String,
     pub artist: String,
     pub playing: bool,
@@ -113,6 +124,7 @@ pub enum Page {
     Shelf,
     Clipboard,
     Focus,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,7 +136,7 @@ pub enum Action {
     DismissAlert,
     Join,
     Show(Page),
-    /// Rows are counted from the top of the visible list.
+    /// Rows and tiles are counted from the first visible one.
     ShelfOpen(usize),
     ShelfRemove(usize),
     ClipCopy(usize),
@@ -132,6 +144,9 @@ pub enum Action {
     FocusReset,
     FocusShorter,
     FocusLonger,
+    Style(Style),
+    /// The number of the answer.
+    Choose(Choice, usize),
 }
 
 /// Things only the platform can do.
@@ -144,15 +159,17 @@ pub enum Effect {
     OpenUrl(String),
     OpenFile(String),
     Copy(String),
-    SaveShelf,
+    /// Keep the shelf and the look for next time.
+    Save,
+    PickPicture,
     Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub page: Page,
-    /// List rows shown, or 0 when the page has no list or an empty one.
-    pub rows: usize,
+    /// List rows or shelf tiles shown, or 0 when the page has none.
+    pub items: usize,
     pub meeting: bool,
     /// Something is playing or paused.
     pub track: bool,
@@ -165,16 +182,12 @@ pub enum Shape {
     /// A thin handle on the edge of the screen.
     #[default]
     Rest,
-    /// The cover and a moving wave, with the title for a moment after it changes.
-    MusicChip {
-        title: bool,
-    },
-    AlertChip {
-        claude: bool,
-    },
+    /// The cover and a moving wave.
+    MusicChip,
+    AlertChip,
     MeetingChip,
     FocusChip,
-    /// Small news on one line, such as "Charging 54%".
+    /// Small news, such as the battery's charge after plugging in.
     Notice,
     Open {
         alert: bool,
@@ -241,6 +254,11 @@ impl Focus {
 
 #[derive(Default)]
 pub struct State {
+    pub look: Look,
+    /// What the island is filled with, toned already: what is behind glass, or a picture.
+    pub backdrop: Option<Image>,
+    /// The person has chosen a picture before.
+    pub has_picture: bool,
     pub track: Option<Track>,
     pub art: Option<Image>,
     /// The cover's colour.
@@ -252,6 +270,8 @@ pub struct State {
     /// Files are being dragged over the island.
     pub dragging: bool,
     pub shelf: Vec<String>,
+    /// Pictures of files on the shelf, by path, once they are ready.
+    thumbs: Vec<(String, Image)>,
     pub clips: Vec<String>,
     pub focus: Focus,
     /// Battery charge in percent and whether it is plugged in, on a computer with a battery.
@@ -263,7 +283,6 @@ pub struct State {
     announced: Vec<(u64, String)>,
     scroll: usize,
     open_until: u64,
-    title_until: u64,
 }
 
 impl State {
@@ -295,15 +314,15 @@ impl State {
     pub fn shape(&self, now: u64) -> Shape {
         let alert = !self.alerts.is_empty();
         if self.hovered || self.dragging {
-            let rows = match self.page {
-                Page::Shelf => self.shelf.len().min(SHELF_ROWS),
+            let items = match self.page {
+                Page::Shelf => self.shelf.len().min(SHELF_ROWS * SHELF_COLUMNS),
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
                 _ => 0,
             };
             let meeting = self.page == Page::Home && self.meeting(now).is_some();
             let body = Some(Body {
                 page: self.page,
-                rows,
+                items,
                 meeting,
                 track: self.track.is_some(),
                 adjust: self.focus.adjustable(),
@@ -312,12 +331,10 @@ impl State {
         }
         if let Some(top) = self.alert() {
             let brief = matches!(top.source, Source::Power | Source::Device(_) | Source::Update);
-            return match now < self.open_until {
+            return match now < self.open_until && self.look.cards() {
                 _ if brief => Shape::Notice,
                 true => Shape::Open { alert, body: None },
-                false => Shape::AlertChip {
-                    claude: top.session().is_some(),
-                },
+                false => Shape::AlertChip,
             };
         }
         if matches!(self.focus.run, Run::Running { .. }) {
@@ -327,21 +344,10 @@ impl State {
         if self.meeting(now).is_some_and(soon) {
             return Shape::MeetingChip;
         }
-        if self.track.as_ref().is_some_and(|t| t.playing) {
-            return Shape::MusicChip {
-                title: now < self.title_until,
-            };
+        if self.look.music_pill() && self.track.as_ref().is_some_and(|t| t.playing) {
+            return Shape::MusicChip;
         }
         Shape::Rest
-    }
-
-    pub fn set_track(&mut self, track: Option<Track>, now: u64) {
-        let name = |t: &Option<Track>| t.as_ref().filter(|t| t.playing).map(|t| t.title.clone());
-        let new = name(&track);
-        if new.is_some() && new != name(&self.track) {
-            self.title_until = now + TITLE_FOR;
-        }
-        self.track = track;
     }
 
     pub fn set_art(&mut self, art: Option<Image>) {
@@ -526,6 +532,22 @@ impl State {
         }
         self.shelf.truncate(SHELF_COUNT);
         self.scroll = 0;
+        self.drop_thumbs();
+    }
+
+    pub fn thumb(&self, path: &str) -> Option<&Image> {
+        self.thumbs.iter().find(|t| t.0 == path).map(|t| &t.1)
+    }
+
+    pub fn set_thumb(&mut self, path: String, image: Image) {
+        self.thumbs.retain(|t| t.0 != path);
+        self.thumbs.push((path, image));
+        self.drop_thumbs();
+    }
+
+    /// Forgets the pictures of files that have left the shelf.
+    fn drop_thumbs(&mut self) {
+        self.thumbs.retain(|t| self.shelf.contains(&t.0));
     }
 
     pub fn show(&mut self, page: Page) {
@@ -533,18 +555,24 @@ impl State {
         self.scroll = 0;
     }
 
-    fn list(&self) -> (usize, usize) {
+    /// Length, visible rows and items in a row.
+    fn list(&self) -> (usize, usize, usize) {
         match self.page {
-            Page::Shelf => (self.shelf.len(), SHELF_ROWS),
-            Page::Clipboard => (self.clips.len(), CLIP_ROWS),
-            _ => (0, 0),
+            Page::Shelf => (self.shelf.len(), SHELF_ROWS, SHELF_COLUMNS),
+            Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
+            _ => (0, 0, 1),
         }
     }
 
-    /// The index in the full list of the first visible row.
+    /// The first visible row.
     pub fn first_row(&self) -> usize {
-        let (len, rows) = self.list();
-        self.scroll.min(len.saturating_sub(rows))
+        let (len, rows, columns) = self.list();
+        self.scroll.min(len.div_ceil(columns).saturating_sub(rows))
+    }
+
+    /// The index of the first visible item.
+    pub fn first_item(&self) -> usize {
+        self.first_row() * self.list().2
     }
 
     pub fn scroll_by(&mut self, rows: i32) {
@@ -552,9 +580,9 @@ impl State {
         self.scroll = self.first_row();
     }
 
-    /// The file on a visible shelf row.
-    pub fn file(&self, row: usize) -> Option<&String> {
-        self.shelf.get(self.first_row() + row)
+    /// The file on a visible shelf tile.
+    pub fn file(&self, tile: usize) -> Option<&String> {
+        self.shelf.get(self.first_item() + tile)
     }
 
     pub fn act(&mut self, action: Action, now: u64) -> Option<Effect> {
@@ -577,19 +605,37 @@ impl State {
             }
             Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
             Action::Show(page) => self.show(page),
-            Action::ShelfOpen(row) => return self.file(row).cloned().map(Effect::OpenFile),
-            Action::ShelfRemove(row) => {
-                let index = self.first_row() + row;
+            Action::ShelfOpen(tile) => return self.file(tile).cloned().map(Effect::OpenFile),
+            Action::ShelfRemove(tile) => {
+                let index = self.first_item() + tile;
                 if index < self.shelf.len() {
                     self.shelf.remove(index);
-                    return Some(Effect::SaveShelf);
+                    self.drop_thumbs();
+                    return Some(Effect::Save);
                 }
             }
             Action::ClipCopy(row) => {
-                let text = self.clips.get(self.first_row() + row)?.clone();
+                let text = self.clips.get(self.first_item() + row)?.clone();
                 self.scroll = 0;
                 self.add_clip(text.clone());
                 return Some(Effect::Copy(text));
+            }
+            Action::Style(style) => {
+                let again = self.look.style == style;
+                if !again {
+                    self.look.style = style;
+                    self.backdrop = None;
+                }
+                // Choosing it again is how to change the picture.
+                return Some(if style == Style::Picture && (again || !self.has_picture) {
+                    Effect::PickPicture
+                } else {
+                    Effect::Save
+                });
+            }
+            Action::Choose(choice, answer) => {
+                self.look.choose(choice, answer);
+                return Some(Effect::Save);
             }
             Action::FocusToggle => self.focus.toggle(now),
             Action::FocusReset => {
@@ -664,7 +710,6 @@ impl State {
             }
         }
         if let Some(track) = self.track.as_ref().filter(|t| t.playing) {
-            times.push(self.title_until);
             let shown = matches!(
                 shape,
                 Shape::Open {
@@ -770,13 +815,13 @@ mod tests {
         s.claude(event("a", permission(1)), 0, false);
         assert_eq!(s.shape(10), ALERT_ONLY);
         assert_eq!(s.next_change(10), Some(OPEN_FOR));
-        assert_eq!(s.shape(OPEN_FOR), Shape::AlertChip { claude: true });
+        assert_eq!(s.shape(OPEN_FOR), Shape::AlertChip);
         assert_eq!(s.next_change(OPEN_FOR), None, "a waiting alert costs nothing");
 
         s.claude(event("a", Kind::Waiting), 9_000, false);
         assert_eq!(
             s.shape(9_001),
-            Shape::AlertChip { claude: true },
+            Shape::AlertChip,
             "the later reminder does not reopen it"
         );
         s.claude(event("a", ran(2)), 9_000, false);
@@ -803,7 +848,7 @@ mod tests {
         let mut s = State::default();
         s.claude(event("a", permission(1)), 50, true);
         assert_eq!(s.shape(51), ALERT_ONLY);
-        assert_eq!(s.shape(50 + GLANCE_FOR), Shape::AlertChip { claude: true });
+        assert_eq!(s.shape(50 + GLANCE_FOR), Shape::AlertChip);
     }
 
     #[test]
@@ -899,24 +944,43 @@ mod tests {
     }
 
     #[test]
-    fn rows_follow_the_scroll_position() {
+    fn tiles_follow_the_scroll_position() {
         let mut s = State::default();
-        s.add_files((0..6).map(|i| format!("f{i}")).collect());
+        s.add_files((0..13).map(|i| format!("f{i}")).collect());
         s.show(Page::Shelf);
         s.scroll_by(99);
-        assert_eq!(s.first_row(), 2);
+        assert_eq!((s.first_row(), s.first_item()), (2, 8));
         assert_eq!(
-            s.act(Action::ShelfOpen(3), 0),
+            s.act(Action::ShelfOpen(4), 0),
             Some(Effect::OpenFile("f0".into()))
         );
-        assert_eq!(s.act(Action::ShelfRemove(3), 0), Some(Effect::SaveShelf));
-        assert_eq!(s.first_row(), 1, "the list stays full after a removal");
+        assert_eq!(
+            s.act(Action::ShelfOpen(5), 0),
+            None,
+            "an empty place in the last row"
+        );
+        assert_eq!(s.act(Action::ShelfRemove(4), 0), Some(Effect::Save));
+        assert_eq!(s.first_row(), 1, "no empty rows after a removal");
         s.scroll_by(-99);
-        assert_eq!(s.file(0).unwrap(), "f5");
+        assert_eq!(s.file(0).unwrap(), "f12");
     }
 
     #[test]
-    fn music_shows_its_title_briefly_and_only_while_playing() {
+    fn pictures_leave_with_their_files() {
+        let mut s = State::default();
+        s.add_files(vec!["a".into(), "b".into()]);
+        s.show(Page::Shelf);
+        for path in ["a", "b", "never added"] {
+            s.set_thumb(path.into(), Image::default());
+        }
+        assert_eq!(s.thumbs.len(), 2);
+        // "b" is first.
+        s.act(Action::ShelfRemove(0), 0);
+        assert!(s.thumb("b").is_none() && s.thumb("a").is_some());
+    }
+
+    #[test]
+    fn music_shows_only_while_playing() {
         let song = |playing| {
             let title = "a".into();
             Some(Track {
@@ -928,19 +992,15 @@ mod tests {
                 ..Default::default()
             })
         };
-        let mut s = State::default();
-        s.set_track(song(true), 0);
-        assert_eq!(s.shape(1), Shape::MusicChip { title: true });
-        assert_eq!(s.next_change(1), Some(TITLE_FOR));
-        s.set_track(song(true), 5_000);
-        assert_eq!(
-            s.shape(5_000),
-            Shape::MusicChip { title: false },
-            "the same song is not news"
-        );
+        let mut s = State {
+            track: song(true),
+            ..Default::default()
+        };
+        s.track = song(true);
+        assert_eq!(s.shape(5_000), Shape::MusicChip);
         assert_eq!(s.track.as_ref().unwrap().position_at(5_000), 15_000);
         assert_eq!(s.track.as_ref().unwrap().position_at(90_000), 60_000);
-        s.set_track(song(false), 6_000);
+        s.track = song(false);
         assert_eq!(s.shape(6_000), Shape::Rest);
         assert_eq!(s.track.as_ref().unwrap().position_at(9_000), 10_000);
     }

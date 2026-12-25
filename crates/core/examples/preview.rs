@@ -8,9 +8,10 @@ use fontdue::Font;
 use island_core::calendar::Meeting;
 use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Event, Kind};
+use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Page, Shape, State, Track};
-use island_core::view::{Frame, Lines, Rasterize, Transition, Weight, art_spot, draw, size};
+use island_core::state::{Action, Media, Page, Shape, State, Track};
+use island_core::view::{BACKDROP, Frame, Lines, PAGES, Rasterize, Transition, Weight, art_spot, draw, size};
 
 struct Fonts {
     regular: Font,
@@ -75,6 +76,7 @@ fn main() -> std::io::Result<()> {
     for scene in scenes() {
         let mut state = base();
         let pointer = scene(&mut state);
+        state.backdrop = sheet.behind(state.look.style);
         let frame = frame(state.shape(NOW), pointer, state.page);
         sheet.draw(|canvas| {
             draw(&state, &frame, None, &mut lines, canvas);
@@ -110,7 +112,7 @@ fn main() -> std::io::Result<()> {
         &mut lines,
         &mut canvas,
     );
-    let mut t = Transition::new(old, from, to, art_spot(from), SCALE);
+    let mut t = Transition::new(old, from, to, art_spot(from), 0.0, SCALE);
     let mut took = Vec::new();
     for i in 1..=36 {
         for s in [&mut size_now.0, &mut size_now.1, &mut size_now.2] {
@@ -152,12 +154,10 @@ fn main() -> std::io::Result<()> {
 const SCALE: f32 = 1.5;
 const MINUTE: u64 = 60_000;
 const NOW: u64 = 1_000 * MINUTE;
-const CELL: (usize, usize) = (610, 440);
+const CELL: (usize, usize) = (610, 480);
 
 fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
-    let tab = [Page::Home, Page::Shelf, Page::Clipboard, Page::Focus]
-        .iter()
-        .position(|p| *p == page);
+    let tab = PAGES.iter().position(|p| *p == page);
     Frame {
         shape,
         size: size(shape),
@@ -189,6 +189,28 @@ impl Sheet {
         }
     }
 
+    /// What the next picture stands on: a browser's tabs over a page.
+    fn page(&self, x: usize, y: usize) -> u32 {
+        let (back, tab, ink) = [
+            (0x00ff_ffff, 0x00dd_e3ea, 0x0033_3333),
+            (0x007b_93ad, 0x00c6_5b3a, 0x0020_3a55),
+            (0x0026_282c, 0x0045_4a52, 0x00d0_d0d0),
+        ][self.count % self.columns % 3];
+        match (x, y) {
+            (x, 0..54) if x % 210 > 12 && y > 9 => tab,
+            (_, 0..54) => (tab >> 1) & 0x007f_7f7f,
+            (x, y) if y % 36 < 9 && x % 290 > 40 => ink,
+            _ => back,
+        }
+    }
+
+    fn behind(&self, style: Style) -> Option<Image> {
+        let (w, h) = ((BACKDROP.0 * SCALE) as usize, (BACKDROP.1 * SCALE) as usize);
+        let left = (CELL.0 - w) / 2;
+        let px = (0..w * h).map(|i| self.page(left + i % w, i / w)).collect();
+        style.is_glass().then(|| style.glaze(&Image { w, h, px }, SCALE))
+    }
+
     fn draw(&mut self, f: impl FnOnce(&mut Canvas)) {
         let mut px = vec![0; CELL.0 * CELL.1];
         f(&mut Canvas {
@@ -205,9 +227,9 @@ impl Sheet {
 
     fn add(&mut self, px: &[u32]) {
         let (column, row) = (self.count % self.columns, self.count / self.columns);
-        let back = [0x00e9_ebee, 0x007b_93ad, 0x0026_282c][column % 3];
         for (i, p) in px.iter().enumerate() {
             let at = (row * CELL.1 + i / CELL.0) * CELL.0 * self.columns + column * CELL.0 + i % CELL.0;
+            let back = self.page(i % CELL.0, i / CELL.0);
             let mix = |s: u32| ((p >> s & 255) + (back >> s & 255) * (255 - (p >> 24)) / 255).min(255) << s;
             self.px[at] = mix(16) | mix(8) | mix(0);
         }
@@ -238,6 +260,7 @@ fn base() -> State {
         px: art.collect(),
     }));
     let track = Track {
+        media: Media::Song,
         title: "Midnight City".into(),
         artist: "M83".into(),
         playing: true,
@@ -247,7 +270,7 @@ fn base() -> State {
         position: 95_000,
         as_of: NOW,
     };
-    s.set_track(Some(track), 0);
+    s.track = Some(track);
     s.power = Some((78, false));
     s
 }
@@ -289,7 +312,7 @@ fn open(s: &mut State, page: Page) {
 
 type Scene = fn(&mut State) -> Option<Action>;
 
-fn scenes() -> [Scene; 19] {
+fn scenes() -> [Scene; 25] {
     [
         |s| {
             s.track = None;
@@ -298,10 +321,11 @@ fn scenes() -> [Scene; 19] {
         |_| None,
         |s| {
             let next = Track {
-                title: "Wait and see what happens".into(),
+                media: Media::Video,
                 ..s.track.clone().unwrap()
             };
-            s.set_track(Some(next), NOW);
+            s.track = Some(next);
+            s.set_art(None);
             None
         },
         |s| {
@@ -387,6 +411,36 @@ fn scenes() -> [Scene; 19] {
         },
         |s| {
             s.set_art(None);
+            open(s, Page::Home);
+            None
+        },
+        |s| {
+            open(s, Page::Settings);
+            None
+        },
+        |s| {
+            s.look.style = Style::Frosted;
+            open(s, Page::Settings);
+            Some(Action::Style(Style::Plum))
+        },
+        |s| {
+            s.look.style = Style::Clear;
+            open(s, Page::Home);
+            None
+        },
+        |s| {
+            s.look.style = Style::Plum;
+            s.look.choose(Choice::Shape, 1);
+            open(s, Page::Settings);
+            None
+        },
+        |s| {
+            s.look.style = Style::Frosted;
+            s.look.choose(Choice::Shape, 1);
+            None
+        },
+        |s| {
+            s.look.style = Style::Black;
             open(s, Page::Home);
             None
         },

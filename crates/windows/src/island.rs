@@ -6,12 +6,15 @@ use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
-use crate::{claude, clipboard, drag};
+use crate::{claude, clipboard, drag, glass, thumbs};
 use island_core::canvas::Image;
 use island_core::claude::Event;
+use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
 use island_core::state::{Action, Effect, Page, Shape, State};
-use island_core::view::{ArtSpot, Frame, Lines, Transition, draw, has_wave, margin, size, targets};
+use island_core::view::{
+    ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, margin, size, targets,
+};
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
@@ -43,6 +46,7 @@ const TIMER_CALENDAR: usize = 4;
 const TIMER_CLIPBOARD: usize = 5;
 const TIMER_WAVE: usize = 6;
 const TIMER_UPDATE: usize = 7;
+const TIMER_GLASS: usize = 8;
 
 /// Opening has a little life in it. Closing just gets out of the way.
 const OPENING: Feel = Feel {
@@ -71,6 +75,10 @@ const FALLBACK_MS: u32 = 15;
 const HOVER_DELAY_MS: u32 = 130;
 const HOVER_CHECK_MS: u32 = 120;
 const CALENDAR_MS: u32 = 10 * 60 * 1000;
+/// How often glass follows what is behind it, while there is any on show.
+const GLASS_MS: u32 = 1000;
+/// Large enough for the longest side of a backdrop at 200% scaling.
+const PICTURE_SIDE: u32 = 800;
 const UPDATE_MS: u32 = 24 * 60 * 60 * 1000;
 
 const MENU_CLAUDE: usize = 1;
@@ -170,6 +178,11 @@ struct Island {
     busy: bool,
     fullscreen: bool,
     clipboard_tries: u32,
+    /// Shelf files whose picture was asked for. Not every file has one.
+    pictured: Vec<String>,
+    picture: Option<String>,
+    /// The screen is being copied for the glass.
+    glazing: bool,
     /// A newer version that was found.
     offer: Option<Offer>,
     /// A new version is being downloaded.
@@ -264,6 +277,8 @@ fn start(updated: bool) -> Result<()> {
         let mut state = State::default();
         state.utc_offset_minutes = utc_offset_minutes();
         state.shelf = settings.shelf;
+        state.look = settings.look;
+        state.has_picture = settings.picture.is_some();
         let island = Island {
             hwnd,
             state,
@@ -295,6 +310,9 @@ fn start(updated: bool) -> Result<()> {
             busy: false,
             fullscreen: false,
             clipboard_tries: 0,
+            pictured: Vec::new(),
+            picture: settings.picture,
+            glazing: false,
             offer: None,
             updating: false,
             restart: false,
@@ -309,6 +327,7 @@ fn start(updated: bool) -> Result<()> {
         }
         app_bar(hwnd, true);
         with(|i| {
+            i.load_backdrop();
             if updated {
                 i.state.updated(update::CURRENT, now());
             }
@@ -418,7 +437,7 @@ impl Island {
         let width = self.surface.as_ref().map_or(0, |s| s.w) as f32 / self.scale;
         (
             p.x as f32 / self.scale - (width - size(self.shape).0) / 2.0,
-            p.y as f32 / self.scale,
+            p.y as f32 / self.scale - self.state.look.top(),
         )
     }
 
@@ -426,7 +445,7 @@ impl Island {
         let (w, h) = size(self.shape);
         // The top edge of the screen counts as inside.
         self.pointer_position()
-            .is_some_and(|(x, y)| x >= 0.0 && x < w && y > -1.0 && y < h)
+            .is_some_and(|(x, y)| x >= 0.0 && x < w && y > -self.state.look.top() - 1.0 && y < h)
     }
 
     fn action_at(&self, (x, y): (f32, f32)) -> Option<Action> {
@@ -445,10 +464,17 @@ impl Island {
             self.change_shape(shape);
             self.set_pointer(self.pointer_position().and_then(|p| self.action_at(p)));
         }
-        let tab = [Page::Home, Page::Shelf, Page::Clipboard, Page::Focus];
-        self.motion.tab.target = tab.iter().position(|p| *p == self.state.page).unwrap_or(0) as f32;
+        self.motion.tab.target = PAGES.iter().position(|p| *p == self.state.page).unwrap_or(0) as f32;
         if !matches!(shape, Shape::Open { body: Some(_), .. }) {
             self.motion.tab.finish();
+        }
+        if matches!(shape, Shape::Open { body: Some(b), .. } if b.page == Page::Shelf) {
+            self.load_pictures();
+        }
+        if self.state.look.style.is_glass() && shape != Shape::Rest && !self.fullscreen {
+            self.timer(TIMER_GLASS, GLASS_MS);
+        } else {
+            self.stop_timer(TIMER_GLASS);
         }
         match self.state.next_change(now) {
             // Counting from the wall clock, so a minute late at most after sleep.
@@ -462,6 +488,65 @@ impl Island {
             self.stop_timer(TIMER_WAVE);
         }
         self.refresh();
+    }
+
+    /// Where the middle of the island is on the screen.
+    fn middle(&self) -> i32 {
+        // SAFETY: plain call.
+        let screen = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        (screen as f32 * self.state.look.place()) as i32
+    }
+
+    /// Gets what the chosen style is filled with, if that is more than a colour.
+    fn load_backdrop(&mut self) {
+        let style = self.state.look.style;
+        if style.is_glass() {
+            if self.glazing || self.fullscreen {
+                return;
+            }
+            self.glazing = true;
+            let (w, h) = (BACKDROP.0 * self.scale, BACKDROP.1 * self.scale);
+            let area = glass::Area {
+                x: self.middle() - (w / 2.0) as i32,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            };
+            glass::look(Notify::new(self.hwnd), self.hwnd, area, style, self.scale);
+        } else if let (Style::Picture, Some(path)) = (style, &self.picture) {
+            let side = (PICTURE_SIDE, PICTURE_SIDE);
+            thumbs::load(Notify::new(self.hwnd), vec![path.clone()], side, |_, image| {
+                UiEvent::Picture(image)
+            });
+        }
+    }
+
+    fn set_backdrop(&mut self, image: Image) {
+        // Most of the time nothing behind the island has moved.
+        if self.state.backdrop.as_ref().is_none_or(|old| old.px != image.px) {
+            self.state.backdrop = Some(image);
+            if !self.running {
+                self.paint();
+            }
+        }
+    }
+
+    /// Asks for the pictures that are missing. Only while the shelf is on show, so
+    /// that a shelf nobody looks at costs nothing.
+    fn load_pictures(&mut self) {
+        self.pictured.retain(|p| self.state.shelf.contains(p));
+        let missing = |p: &&String| !self.pictured.contains(p);
+        let paths: Vec<String> = self.state.shelf.iter().filter(missing).cloned().collect();
+        if !paths.is_empty() {
+            self.pictured.extend(paths.iter().cloned());
+            let side = |v: f32| (v * self.scale).round() as u32;
+            thumbs::load(
+                Notify::new(self.hwnd),
+                paths,
+                (side(THUMB.0), side(THUMB.1)),
+                |path, image| UiEvent::Thumb { path, image },
+            );
+        }
     }
 
     /// Starts moving toward a new shape from wherever the island is now.
@@ -486,14 +571,21 @@ impl Island {
             let px = canvas
                 .px
                 .iter()
-                .map(|p| if p >> 24 == 255 { *p } else { 0xff00_0000 })
+                .map(|p| if p >> 24 == 255 { *p } else { 0 })
                 .collect();
             let old = Image {
                 w: canvas.w,
                 h: canvas.h,
                 px,
             };
-            m.transition = Some(Transition::new(old, from, shape, self.art, self.scale));
+            m.transition = Some(Transition::new(
+                old,
+                from,
+                shape,
+                self.art,
+                self.state.look.top(),
+                self.scale,
+            ));
             m.travel = Spring::between(0.0, 1.0);
         }
     }
@@ -549,12 +641,14 @@ impl Island {
         if self.fullscreen {
             return;
         }
+        let middle = self.middle();
         let m = &mut self.motion;
         let (side, below) = margin(self.shape);
+        let top = self.state.look.top();
         let (w, h) = if m.moving() {
-            (m.room.0 + m.room.2 * 2.0, m.room.1 + m.room.2)
+            (m.room.0 + m.room.2 * 2.0, m.room.1 + m.room.2 + top)
         } else {
-            (m.width.value + side * 2.0, m.height.value + below)
+            (m.width.value + side * 2.0, m.height.value + below + top)
         };
         // The bitmap is only ever as large as the current shape needs.
         // SAFETY: plain call.
@@ -586,7 +680,7 @@ impl Island {
             &mut self.lines,
             &mut surface.canvas(),
         );
-        let _ = surface.present(self.hwnd, (screen - w) / 2);
+        let _ = surface.present(self.hwnd, middle - w / 2);
     }
 
     fn set_hovered(&mut self, hovered: bool) {
@@ -606,6 +700,10 @@ impl Island {
         if !self.state.hovered && !self.hover_pending && !self.busy {
             self.hover_pending = true;
             self.timer(TIMER_HOVER, HOVER_DELAY_MS);
+            // Just in time for when it opens.
+            if self.state.look.style.is_glass() {
+                self.load_backdrop();
+            }
         }
         if let (Some((Action::ShelfOpen(row), from)), true) = (self.pressed, left_down) {
             // SAFETY: plain calls.
@@ -638,13 +736,17 @@ impl Island {
         if self.action_at(self.to_logical(p)) != Some(pressed) {
             return None;
         }
+        let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
+        if style != self.state.look.style || matches!(pressed, Action::Choose(..)) {
+            self.load_backdrop();
+        }
         self.update();
         match effect? {
             Effect::Previous => self.request(Request::Previous),
             Effect::PlayPause => self.request(Request::PlayPause),
             Effect::Next => self.request(Request::Next),
-            Effect::SaveShelf => return self.save(),
+            Effect::Save => return self.save(),
             other => return Some(Later::Do(other)),
         }
         None
@@ -658,6 +760,8 @@ impl Island {
         let settings = Settings {
             shelf: self.state.shelf.clone(),
             calendar: self.calendar.clone(),
+            look: self.state.look,
+            picture: self.picture.clone(),
         };
         let error = settings.save().err()?;
         Some(Later::Message(format!(
@@ -671,6 +775,7 @@ impl Island {
             TIMER_ANIMATE if self.running && self.motion.last.elapsed().as_millis() > 25 => self.next_frame(),
             TIMER_WAVE if !self.running => self.paint(),
             TIMER_CHANGE => self.update(),
+            TIMER_GLASS => self.load_backdrop(),
             TIMER_CLIPBOARD => {
                 self.stop_timer(TIMER_CLIPBOARD);
                 self.read_clipboard();
@@ -725,7 +830,29 @@ impl Island {
     fn ui_event(&mut self, event: UiEvent) -> Option<Later> {
         let mut later = None;
         match event {
-            UiEvent::Track(track) => self.state.set_track(track, now()),
+            UiEvent::Track(track) => self.state.track = track,
+            UiEvent::Thumb { path, image } => self.state.set_thumb(path, image),
+            UiEvent::Glass(image) => {
+                self.glazing = false;
+                // The person may have chosen something else meanwhile.
+                if let Some(image) = image.filter(|_| self.state.look.style.is_glass()) {
+                    self.set_backdrop(image);
+                }
+                return None;
+            }
+            UiEvent::PictureChosen(path) => {
+                self.picture = Some(path);
+                self.state.has_picture = true;
+                self.load_backdrop();
+                return self.save();
+            }
+            UiEvent::Picture(mut image) => {
+                if self.state.look.style == Style::Picture {
+                    self.state.look.style.tone(&mut image);
+                    self.set_backdrop(image.covering(BACKDROP));
+                }
+                return None;
+            }
             UiEvent::Art(art) => self.state.set_art(art),
             UiEvent::DeviceConnected { name, battery } => self.state.device_connected(&name, battery, now()),
             UiEvent::DeviceDisconnected { name } => self.state.device_disconnected(&name, now()),
@@ -923,8 +1050,14 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             }
         }
         Effect::Update => offer_update(hwnd),
+        Effect::PickPicture => {
+            if let Some(Later::Message(text)) = with(|i| i.save()).flatten() {
+                message(Some(hwnd), &text);
+            }
+            thumbs::choose_picture(Notify::new(hwnd));
+        }
         // Handled where the click was.
-        Effect::Previous | Effect::PlayPause | Effect::Next | Effect::SaveShelf => {}
+        Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save => {}
     }
 }
 
@@ -1116,6 +1249,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 // SAFETY: our own window.
                 i.scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
                 i.lines.clear();
+                // At another scale the pictures need another size.
+                i.pictured.clear();
                 i.update();
             });
             None
