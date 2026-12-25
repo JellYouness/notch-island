@@ -1,6 +1,6 @@
 {
-  "version": "0.5.0",
-  "file": "jazeera-notch-0.5.0.exe",
-  "sha256": "3ca33b42c67f092776fdc0347e8c1e527ee453c833f7281c892acf741381babc",
-  "notes": "Allow, deny and answer Claude Code and Codex from the island. Show it on one or both screens. Settings are now sorted into tabs. New name: Jazeera Notch."
+  "version": "0.5.1",
+  "file": "jazeera-notch-0.5.1.exe",
+  "sha256": "8670d8faa0019cb0d5d6ea027ea901271f075d94a6d996bd2e7ff2c5dbfaa9ac",
+  "notes": "Choose which Claude profile to connect, or pick its settings file yourself. Codex is always in the list."
 }
