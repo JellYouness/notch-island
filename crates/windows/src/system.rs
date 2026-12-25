@@ -1,6 +1,7 @@
 //! What Windows tells us about music and Bluetooth. One background thread waits
 //! for events, so nothing here polls while nothing happens.
 
+use crate::notices::Heard;
 use crate::update::Offer;
 use island_core::calendar::Meeting;
 use island_core::canvas::Image;
@@ -15,6 +16,7 @@ use windows::Devices::Enumeration::{
 use windows::Foundation::{IReference, TypedEventHandler};
 use windows::Media::Control::*;
 use windows::Media::MediaPlaybackType;
+use windows::Storage::Streams::IRandomAccessStreamWithContentType;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
@@ -61,6 +63,11 @@ pub enum UiEvent {
     },
     Meetings {
         result: std::result::Result<Vec<Meeting>, String>,
+        asked: bool,
+    },
+    /// The notifications there are.
+    Heard {
+        result: std::result::Result<Vec<Heard>, String>,
         asked: bool,
     },
     Update {
@@ -322,10 +329,14 @@ fn read_timeline(session: &Session) -> Result<(u64, u64, u64)> {
 
 /// Decodes the cover straight to the small size we keep.
 fn read_art(properties: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> Result<Image> {
-    let stream = properties.Thumbnail()?.OpenReadAsync()?.join()?;
+    decode(&properties.Thumbnail()?.OpenReadAsync()?.join()?, ART_SIDE)
+}
+
+/// Decodes a picture so that its shorter side has the given length.
+pub fn decode(stream: &IRandomAccessStreamWithContentType, short_side: u32) -> Result<Image> {
     // SAFETY: COM calls on this thread's apartment, with buffers sized to match.
     unsafe {
-        let stream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
+        let stream: IStream = CreateStreamOverRandomAccessStream(stream)?;
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let decoder =
@@ -334,8 +345,9 @@ fn read_art(properties: &GlobalSystemMediaTransportControlsSessionMediaPropertie
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
         let short = w.min(h).max(1);
-        let fit =
-            |side: u32| (side as u64 * ART_SIDE as u64 / short as u64).clamp(1, 4 * ART_SIDE as u64) as u32;
+        let fit = |side: u32| {
+            (side as u64 * short_side as u64 / short as u64).clamp(1, 4 * short_side as u64) as u32
+        };
         let (w, h) = (fit(w), fit(h));
         let scaler = factory.CreateBitmapScaler()?;
         scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;

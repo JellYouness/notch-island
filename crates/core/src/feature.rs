@@ -18,23 +18,30 @@ pub enum Feature {
     Levels,
     /// Whether something uses the microphone or camera.
     Privacy,
+    Notes,
+    /// The notifications of other programs.
+    Notifications,
 }
 
-pub const FEATURES: [Feature; 10] = [
+/// In the order of the settings.
+pub const FEATURES: [Feature; 12] = [
     Feature::Music,
-    Feature::Shelf,
-    Feature::Clipboard,
-    Feature::Meetings,
-    Feature::Focus,
+    Feature::Notes,
+    Feature::Notifications,
     Feature::Assistants,
     Feature::Shortcuts,
     Feature::Levels,
     Feature::Privacy,
+    Feature::Clipboard,
+    Feature::Shelf,
+    Feature::Meetings,
+    Feature::Focus,
     Feature::Devices,
 ];
 
 impl Feature {
-    pub fn label(self) -> &'static str {
+    /// The name in the settings file, which must stay the same.
+    fn name(self) -> &'static str {
         match self {
             Feature::Music => "Music",
             Feature::Shelf => "File shelf",
@@ -46,22 +53,23 @@ impl Feature {
             Feature::Shortcuts => "Shortcuts",
             Feature::Levels => "Volume",
             Feature::Privacy => "Mic & camera",
+            Feature::Notes => "Notes",
+            Feature::Notifications => "Notifications",
         }
     }
 
-    /// What it does, for when somebody points at it.
-    pub fn detail(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Feature::Music => "What is playing, with its controls",
-            Feature::Shelf => "Drop files on the island to keep them close",
-            Feature::Clipboard => "The texts you copied last",
-            Feature::Meetings => "Your next meeting from your calendar",
-            Feature::Focus => "Focus and break times",
-            Feature::Devices => "Charging, low battery and Bluetooth devices",
-            Feature::Assistants => "Answer Claude Code and Codex",
-            Feature::Shortcuts => "Answer Claude with Alt and a letter",
-            Feature::Levels => "Volume and brightness when they change",
-            Feature::Privacy => "When a program uses the mic or camera",
+            Feature::Shelf => "File shelf",
+            Feature::Clipboard => "Clipboard history",
+            Feature::Notes => "Notes and to-do",
+            Feature::Notifications => "Windows notifications",
+            Feature::Assistants => "Claude and Codex",
+            Feature::Shortcuts => "Keys to answer Claude",
+            Feature::Levels => "Volume and brightness",
+            Feature::Privacy => "Microphone and camera",
+            Feature::Devices => "Battery and Bluetooth",
+            Feature::Music | Feature::Meetings | Feature::Focus => self.name(),
         }
     }
 
@@ -91,13 +99,13 @@ impl Features {
     /// The names of those that are off, for saving.
     pub fn encode(self) -> Vec<&'static str> {
         let off = FEATURES.into_iter().filter(|f| !self.on(*f));
-        off.map(Feature::label).collect()
+        off.map(Feature::name).collect()
     }
 
     pub fn decode<S: AsRef<str>>(off: &[S]) -> Self {
         let mut all = Self::default();
         for f in FEATURES {
-            if off.iter().any(|name| name.as_ref() == f.label()) {
+            if off.iter().any(|name| name.as_ref() == f.name()) {
                 all.toggle(f);
             }
         }
@@ -115,7 +123,7 @@ mod tests {
         assert!(FEATURES.into_iter().all(|f| all.on(f)));
         all.toggle(Feature::Shelf);
         all.toggle(Feature::Privacy);
-        assert_eq!(all.encode(), ["File shelf", "Mic & camera"]);
+        assert_eq!(all.encode(), ["Mic & camera", "File shelf"]);
         assert_eq!(Features::decode(&all.encode()), all);
         assert_eq!(Features::decode(&["Something new"]), Features::default());
     }

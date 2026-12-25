@@ -7,6 +7,7 @@ use crate::canvas::Image;
 use crate::claude::{Agent, Event, Kind};
 use crate::feature::{Feature, Features};
 use crate::look::{Choice, Look, Style};
+use crate::notes::{Edit, Notes};
 use std::rc::Rc;
 
 const SECOND: u64 = 1_000;
@@ -32,6 +33,8 @@ const BREAK_MINUTES: u64 = 5;
 const LEVEL_FOR: u64 = 1_600;
 
 /// Clipboard history limits. Together they bound the memory it can take.
+const APP_COUNT: usize = 60;
+const NOTE_ROWS: usize = 6;
 const CLIP_COUNT: usize = 20;
 const CLIP_BYTES: usize = 64 * 1024;
 const CLIP_TOTAL_BYTES: usize = 256 * 1024;
@@ -102,6 +105,8 @@ pub enum Source {
     Update,
     /// A profile of this assistant was connected.
     Connection(Agent),
+    /// A notification of the app with this name in Windows.
+    App(String),
     /// A program began to use one of these.
     Privacy(Sensor),
 }
@@ -175,6 +180,7 @@ impl Alert {
         match &self.source {
             Source::Claude(e) if e.kind == Kind::Finished => 0,
             Source::Claude(_) if self.reply.is_none() => 1,
+            Source::App(_) => 1,
             Source::Claude(_) => 2,
             _ => 3,
         }
@@ -226,6 +232,7 @@ pub enum Page {
     Home,
     Shelf,
     Clipboard,
+    Notes,
     Focus,
     Settings,
 }
@@ -249,6 +256,16 @@ pub struct Links {
     pub updates: Updates,
     /// The island starts with Windows.
     pub startup: bool,
+}
+
+/// An app that has sent notifications.
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    /// Its name in Windows, which never changes.
+    pub id: String,
+    pub name: String,
+    /// Its notifications stay off the island.
+    pub muted: bool,
 }
 
 /// One set of settings of an assistant, which can be connected on its own.
@@ -307,9 +324,19 @@ pub enum Action {
     FindProfile,
     Calendar,
     ForgetClips,
+    /// Shows the notes, or the things to do.
+    PlainNotes(bool),
+    /// Puts the keyboard into the field.
+    Write,
+    NoteOpen(usize),
+    NoteRemove(usize),
     CheckUpdate,
     Startup,
     Feature(Feature),
+    /// Shows the list of apps with notifications, or leaves it.
+    Apps(bool),
+    /// Turns the notifications of the app on this row on or off.
+    App(usize),
     /// Answers to a permission request.
     Allow,
     Always,
@@ -373,6 +400,11 @@ pub struct Body {
     pub assistant: Option<Agent>,
     /// Which of the visible profiles can be taken off the list, one bit for each.
     pub added: u8,
+    /// Lines of the field for notes, and whether notes or things to do are on show.
+    pub lines: usize,
+    pub plain: bool,
+    /// The settings show the apps with notifications.
+    pub apps: bool,
     pub features: Features,
 }
 
@@ -504,6 +536,12 @@ pub struct State {
     /// Pictures of files on the shelf, by path, once they are ready.
     thumbs: Vec<(String, Image)>,
     pub clips: Vec<String>,
+    pub notes: Notes,
+    /// The apps that have sent notifications, the latest first.
+    pub apps: Vec<App>,
+    /// The picture of the app that sent the last one.
+    pub app_icon: Option<Image>,
+    choosing_apps: bool,
     pub focus: Focus,
     pub features: Features,
     /// Which of `KEYS` work right now, one bit for each.
@@ -590,7 +628,7 @@ impl State {
     pub fn shape(&self, now: u64) -> Shape {
         let alert = self.alert().map(Alert::card);
         let asks = alert.is_some_and(|c| c != Card::Plain);
-        if self.hovered && asks && !self.dragging {
+        if self.hovered && asks && !self.dragging && !self.notes.writing {
             // The card needs the room, and the full attention.
             return Shape::Open { alert, body: None };
         }
@@ -600,7 +638,8 @@ impl State {
             let items = match self.page {
                 Page::Shelf => self.shelf.len().min(SHELF_ROWS * SHELF_COLUMNS),
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
-                Page::Settings if assistant.is_some() => self.list().0.min(PROFILE_ROWS),
+                Page::Notes => self.notes.listed().count().min(NOTE_ROWS),
+                Page::Settings => self.list().0.min(PROFILE_ROWS),
                 _ => 0,
             };
             let meeting = self.page == Page::Home && self.meeting(now).is_some();
@@ -621,6 +660,12 @@ impl State {
                     let added = assistant.is_some() && self.profile(i).is_some_and(|p| p.added);
                     bits | (added as u8) << i
                 }),
+                lines: match self.page {
+                    Page::Notes => self.notes.lines.len().max(1),
+                    _ => 0,
+                },
+                plain: self.page == Page::Notes && self.notes.plain,
+                apps: self.page == Page::Settings && self.choosing_apps(),
                 features,
             });
             return Shape::Open { alert, body };
@@ -872,6 +917,7 @@ impl State {
             (Page::Home, on(Feature::Music) || on(Feature::Meetings)),
             (Page::Shelf, on(Feature::Shelf)),
             (Page::Clipboard, on(Feature::Clipboard)),
+            (Page::Notes, on(Feature::Notes)),
             (Page::Focus, on(Feature::Focus)),
             (Page::Settings, true),
         ];
@@ -915,6 +961,15 @@ impl State {
         if off(Feature::Shelf) {
             self.thumbs = Vec::new();
         }
+        if off(Feature::Notifications) {
+            self.app_icon = None;
+            self.choosing_apps = false;
+            self.alerts.retain(|a| !matches!(a.source, Source::App(_)));
+        }
+        if off(Feature::Notes) {
+            // What was written stays, for when they come back.
+            self.notes.cancel();
+        }
     }
 
     /// Which of `KEYS` would do something now, one bit for each.
@@ -938,13 +993,13 @@ impl State {
     /// closed again, so that nobody answers what they cannot see.
     pub fn press_key(&mut self, i: usize, now: u64) -> Option<Effect> {
         let key = KEYS.get(i).filter(|_| self.wanted_keys() >> i & 1 == 1)?;
-        let seen = matches!(self.shape(now), Shape::Open { alert: Some(_), .. });
+        let seen = matches!(self.shape(now), Shape::Open { alert: Some(card), .. } if card != Card::Plain);
         // Time to read the next question, too.
         self.called_until = now + ANSWER_FOR;
         if !seen {
             self.facing = (0, 0, now);
             self.face(now);
-            return None;
+            return self.stop_writing();
         }
         let effect = self.act(key.action, now);
         if self.wanted_keys() == 0 {
@@ -967,6 +1022,46 @@ impl State {
             Tone::Good,
             now,
             4 * SECOND,
+        );
+    }
+
+    /// Remembers an app, so that its notifications can be turned off. Returns whether
+    /// it is new.
+    pub fn meet(&mut self, id: &str, name: &str) -> bool {
+        let known = self.apps.iter().any(|a| a.id == id);
+        if !known {
+            self.apps.insert(
+                0,
+                App {
+                    id: id.into(),
+                    name: name.into(),
+                    muted: false,
+                },
+            );
+            self.apps.truncate(APP_COUNT);
+        }
+        !known
+    }
+
+    /// Shows a notification, unless its app is turned off.
+    pub fn notify(&mut self, id: &str, title: &str, text: &str, icon: Option<Image>, now: u64) {
+        let Some(app) = self.apps.iter().find(|a| a.id == id && !a.muted) else {
+            return;
+        };
+        let (title, detail) = match (title.is_empty(), icon.is_some()) {
+            (true, _) => (app.name.clone(), text.into()),
+            // Without its picture, nobody would know which app it is.
+            (_, false) if *title != app.name => (title.into(), format!("{} · {text}", app.name)),
+            _ => (title.into(), text.into()),
+        };
+        self.app_icon = icon;
+        self.notice(
+            Source::App(id.into()),
+            title,
+            &detail,
+            Tone::Info,
+            now,
+            6 * SECOND,
         );
     }
 
@@ -1026,6 +1121,7 @@ impl State {
     pub fn show(&mut self, page: Page) {
         self.page = page;
         self.assistant = None;
+        self.choosing_apps = false;
         self.scroll = 0;
     }
 
@@ -1034,8 +1130,10 @@ impl State {
         match self.page {
             Page::Shelf => (self.shelf.len(), SHELF_ROWS, SHELF_COLUMNS),
             Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
+            Page::Notes => (self.notes.listed().count(), NOTE_ROWS, 1),
             Page::Settings => match self.assistant() {
                 Some(agent) => (self.profiles(agent).count(), PROFILE_ROWS, 1),
+                None if self.choosing_apps() => (self.apps.len(), PROFILE_ROWS, 1),
                 None => (0, 0, 1),
             },
             _ => (0, 0, 1),
@@ -1045,6 +1143,15 @@ impl State {
     /// The assistant whose profiles are on show.
     fn assistant(&self) -> Option<Agent> {
         self.assistant.filter(|_| self.tab == Tab::Claude)
+    }
+
+    fn choosing_apps(&self) -> bool {
+        self.choosing_apps && self.tab == Tab::App
+    }
+
+    /// The app on a visible row.
+    pub fn app(&self, row: usize) -> Option<&App> {
+        self.apps.get(self.first_item() + row)
     }
 
     pub fn profiles(&self, agent: Agent) -> impl Iterator<Item = &Profile> {
@@ -1070,6 +1177,40 @@ impl State {
     pub fn scroll_by(&mut self, rows: i32) {
         self.scroll = self.first_row().saturating_add_signed(rows as isize);
         self.scroll = self.first_row();
+    }
+
+    /// The place of the note on a visible row.
+    pub fn note(&self, row: usize) -> Option<usize> {
+        self.notes.listed().nth(self.first_item() + row)
+    }
+
+    /// Text from the keyboard or the clipboard.
+    pub fn write(&mut self, text: &str) {
+        if self.notes.writing {
+            self.notes.write(text);
+        }
+    }
+
+    pub fn edit(&mut self, edit: Edit) {
+        if self.notes.writing {
+            self.notes.edit(edit);
+        }
+    }
+
+    /// Keeps what was written. The field stays open for the next thing to do.
+    pub fn keep_note(&mut self) -> Option<Effect> {
+        let more = self.notes.editing.is_none() && !self.notes.field.text.trim().is_empty();
+        self.scroll = 0;
+        let kept = self.notes.keep();
+        self.notes.writing = more;
+        kept.then_some(Effect::Save)
+    }
+
+    /// The keyboard goes elsewhere, and what was written stays.
+    pub fn stop_writing(&mut self) -> Option<Effect> {
+        let effect = self.keep_note();
+        self.notes.writing = false;
+        effect
     }
 
     /// The file on a visible shelf tile.
@@ -1100,16 +1241,49 @@ impl State {
                 match source {
                     Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
                     Source::Meeting(link) => return link.map(Effect::OpenUrl),
+                    Source::App(id) => return Some(Effect::OpenUrl(format!("shell:AppsFolder\\{id}"))),
                     Source::Focus => self.focus.toggle(now),
                     Source::Update if tone == Tone::Info => return Some(Effect::Update),
                     _ => {}
                 }
             }
             Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
-            Action::Show(page) => self.show(page),
+            Action::Show(page) => {
+                let effect = self.stop_writing();
+                self.show(page);
+                return effect;
+            }
+            Action::PlainNotes(plain) => {
+                let effect = self.stop_writing();
+                self.notes.plain = plain;
+                self.scroll = 0;
+                return effect;
+            }
+            Action::Write => self.notes.writing = true,
+            Action::NoteOpen(row) => {
+                // Anything unfinished first, which can move the others.
+                let note = self.note(row).map(|i| self.notes.all[i].clone())?;
+                let effect = self.stop_writing();
+                let i = self.notes.all.iter().position(|n| *n == note)?;
+                if !self.notes.plain {
+                    self.notes.toggle(i);
+                    return Some(Effect::Save);
+                }
+                self.notes.open(i);
+                return effect;
+            }
+            Action::NoteRemove(row) => {
+                let i = self.note(row)?;
+                if self.notes.editing.is_some() {
+                    self.notes.cancel();
+                }
+                self.notes.remove(i);
+                return Some(Effect::Save);
+            }
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.assistant = None;
+                self.choosing_apps = false;
                 self.scroll = 0;
             }
             Action::Assistant(assistant) => {
@@ -1128,6 +1302,16 @@ impl State {
             Action::Calendar => return Some(Effect::Calendar),
             Action::ForgetClips => self.clear_clips(),
             Action::Startup => return Some(Effect::Startup),
+            Action::Apps(open) => {
+                self.choosing_apps = open;
+                self.scroll = 0;
+            }
+            Action::App(row) => {
+                let i = self.first_item() + row;
+                let app = self.apps.get_mut(i)?;
+                app.muted = !app.muted;
+                return Some(Effect::Save);
+            }
             Action::Feature(feature) => {
                 self.features.toggle(feature);
                 self.clear_features();
@@ -1306,6 +1490,9 @@ impl State {
             );
         }
         self.alerts.retain(|a| a.expires.is_none_or(|t| now < t));
+        if !self.alerts.iter().any(|a| matches!(a.source, Source::App(_))) {
+            self.app_icon = None;
+        }
         self.level = self.level.filter(|(_, until)| now < *until);
         if !Self::pages(self.features).any(|p| p == self.page) {
             let first = Self::pages(self.features).next();
@@ -1822,6 +2009,50 @@ mod tests {
         assert!(s.clips.is_empty());
         assert_eq!(s.shape(5_000), Shape::Rest);
         assert_eq!(s.page, Page::Shelf, "the first page that is left");
+    }
+
+    #[test]
+    fn only_chosen_apps_may_speak() {
+        let mut s = State::default();
+        s.notify("wa", "Sara", "Hello", None, 0);
+        assert!(s.alert().is_none(), "nobody knows this app");
+        assert!(s.meet("wa", "WhatsApp") && !s.meet("wa", "WhatsApp"));
+        s.notify("wa", "Sara", "Hello", None, 0);
+        assert_eq!(s.alert().unwrap().detail, "WhatsApp · Hello");
+        assert!(matches!(s.shape(100), Shape::Open { .. }));
+        let open = s.act(Action::OpenAlert, 200);
+        assert_eq!(open, Some(Effect::OpenUrl("shell:AppsFolder\\wa".into())));
+        s.page = Page::Settings;
+        s.act(Action::Tab(Tab::App), 0);
+        s.act(Action::Apps(true), 0);
+        assert_eq!(s.act(Action::App(0), 0), Some(Effect::Save));
+        s.notify("wa", "Sara", "Hello", None, 300);
+        assert!(s.alert().is_none());
+        s.claude(asking(5, permit()), 400, false);
+        s.meet("mail", "Mail");
+        s.notify("mail", "Karim", "Hi", None, 500);
+        assert!(s.alert().unwrap().reply.is_some(), "a question stays in front");
+    }
+
+    #[test]
+    fn writing_keeps_a_card_away_until_it_is_called() {
+        let mut s = State {
+            hovered: true,
+            page: Page::Notes,
+            ..Default::default()
+        };
+        s.act(Action::Write, 0);
+        s.write("milk");
+        s.claude(asking(5, permit()), 0, false);
+        assert!(matches!(s.shape(100), Shape::Open { body: Some(_), .. }));
+        assert_eq!(s.press_key(0, 9_000), Some(Effect::Save), "the note is safe");
+        assert!(matches!(s.shape(9_000), Shape::Open { body: None, .. }));
+        assert!(matches!(s.press_key(0, 10_000), Some(Effect::Answer { .. })));
+        assert_eq!(s.notes.all[0].text, "milk");
+        s.act(Action::NoteOpen(0), 0);
+        assert_eq!(s.notes.all[0].done, Some(true));
+        s.act(Action::NoteRemove(0), 0);
+        assert!(s.notes.all.is_empty());
     }
 
     #[test]
