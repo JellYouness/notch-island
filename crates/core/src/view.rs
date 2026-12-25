@@ -1590,7 +1590,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             action,
             r.x + r.w - 10.0,
             middle.1,
-            if main { 0x99_3c3c43 } else { GREY },
+            if main { 0xd9_3c3c43 } else { GREY },
         );
         // The label stays in the middle for as long as both fit.
         let room = r.w - 20.0 - 2.0 * hint;
