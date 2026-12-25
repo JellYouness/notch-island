@@ -29,13 +29,13 @@ mod update;
 #[cfg(windows)]
 mod web;
 
-/// The same program has several jobs. Hooks, calendar downloads, file pictures and updates run as separate,
-/// short-lived processes so that what they need never stays in the island's memory.
+/// The same program has several jobs. Hooks, calendar downloads, file pictures and updates run as separate
+/// processes that end when they are done, so that what they need never stays in the island's memory.
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some(island_core::claude::HOOK_ARG) => claude::run_hook(),
+        Some(island_core::claude::HOOK_ARG) => claude::run_hook(args.get(1).map(String::as_str)),
         Some(calendar::ARG) => std::process::exit(calendar::run()),
         Some(thumbs::ARG) => thumbs::run(args.get(1).map(String::as_str)),
         Some(thumbs::PICK_ARG) => std::process::exit(thumbs::pick()),

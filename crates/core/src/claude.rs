@@ -1,17 +1,39 @@
-//! Claude Code hooks: reading what a hook receives, passing the short version to
-//! the running island, and adding or removing our entries in a settings file.
-//! Reference: https://code.claude.com/docs/en/hooks
+//! Hooks of Claude Code and Codex: reading what a hook receives, passing the short
+//! version to the running island, and adding or removing our entries in a settings file.
+//! References: https://code.claude.com/docs/en/hooks and
+//! https://developers.openai.com/codex/hooks
 
+use crate::ask::{self, Ask};
 use serde_json::{Map, Value, json};
 
 /// The argument that makes the program act as a hook instead of an island.
 pub const HOOK_ARG: &str = "hook";
+/// Follows it in Codex's hooks.
+pub const CODEX_ARG: &str = "codex";
 
-#[derive(Clone, Debug, PartialEq)]
+/// Who a hook belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Agent {
+    #[default]
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude",
+            Agent::Codex => "Codex",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Kind {
     /// Claude asked to use a tool. `key` identifies the exact call.
     Permission { tool: String, key: u64 },
     /// Claude is waiting for an answer or a prompt.
+    #[default]
     Waiting,
     /// A tool ran, so a permission request for the same call was answered.
     ToolRan { tool: String, key: u64 },
@@ -21,14 +43,19 @@ pub enum Kind {
     Cleared,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Event {
+    pub agent: Agent,
     pub session: String,
     pub project: String,
     pub detail: String,
     pub kind: Kind,
     /// The window the session runs in, or 0.
     pub window: u64,
+    /// What the island may answer.
+    pub ask: Option<Ask>,
+    /// The hook's own window, which waits for that answer, or 0.
+    pub reply: u64,
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -36,7 +63,7 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 /// One line, at most `max` characters.
-fn short(s: &str, max: usize) -> String {
+pub(crate) fn short(s: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, word) in s.split_whitespace().enumerate() {
         if i > 0 {
@@ -74,7 +101,9 @@ fn fingerprint(v: &Value) -> u64 {
 /// the input cannot be used to recognise them again.
 fn call_key(tool: &str, input: &Value) -> u64 {
     match tool {
-        "AskUserQuestion" | "ExitPlanMode" => 0,
+        "AskUserQuestion" | "ExitPlanMode" | "request_user_input" => 0,
+        // Codex describes a command differently before and after it runs.
+        "Bash" | "PowerShell" | "apply_patch" => fingerprint(input.get("command").unwrap_or(&Value::Null)),
         _ => fingerprint(input),
     }
 }
@@ -86,7 +115,7 @@ fn file_name(path: &str) -> &str {
         .unwrap_or("")
 }
 
-fn describe(tool: &str, input: &Value) -> String {
+pub(crate) fn describe(tool: &str, input: &Value) -> String {
     let what = match tool {
         "Bash" | "PowerShell" => format!("Run: {}", text(input, "command")),
         "Edit" | "Write" | "NotebookEdit" => {
@@ -99,9 +128,10 @@ fn describe(tool: &str, input: &Value) -> String {
         "Read" => format!("Read {}", file_name(text(input, "file_path"))),
         "WebFetch" => format!("Open {}", text(input, "url")),
         "ExitPlanMode" => "Review the plan".into(),
-        "AskUserQuestion" => {
+        "apply_patch" => "Edit files".into(),
+        "AskUserQuestion" | "request_user_input" => {
             let question = input.pointer("/questions/0/question").and_then(Value::as_str);
-            question.unwrap_or("Claude has a question").into()
+            question.unwrap_or("There is a question").into()
         }
         _ => format!("Use {}", tool.rsplit("__").next().unwrap_or(tool)),
     };
@@ -109,25 +139,28 @@ fn describe(tool: &str, input: &Value) -> String {
 }
 
 /// Reads the JSON a hook receives. Returns `None` for events the island ignores.
-pub fn parse_hook(input: &str) -> Option<Event> {
-    let v: Value = serde_json::from_str(input).ok()?;
-    let tool = text(&v, "tool_name").to_string();
+pub fn parse_hook(v: &Value, agent: Agent) -> Option<Event> {
+    let tool = text(v, "tool_name").to_string();
     let tool_input = v.get("tool_input").unwrap_or(&Value::Null);
     let key = call_key(&tool, tool_input);
     let mut detail = String::new();
-    let kind = match text(&v, "hook_event_name") {
+    let kind = match text(v, "hook_event_name") {
         "PermissionRequest" => {
             detail = describe(&tool, tool_input);
             Kind::Permission { tool, key }
         }
+        "PreToolUse" if tool == "request_user_input" => {
+            detail = describe(&tool, tool_input);
+            Kind::Permission { tool, key }
+        }
         "PostToolUse" | "PostToolUseFailure" => Kind::ToolRan { tool, key },
-        "Notification" => match text(&v, "notification_type") {
+        "Notification" => match text(v, "notification_type") {
             "permission_prompt"
             | "idle_prompt"
             | "elicitation_dialog"
             | "elicitation_url_dialog"
             | "agent_needs_input" => {
-                detail = short(text(&v, "message"), 120);
+                detail = short(text(v, "message"), 120);
                 Kind::Waiting
             }
             _ => return None,
@@ -138,18 +171,21 @@ pub fn parse_hook(input: &str) -> Option<Event> {
             if busy.is_some_and(|tasks| !tasks.is_empty()) {
                 return None;
             }
-            detail = short(text(&v, "last_assistant_message"), 120);
+            detail = short(text(v, "last_assistant_message"), 120);
             Kind::Finished
         }
         "UserPromptSubmit" | "SessionEnd" => Kind::Cleared,
         _ => return None,
     };
     Some(Event {
-        session: text(&v, "session_id").into(),
-        project: short(file_name(text(&v, "cwd")), 40),
+        session: text(v, "session_id").into(),
+        project: short(file_name(text(v, "cwd")), 40),
         detail,
         kind,
         window: 0,
+        agent,
+        ask: ask::read(v, agent),
+        reply: 0,
     })
 }
 
@@ -170,7 +206,10 @@ impl Event {
             kind,
             tool,
             key,
-            self.window
+            self.window,
+            self.agent == Agent::Codex,
+            self.reply,
+            self.ask.as_ref().map(Ask::to_json),
         ])
         .to_string()
     }
@@ -193,29 +232,119 @@ impl Event {
                 _ => return None,
             },
             window: num_at(6)?,
+            agent: if v.get(7).and_then(Value::as_bool) == Some(true) {
+                Agent::Codex
+            } else {
+                Agent::Claude
+            },
+            reply: num_at(8).unwrap_or(0),
+            ask: v.get(9).and_then(Ask::from_json),
         })
     }
 }
 
-/// Events to subscribe to: name, matcher, and whether Claude may carry on
-/// without waiting for the hook. Tool results are frequent, so they never wait.
-const EVENTS: [(&str, Option<&str>, bool); 7] = [
-    ("PermissionRequest", None, false),
-    (
+/// An event to subscribe to.
+struct Listen {
+    event: &'static str,
+    matcher: Option<&'static str>,
+    /// Claude may carry on without waiting for the hook. Tool results are frequent,
+    /// so they never wait.
+    background: bool,
+    /// The most seconds the hook may take.
+    timeout: u32,
+}
+
+const fn listen(event: &'static str, matcher: Option<&'static str>) -> Listen {
+    Listen {
+        event,
+        matcher,
+        background: false,
+        timeout: 5,
+    }
+}
+
+const fn behind(event: &'static str) -> Listen {
+    Listen {
+        background: true,
+        ..listen(event, None)
+    }
+}
+
+/// Waits for the person, who may be away. Claude shows its own question
+/// meanwhile, and Codex does as soon as somebody looks at it.
+const fn answer(event: &'static str, matcher: Option<&'static str>) -> Listen {
+    Listen {
+        timeout: 12 * 60 * 60,
+        ..listen(event, matcher)
+    }
+}
+
+const CLAUDE_EVENTS: &[Listen] = &[
+    answer("PermissionRequest", None),
+    listen(
         "Notification",
         Some("permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input"),
-        false,
     ),
-    ("PostToolUse", None, true),
-    ("PostToolUseFailure", None, true),
-    ("UserPromptSubmit", None, false),
-    ("Stop", None, false),
-    ("SessionEnd", None, false),
+    behind("PostToolUse"),
+    behind("PostToolUseFailure"),
+    listen("UserPromptSubmit", None),
+    listen("Stop", None),
+    listen("SessionEnd", None),
 ];
 
+const CODEX_EVENTS: &[Listen] = &[
+    answer("PermissionRequest", None),
+    answer("PreToolUse", Some("^request_user_input$")),
+    behind("PostToolUse"),
+    listen("UserPromptSubmit", None),
+    listen("Stop", None),
+];
+
+impl Listen {
+    /// Our entry for this event.
+    fn group(&self, agent: Agent, program: &str) -> Value {
+        let mut hook = match agent {
+            Agent::Claude => json!({"type": "command", "command": program, "args": [HOOK_ARG]}),
+            // Codex takes one line for the system's shell, and has no list of arguments.
+            Agent::Codex => {
+                json!({"type": "command", "command": format!("{program} {HOOK_ARG} {CODEX_ARG}")})
+            }
+        };
+        hook["timeout"] = json!(self.timeout);
+        if self.background {
+            hook["async"] = json!(true);
+        } else if agent == Agent::Codex && self.timeout > 5 {
+            hook["statusMessage"] = json!("Waiting for an answer in Jazeera Notch");
+        }
+        match self.matcher {
+            Some(matcher) => json!({"matcher": matcher, "hooks": [hook]}),
+            None => json!({"hooks": [hook]}),
+        }
+    }
+}
+
+fn events(agent: Agent) -> &'static [Listen] {
+    match agent {
+        Agent::Claude => CLAUDE_EVENTS,
+        Agent::Codex => CODEX_EVENTS,
+    }
+}
+
+/// The program an entry starts, if it is one of ours. The app was called Notch
+/// Island before, and an updated copy keeps its file name.
+fn our_program(hook: &Value) -> Option<&str> {
+    let command = text(hook, "command");
+    let program = match hook.get("args") {
+        Some(args) => (*args == json!([HOOK_ARG])).then_some(command)?,
+        None => command.strip_suffix(&format!(" {HOOK_ARG} {CODEX_ARG}"))?,
+    };
+    let program = program.trim_matches('"');
+    let name = file_name(program).to_ascii_lowercase();
+    (name.starts_with("notch-island") || name.starts_with("jazeera-notch")).then_some(program)
+}
+
 fn is_ours(hook: &Value) -> bool {
-    let command = file_name(text(hook, "command")).to_ascii_lowercase();
-    command.starts_with("notch-island") && hook.get("args") == Some(&json!([HOOK_ARG]))
+    our_program(hook).is_some()
 }
 
 fn parse_settings(settings: &str) -> Result<Map<String, Value>, String> {
@@ -269,43 +398,51 @@ fn print(root: Map<String, Value>) -> String {
 }
 
 /// Returns the settings text with our hooks added, replacing older copies of them.
-pub fn connect(settings: &str, program: &str) -> Result<String, String> {
+pub fn connect(settings: &str, agent: Agent, program: &str) -> Result<String, String> {
     let mut root = parse_settings(settings)?;
     remove_ours(&mut root)?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().ok_or("\"hooks\" is not an object")?;
-    for (event, matcher, background) in EVENTS {
-        let mut hook = json!({"type": "command", "command": program, "args": [HOOK_ARG], "timeout": 5});
-        if background {
-            hook["async"] = json!(true);
-        }
-        let mut group = Map::new();
-        if let Some(matcher) = matcher {
-            group.insert("matcher".into(), json!(matcher));
-        }
-        group.insert("hooks".into(), json!([hook]));
-        let groups = hooks.entry(event).or_insert_with(|| json!([]));
+    for listen in events(agent) {
+        let groups = hooks.entry(listen.event).or_insert_with(|| json!([]));
         let groups = groups
             .as_array_mut()
-            .ok_or(format!("\"{event}\" is not a list"))?;
-        groups.push(Value::Object(group));
+            .ok_or(format!("\"{}\" is not a list", listen.event))?;
+        groups.push(listen.group(agent, program));
     }
     Ok(print(root))
 }
 
-/// Whether a settings file already contains our hooks.
-pub fn is_connected(settings: &str) -> bool {
-    let Ok(root) = parse_settings(settings) else {
-        return false;
+/// Whether our hooks are there, but written by another version or for a program
+/// that has moved.
+pub fn is_outdated(settings: &str, agent: Agent, program: &str) -> bool {
+    let current = |root: &Map<String, Value>| {
+        events(agent).iter().all(|listen| {
+            let groups = root.get("hooks").and_then(|h| h.get(listen.event));
+            let groups = groups.and_then(Value::as_array);
+            groups.is_some_and(|g| g.contains(&listen.group(agent, program)))
+        })
     };
-    let Some(hooks) = root.get("hooks").and_then(Value::as_object) else {
-        return false;
-    };
-    let groups = hooks.values().filter_map(Value::as_array).flatten();
-    let entries = groups
+    is_connected(settings) && parse_settings(settings).is_ok_and(|root| !current(&root))
+}
+
+/// The program that the hooks in a settings file start, if ours are among them.
+pub fn connected_program(settings: &str) -> Option<String> {
+    let root = parse_settings(settings).ok()?;
+    let groups = root
+        .get("hooks")?
+        .as_object()?
+        .values()
+        .filter_map(Value::as_array)
+        .flatten();
+    let mut entries = groups
         .filter_map(|g| g.get("hooks").and_then(Value::as_array))
         .flatten();
-    entries.into_iter().any(is_ours)
+    entries.find_map(our_program).map(String::from)
+}
+
+pub fn is_connected(settings: &str) -> bool {
+    connected_program(settings).is_some()
 }
 
 /// Returns the settings text without our hooks.
@@ -319,9 +456,13 @@ pub fn disconnect(settings: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    fn parse(input: &str) -> Option<Event> {
+        parse_hook(&serde_json::from_str(input).ok()?, Agent::Claude)
+    }
+
     #[test]
     fn reads_the_documented_permission_request() {
-        let e = parse_hook(
+        let e = parse(
             r#"{"session_id":"abc123","cwd":"C:\\Users\\me\\my-app","permission_mode":"default",
             "hook_event_name":"PermissionRequest","tool_name":"Bash",
             "tool_input":{"command":"rm -rf\n node_modules","description":"x"}}"#,
@@ -331,7 +472,7 @@ mod tests {
         assert_eq!(e.detail, "Run: rm -rf node_modules");
         assert_eq!(Event::decode(&e.encode()), Some(e.clone()));
 
-        let ran = parse_hook(
+        let ran = parse(
             r#"{"session_id":"abc123","cwd":"/x/my-app","hook_event_name":"PostToolUse","tool_name":"Bash",
             "tool_input":{"description":"x","command":"rm -rf\n node_modules"},"tool_response":{}}"#,
         )
@@ -350,7 +491,7 @@ mod tests {
             r#"{"hook_event_name":"Stop","background_tasks":[{"id":"1"}]}"#,
             r#"{"hook_event_name":"PreToolUse"}"#,
         ] {
-            assert_eq!(parse_hook(input), None, "{input}");
+            assert_eq!(parse(input), None, "{input}");
         }
     }
 
@@ -364,8 +505,8 @@ mod tests {
 
     #[test]
     fn connecting_keeps_other_settings_and_is_repeatable() {
-        let once = connect(THEIRS, r"C:\old\notch-island.exe").unwrap();
-        let twice = connect(&once, r"C:\new\notch-island.exe").unwrap();
+        let once = connect(THEIRS, Agent::Claude, r"C:\old\notch-island.exe").unwrap();
+        let twice = connect(&once, Agent::Claude, r"C:\new\notch-island.exe").unwrap();
         let v: Value = serde_json::from_str(&twice).unwrap();
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
         assert_eq!(
@@ -382,8 +523,12 @@ mod tests {
 
     #[test]
     fn disconnecting_restores_the_original() {
-        for original in [THEIRS, r#"{"model":"opus"}"#, "{}"] {
-            let connected = connect(original, "notch-island.exe").unwrap();
+        let cases = [THEIRS, r#"{"model":"opus"}"#, "{}"];
+        for (original, agent) in cases
+            .into_iter()
+            .flat_map(|c| [(c, Agent::Claude), (c, Agent::Codex)])
+        {
+            let connected = connect(original, agent, r"C:\a\notch-island.exe").unwrap();
             assert!(is_connected(&connected) && !is_connected(original));
             let v: Value = serde_json::from_str(&disconnect(&connected).unwrap()).unwrap();
             assert_eq!(v, serde_json::from_str::<Value>(original).unwrap());
@@ -391,9 +536,23 @@ mod tests {
     }
 
     #[test]
+    fn older_entries_are_noticed() {
+        let program = r"C:\a\notch-island.exe";
+        for agent in [Agent::Claude, Agent::Codex] {
+            let now = connect(THEIRS, agent, program).unwrap();
+            assert!(!is_outdated(&now, agent, program));
+            assert_eq!(connected_program(&now).as_deref(), Some(program));
+            assert!(is_outdated(&now, agent, r"C:\b\notch-island.exe"));
+            let before = now.replace(&(12 * 60 * 60).to_string(), "5");
+            assert!(is_outdated(&before, agent, program));
+            assert!(!is_outdated(THEIRS, agent, program), "nobody asked for them");
+        }
+    }
+
+    #[test]
     fn a_broken_file_is_refused() {
-        assert!(connect("{oops", "x").is_err());
-        assert!(connect(r#"{"hooks":[]}"#, "x").is_err());
-        assert!(connect("\u{feff}", "x").is_ok());
+        assert!(connect("{oops", Agent::Claude, "x").is_err());
+        assert!(connect(r#"{"hooks":[]}"#, Agent::Claude, "x").is_err());
+        assert!(connect("\u{feff}", Agent::Claude, "x").is_ok());
     }
 }

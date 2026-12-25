@@ -7,11 +7,13 @@
 use fontdue::Font;
 use island_core::calendar::Meeting;
 use island_core::canvas::{Canvas, Image, Mask};
-use island_core::claude::{Event, Kind};
+use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
 use island_core::state::{Action, Media, Page, Shape, State, Track};
-use island_core::view::{BACKDROP, Frame, Lines, PAGES, Rasterize, Transition, Weight, art_spot, draw, size};
+use island_core::view::{
+    BACKDROP, Frame, Lines, PAGES, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
+};
 
 struct Fonts {
     regular: Font,
@@ -76,6 +78,7 @@ fn main() -> std::io::Result<()> {
     for scene in scenes() {
         let mut state = base();
         let pointer = scene(&mut state);
+        lay_out(&mut state, &mut lines);
         state.backdrop = sheet.behind(state.look.style);
         let frame = frame(state.shape(NOW), pointer, state.page);
         sheet.draw(|canvas| {
@@ -276,11 +279,33 @@ fn claude(s: &mut State, session: &str, at: u64) {
             project: "goodprint".into(),
             detail,
             kind,
-            window: 0,
+            ..Default::default()
         },
         at,
         false,
     );
+}
+
+/// A request to answer, as a hook receives it.
+fn asks(s: &mut State, agent: Agent, tool: &str, input: serde_json::Value, more: serde_json::Value) {
+    let event = serde_json::json!({
+        "hook_event_name": if tool == "request_user_input" { "PreToolUse" } else { "PermissionRequest" },
+        "session_id": "a", "cwd": "C:\\code\\goodprint", "tool_name": tool, "tool_input": input,
+        "permission_suggestions": more,
+    });
+    let event = parse_hook(&event, agent).expect("a request");
+    s.claude(Event { reply: 1, ..event }, NOW - 1_000, false);
+    s.tick(NOW - 1_000);
+    s.hovered = true;
+}
+
+fn question(multi: bool) -> serde_json::Value {
+    serde_json::json!({"question": "Which payment provider should the checkout use for the first release?",
+        "header": "Payments", "multiSelect": multi, "options": [
+            {"label": "Stripe (Recommended)", "description": "Cards and wallets, quickest to add"},
+            {"label": "PayPal", "description": "Familiar to buyers, higher fees"},
+            {"label": "Cash on delivery", "description": "No online payment at first"},
+    ]})
 }
 
 fn meeting(s: &mut State, minutes: u64) {
@@ -301,8 +326,59 @@ fn open(s: &mut State, page: Page) {
 
 type Scene = fn(&mut State) -> Option<Action>;
 
-fn scenes() -> [Scene; 25] {
+fn scenes() -> [Scene; 31] {
+    use serde_json::json;
     [
+        |s| {
+            let rule = json!([{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                "rules": [{"toolName": "Bash", "ruleContent": "npm run build *"}]}]);
+            let input =
+                json!({"command": "npm install && npm run build", "description": "Install and build"});
+            asks(s, Agent::Claude, "Bash", input, rule);
+            Some(Action::Allow)
+        },
+        |s| {
+            asks(
+                s,
+                Agent::Claude,
+                "AskUserQuestion",
+                json!({"questions": [question(false)]}),
+                json!(null),
+            );
+            Some(Action::Pick(1))
+        },
+        |s| {
+            let both = json!({"questions": [question(false), question(true)]});
+            asks(s, Agent::Claude, "AskUserQuestion", both, json!(null));
+            s.act(Action::Pick(0), NOW - 400);
+            s.act(Action::Pick(0), NOW + 200);
+            s.act(Action::Pick(2), NOW + 200);
+            None
+        },
+        |s| {
+            let input = json!({"file_path": "C:\\code\\goodprint\\src\\checkout.ts",
+                "old_string": "const fee = 0;\nreturn total;", "new_string": (0..9).map(|i|
+                format!("const line{i} = total * {i};\n")).collect::<String>()});
+            asks(s, Agent::Claude, "Edit", input, json!(null));
+            None
+        },
+        |s| {
+            s.look.style = Style::Frosted;
+            let input = json!({"command": "git push origin main", "description": "May I push the fix?"});
+            asks(s, Agent::Codex, "Bash", input, json!(null));
+            Some(Action::Deny)
+        },
+        |s| {
+            s.look.style = Style::Plum;
+            asks(
+                s,
+                Agent::Codex,
+                "request_user_input",
+                json!({"questions": [question(false)]}),
+                json!(null),
+            );
+            None
+        },
         |s| {
             s.track = None;
             None

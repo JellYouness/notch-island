@@ -1,16 +1,28 @@
 //! Turns the state into pixels. Sizes are in logical units and multiplied by the
 //! screen's scale when drawn.
 
+use crate::ask::{Ask, Question};
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
+use crate::claude::Agent;
 use crate::look::{CHOICES, Choice, STYLES, Style};
 use crate::motion::smooth;
 use crate::state::{
-    Action, Alert, Body, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Shape, Source, State, Tone, clock,
-    countdown,
+    Action, Alert, Body, Card, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Shape, Source, State, Tone,
+    clock, countdown,
 };
 
 const OPEN_W: f32 = 360.0;
 const ALERT_H: f32 = 72.0;
+/// A card to answer: its text, then the choices.
+const TEXT_H: f32 = 17.0;
+const TEXT_PX: f32 = 12.0;
+const TEXT_LINES: usize = 7;
+const QUESTION_H: f32 = 19.0;
+const QUESTION_PX: f32 = 14.0;
+const QUESTION_LINES: usize = 3;
+const OPTION_H: f32 = 48.0;
+const BUTTON_H: f32 = 36.0;
+const GAP: f32 = 8.0;
 const TABS_H: f32 = 44.0;
 const PLAYER_H: f32 = 142.0;
 const SILENCE_H: f32 = 72.0;
@@ -45,6 +57,8 @@ const DIM: u32 = 0x4b48_484a;
 const RAISED: u32 = 0x2f2c_2c2e;
 const TILE: u32 = 0x1f1c_1c1e;
 const CLAUDE: u32 = 0xffe5_8461;
+/// Codex, which has no colour of its own.
+const CODEX: u32 = 0xff9d_b2ff;
 const ORANGE: u32 = 0xffff_9f0a;
 const GREEN: u32 = 0xff30_d158;
 const BLUE: u32 = 0xff40_a0ff;
@@ -61,6 +75,7 @@ const TAB_W: f32 = 40.0;
 
 fn alert_color(alert: &Alert) -> u32 {
     match (&alert.source, alert.tone) {
+        (Source::Claude(e), Tone::Ask) if e.agent == Agent::Codex => CODEX,
         (Source::Claude(_), Tone::Ask) => CLAUDE,
         (Source::Focus, _) => ORANGE,
         (_, Tone::Ask) => ORANGE,
@@ -79,6 +94,11 @@ pub enum Weight {
 /// Supplied by the platform: draws one line of text, shortened to fit `max_width` pixels.
 pub trait Rasterize {
     fn line(&mut self, text: &str, px: f32, weight: Weight, max_width: f32) -> Mask;
+
+    /// How wide a line of text is, in pixels.
+    fn width(&mut self, text: &str, px: f32, weight: Weight) -> f32 {
+        self.line(text, px, weight, f32::MAX).w as f32
+    }
 }
 
 struct Line {
@@ -110,7 +130,7 @@ impl<R: Rasterize> Lines<R> {
     fn get(&mut self, text: &str, px: f32, weight: Weight, max_width: f32) -> &Mask {
         let same = |l: &Line| l.text == text && l.px == px && l.weight == weight && l.max_width == max_width;
         let index = self.cache.iter().position(same).unwrap_or_else(|| {
-            if self.cache.len() == 16 {
+            if self.cache.len() == 32 {
                 self.cache.remove(0);
             }
             let mask = self.raster.line(text, px, weight, max_width);
@@ -125,6 +145,140 @@ impl<R: Rasterize> Lines<R> {
         });
         &self.cache[index].mask
     }
+
+    /// Breaks text into at most `count` lines that fit `width`. The last one says
+    /// so if there is more.
+    fn wrap(&mut self, text: &str, px: f32, weight: Weight, width: f32, count: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for line in text.trim_end().lines() {
+            let mut rest = line.trim_end();
+            loop {
+                if out.len() == count {
+                    out[count - 1] = MORE.into();
+                    return out;
+                }
+                let end = self.fit(rest, px, weight, width);
+                out.push(rest[..end].trim_end().into());
+                rest = rest[end..].trim_start();
+                if rest.is_empty() {
+                    break;
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(String::new());
+        }
+        out
+    }
+
+    /// How much of a line fits, in bytes: whole words if possible.
+    fn fit(&mut self, s: &str, px: f32, weight: Weight, width: f32) -> usize {
+        // No line has room for more letters than this, and measuring takes time.
+        let ends: Vec<usize> = s
+            .char_indices()
+            .skip(1)
+            .map(|c| c.0)
+            .chain([s.len()])
+            .take(120)
+            .collect();
+        let fits = |n: &usize| self.raster.width(&s[..*n], px, weight) <= width;
+        let count = ends.partition_point(fits).max(1).min(ends.len());
+        let end = ends.get(count - 1).copied().unwrap_or(0);
+        if end == s.len() {
+            return end;
+        }
+        match s[..end].rfind(' ') {
+            // A long path or link is cut where the line ends.
+            Some(at) if at > end / 2 => at + 1,
+            _ => end,
+        }
+    }
+}
+
+const MORE: &str = "… there is more. Click here to read it all.";
+
+/// Breaks the text of the card in front into lines, which decide its height.
+pub fn lay_out<R: Rasterize>(state: &mut State, lines: &mut Lines<R>) {
+    let Some((text, question, out)) = state.unread() else {
+        return;
+    };
+    // Measured large, so that rounding does not add up. A little room is left
+    // because letters are spaced differently at every size.
+    const K: f32 = 2.0;
+    *out = if question {
+        let width = (OPEN_W - PAD * 2.0) * 0.98 * K;
+        lines.wrap(&text, QUESTION_PX * K, Weight::Bold, width, QUESTION_LINES)
+    } else {
+        let width = (OPEN_W - PAD * 2.0 - 24.0) * 0.98 * K;
+        lines.wrap(&text, TEXT_PX * K, Weight::Regular, width, TEXT_LINES)
+    };
+}
+
+fn card_height(card: Card) -> f32 {
+    ALERT_H
+        + match card {
+            Card::Plain => 0.0,
+            Card::Permit { lines, always } => {
+                let rows = if always { 2.0 } else { 1.0 };
+                text_box(lines) + rows * (GAP + BUTTON_H) + PAD - 2.0
+            }
+            Card::Question { lines, options, .. } => {
+                let last = if has_footer(card) { GAP + BUTTON_H } else { 0.0 };
+                lines as f32 * QUESTION_H + GAP + options as f32 * OPTION_H + last + PAD - 6.0
+            }
+        }
+}
+
+/// The height of the tile that shows a command.
+fn text_box(lines: usize) -> f32 {
+    lines as f32 * TEXT_H + 16.0
+}
+
+fn has_footer(card: Card) -> bool {
+    matches!(card, Card::Question { multi, back, .. } if multi || back)
+}
+
+/// The buttons of a card.
+fn buttons(card: Card) -> Vec<(Rect, Action)> {
+    let full = OPEN_W - PAD * 2.0;
+    let half = (full - GAP) / 2.0;
+    let mut out = Vec::new();
+    match card {
+        Card::Plain => {}
+        Card::Permit { lines, always } => {
+            let y = ALERT_H + text_box(lines) + GAP;
+            out.push((Rect::new(PAD, y, half, BUTTON_H), Action::Deny));
+            out.push((Rect::new(PAD + half + GAP, y, half, BUTTON_H), Action::Allow));
+            if always {
+                out.push((Rect::new(PAD, y + BUTTON_H + GAP, full, BUTTON_H), Action::Always));
+            }
+        }
+        Card::Question {
+            lines,
+            options,
+            multi,
+            back,
+        } => {
+            let mut y = ALERT_H + lines as f32 * QUESTION_H + GAP;
+            for i in 0..options {
+                out.push((Rect::new(PAD, y, full, OPTION_H - 6.0), Action::Pick(i)));
+                y += OPTION_H;
+            }
+            y += GAP - 6.0;
+            if back {
+                out.push((Rect::new(PAD, y, half, BUTTON_H), Action::Back));
+            }
+            if multi {
+                let (x, w) = if back {
+                    (PAD + half + GAP, half)
+                } else {
+                    (PAD, full)
+                };
+                out.push((Rect::new(x, y, w, BUTTON_H), Action::Continue));
+            }
+        }
+    }
+    out
 }
 
 fn body_height(body: Body) -> f32 {
@@ -156,7 +310,7 @@ pub fn size(shape: Shape) -> (f32, f32) {
         Shape::Notice => (100.0, CHIP_H),
         Shape::Open { alert, body } => (
             OPEN_W,
-            if alert { ALERT_H } else { 0.0 } + body.map_or(0.0, body_height),
+            alert.map_or(0.0, card_height) + body.map_or(0.0, body_height),
         ),
     }
 }
@@ -195,10 +349,16 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
     };
     let mut out = Vec::new();
     let mut top = 0.0;
-    if alert {
+    if let Some(card) = alert {
         out.push((Rect::new(OPEN_W - 48.0, 14.0, 44.0, 44.0), Action::DismissAlert));
-        out.push((Rect::new(0.0, 0.0, OPEN_W, ALERT_H), Action::OpenAlert));
-        top = ALERT_H;
+        out.extend(buttons(card));
+        // The text belongs to it too, because clicking it shows the rest.
+        let text = match card {
+            Card::Permit { lines, .. } => text_box(lines),
+            _ => 0.0,
+        };
+        out.push((Rect::new(0.0, 0.0, OPEN_W, ALERT_H + text), Action::OpenAlert));
+        top = card_height(card);
     }
     let Some(body) = body else { return out };
     for (i, page) in PAGES.into_iter().enumerate() {
@@ -325,7 +485,7 @@ pub fn art_spot(shape: Shape) -> Option<ArtSpot> {
             alert,
             body: Some(body),
         } if body.page == Page::Home && body.track => {
-            let top = TABS_H + if alert { ALERT_H } else { 0.0 };
+            let top = TABS_H + alert.map_or(0.0, card_height);
             Some((Rect::new(PAD - half, top + 6.0, 54.0, 54.0), 11.0))
         }
         _ => None,
@@ -427,7 +587,7 @@ pub fn tab_bar(shape: Shape) -> Option<Rect> {
     let Shape::Open { alert, body: Some(_) } = shape else {
         return None;
     };
-    let top = if alert { ALERT_H } else { 0.0 };
+    let top = alert.map_or(0.0, card_height);
     Some(Rect::new(0.0, top, OPEN_W, TABS_H))
 }
 
@@ -603,9 +763,10 @@ fn content<R: Rasterize>(
         Shape::FocusChip => p.focus_chip(),
         Shape::Notice => p.notice(),
         Shape::Open { alert, body } => {
-            if alert {
+            if let Some(card) = alert {
                 p.alert(body.is_some());
-                p.y += ALERT_H;
+                p.card(card);
+                p.y += card_height(card);
             }
             if let Some(body) = body {
                 p.tabs(body.page);
@@ -884,6 +1045,17 @@ impl<R: Rasterize> Pen<'_, '_, R> {
 
     fn source_icon(&mut self, source: &Source, x: f32, y: f32, u: f32, color: u32) {
         match source {
+            Source::Claude(e) if e.agent == Agent::Codex => {
+                // A prompt that waits for input.
+                self.line((x - 5.2 * u, y - 4.2 * u), (x - 1.0 * u, y), 1.9 * u, color);
+                self.line((x - 1.0 * u, y), (x - 5.2 * u, y + 4.2 * u), 1.9 * u, color);
+                self.line(
+                    (x + 0.8 * u, y + 4.4 * u),
+                    (x + 5.4 * u, y + 4.4 * u),
+                    1.9 * u,
+                    color,
+                );
+            }
             Source::Claude(_) => self.spark(x, y, u, color),
             Source::Meeting(_) => self.calendar(x, y, u, color),
             Source::Focus => self.timer(x, y, u, color),
@@ -1003,7 +1175,22 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.circle(38.0, 36.0, 20.0, color, 0.2);
         self.source_icon(&alert.source, 38.0, 36.0, 1.25, color);
         self.text(&alert.title, 70.0, 27.0, 14.0, Weight::Bold, WHITE, 236.0);
-        self.text(&alert.detail, 70.0, 47.0, 12.5, Weight::Regular, GREY, 236.0);
+        let detail = match alert.ask() {
+            None => alert.detail.clone(),
+            Some((Ask::Permit { about, .. }, _)) => about.clone(),
+            Some((Ask::Questions(all), reply)) => {
+                let how = if all[reply.step].multi {
+                    "Choose any"
+                } else {
+                    "Choose one"
+                };
+                match all.len() {
+                    1 => how.into(),
+                    n => format!("{how} · question {} of {n}", reply.step + 1),
+                }
+            }
+        };
+        self.text(&detail, 70.0, 47.0, 12.5, Weight::Regular, GREY, 236.0);
         let k = self.press(Action::DismissAlert);
         self.circle(
             OPEN_W - 29.0,
@@ -1021,6 +1208,117 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         if divided {
             self.fill(PAD, ALERT_H - 0.5, OPEN_W - PAD * 2.0, 0.8, 0.0, RAISED);
         }
+    }
+
+    /// What there is to answer, below the alert's title.
+    fn card(&mut self, card: Card) {
+        let Some(alert) = self.state.alert() else { return };
+        let Some((ask, reply)) = alert.ask() else { return };
+        let accent = alert_color(alert);
+        if let Ask::Permit { always, .. } = ask {
+            let h = text_box(reply.lines.len());
+            self.fill(PAD, ALERT_H, OPEN_W - PAD * 2.0, h, 11.0, TILE);
+            for (i, line) in reply.lines.iter().enumerate() {
+                let y = ALERT_H + 8.0 + TEXT_H * (i as f32 + 0.5);
+                let color = if line == MORE { accent } else { WHITE };
+                let room = OPEN_W - PAD * 2.0 - 24.0;
+                self.text(line, PAD + 12.0, y, TEXT_PX, Weight::Regular, color, room);
+            }
+            for (r, action) in buttons(card) {
+                match (action, always) {
+                    (Action::Allow, _) => self.button(r, action, "Allow", true),
+                    (Action::Always, Some(rule)) => {
+                        self.button(r, action, &format!("Always allow {rule}"), false);
+                    }
+                    _ => self.button(r, action, "Deny", false),
+                }
+            }
+            return;
+        }
+        let Some(question) = alert.question() else { return };
+        for (i, line) in reply.lines.iter().enumerate() {
+            let y = ALERT_H + QUESTION_H * (i as f32 + 0.5) - 2.0;
+            let color = if line == MORE { accent } else { WHITE };
+            self.text(line, PAD, y, QUESTION_PX, Weight::Bold, color, OPEN_W - PAD * 2.0);
+        }
+        let picked = &reply.picked[reply.step];
+        for (r, action) in buttons(card) {
+            match action {
+                Action::Pick(i) => self.option(r, i, question, picked.contains(&i), accent),
+                Action::Back => self.button(r, action, "Back", false),
+                _ => {
+                    let last = reply.step + 1 == reply.picked.len();
+                    let label = if last { "Send" } else { "Next" };
+                    self.button(r, action, label, !picked.is_empty());
+                }
+            }
+        }
+    }
+
+    /// A wide button. The main one of a card stands out.
+    fn button(&mut self, r: Rect, action: Action, label: &str, main: bool) {
+        let shrink = (1.0 - self.press(action)) * 14.0;
+        let glow = self.glow(action);
+        let (color, ink) = if main { (WHITE, BLACK) } else { (RAISED, WHITE) };
+        let (x, y) = (r.x + shrink, r.y + shrink / 2.0);
+        let (w, h) = (r.w - shrink * 2.0, r.h - shrink);
+        self.tint(
+            x,
+            y,
+            w,
+            h,
+            11.0,
+            color,
+            if main { 0.88 + 0.12 * glow } else { 1.0 },
+        );
+        if !main {
+            self.tint(x, y, w, h, 11.0, WHITE, 0.10 * glow);
+        }
+        let middle = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        self.aligned(
+            label,
+            middle.0,
+            middle.1,
+            13.0,
+            Weight::Bold,
+            ink,
+            r.w - 20.0,
+            0.5,
+        );
+    }
+
+    /// One possible answer to a question.
+    fn option(&mut self, r: Rect, i: usize, question: &Question, picked: bool, accent: u32) {
+        let action = Action::Pick(i);
+        let Some((label, detail)) = question.options.get(i) else {
+            return;
+        };
+        let shrink = (1.0 - self.press(action)) * 14.0;
+        let (x, y) = (r.x + shrink, r.y + shrink / 2.0);
+        let (w, h) = (r.w - shrink * 2.0, r.h - shrink);
+        self.fill(x, y, w, h, 11.0, TILE);
+        self.tint(x, y, w, h, 11.0, WHITE, 0.12 * self.glow(action));
+        let mut room = r.w - 24.0;
+        if question.multi {
+            let (cx, cy) = (r.x + r.w - 22.0, r.y + r.h / 2.0);
+            room -= 28.0;
+            if picked {
+                self.fill(cx - 9.0, cy - 9.0, 18.0, 18.0, 6.0, accent);
+                self.line((cx - 3.8, cy + 0.2), (cx - 1.0, cy + 3.0), 1.9, BLACK);
+                self.line((cx - 1.0, cy + 3.0), (cx + 4.0, cy - 3.2), 1.9, BLACK);
+            } else {
+                self.outline(cx - 8.5, cy - 8.5, 17.0, 17.0, 5.5, 1.4, GREY);
+            }
+        } else if picked {
+            self.outline(x + 0.7, y + 0.7, w - 1.4, h - 1.4, 10.3, 1.4, accent);
+        }
+        let middle = r.y + r.h / 2.0;
+        let x = r.x + 12.0;
+        if detail.is_empty() {
+            return self.text(label, x, middle, 13.0, Weight::Bold, WHITE, room);
+        }
+        self.text(label, x, middle - 8.0, 13.0, Weight::Bold, WHITE, room);
+        self.text(detail, x, middle + 9.0, 11.5, Weight::Regular, GREY, room);
     }
 
     fn tabs(&mut self, current: Page) {
@@ -1526,9 +1824,89 @@ mod tests {
             screens: if page == Page::Settings { 2 } else { 0 },
         };
         Shape::Open {
-            alert,
+            alert: alert.then_some(Card::Plain),
             body: Some(body),
         }
+    }
+
+    /// A state with a card in front, laid out.
+    fn asking(ask: Ask) -> (State, Shape) {
+        let mut state = State::default();
+        let event = crate::claude::Event {
+            kind: crate::claude::Kind::Permission {
+                tool: String::new(),
+                key: 0,
+            },
+            ask: Some(ask),
+            reply: 1,
+            ..Default::default()
+        };
+        state.claude(event, 0, false);
+        state.tick(0);
+        lay_out(&mut state, &mut Lines::new(Blocks));
+        let shape = state.shape(1);
+        (state, shape)
+    }
+
+    fn largest_question() -> Ask {
+        let question = Question {
+            text: "word ".repeat(99),
+            options: vec![("Label".into(), "Detail".into()); 4],
+            multi: true,
+        };
+        Ask::Questions(vec![question; 2])
+    }
+
+    fn largest_permit() -> Ask {
+        Ask::Permit {
+            about: "Do it".into(),
+            text: "word ".repeat(300),
+            always: Some("word *".into()),
+        }
+    }
+
+    #[test]
+    fn cards_fit_and_can_be_clicked() {
+        let (mut state, shape) = asking(largest_question());
+        state.act(Action::Pick(0), 1_000);
+        state.act(Action::Continue, 1_000);
+        lay_out(&mut state, &mut Lines::new(Blocks));
+        let second = state.shape(1);
+        assert!(matches!(
+            second,
+            Shape::Open {
+                alert: Some(Card::Question { back: true, .. }),
+                ..
+            }
+        ));
+        let permit = asking(largest_permit()).1;
+        for shape in [shape, second, permit] {
+            let (w, h) = size(shape);
+            // With the room above a floating island.
+            assert!(h + 12.0 <= BACKDROP.1, "{h} is higher than a backdrop");
+            let all = targets(shape);
+            for (i, (r, action)) in all.iter().enumerate() {
+                assert!(r.x >= 0.0 && r.x + r.w <= w && r.y + r.h <= h, "{action:?}");
+                for (other, b) in &all[..i] {
+                    let apart = r.y >= other.y + other.h || other.y >= r.y + r.h;
+                    let beside = r.x >= other.x + other.w || other.x >= r.x + r.w;
+                    let close = *b == Action::DismissAlert;
+                    assert!(apart || beside || close, "{action:?} covers {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_is_broken_between_words_and_says_when_it_is_cut() {
+        let mut lines = Lines::new(Blocks);
+        // Every letter is 5 wide.
+        let mut wrap = |s: &str, count| lines.wrap(s, 10.0, Weight::Regular, 50.0, count);
+        assert_eq!(wrap("one two three four", 9), ["one two", "three four"]);
+        assert_eq!(wrap("a\n\n  b\n", 9), ["a", "", "  b"]);
+        assert_eq!(wrap("ééééééééééxx", 9), ["éééééééééé", "xx"]);
+        assert_eq!(wrap("a\nb\nc", 2), ["a", MORE]);
+        assert_eq!(wrap("", 9), [""]);
     }
 
     fn frame(shape: Shape) -> Frame {
@@ -1650,6 +2028,32 @@ mod tests {
         assert_eq!(hit(140.0, ALERT_H + TABS_H + 40.0), Some(Action::ShelfOpen(1)));
     }
 
+    /// Draws a change whole and in part, and compares.
+    fn check(state: &State, shape: Shape, pointer: Action, only: Option<Rect>) {
+        let (w, h) = (620, 560);
+        let mut px = vec![0; w * h];
+        let mut lines = Lines::new(Blocks);
+        let mut render = |px: &mut [u32], glow, now, only| {
+            let f = Frame {
+                pointer: Some(pointer),
+                glow,
+                now,
+                only,
+                ..frame(shape)
+            };
+            draw(state, &f, None, &mut lines, &mut Canvas::new(w, h, px));
+        };
+        // Only one of the two changes: the light under the pointer, or the wave.
+        let (glow, now) = if only.is_none() { (1.0, 0) } else { (0.0, 700) };
+        render(&mut px, 0.0, 0, None);
+        let before = px.clone();
+        render(&mut px, glow, now, only.or(reach(shape, pointer)));
+        let mut whole = vec![0; w * h];
+        render(&mut whole, glow, now, None);
+        assert!(px == whole, "{pointer:?} in {shape:?}");
+        assert!(px != before, "{pointer:?} in {shape:?} changed nothing");
+    }
+
     #[test]
     fn a_partial_frame_matches_a_whole_one() {
         let mut state = State::default();
@@ -1663,34 +2067,22 @@ mod tests {
             px: (0..35).map(|i| 0xff00_0000 | (i * 0x03_0507)).collect(),
         });
         let (home, settings) = (open(true, Page::Home, 0), open(false, Page::Settings, 0));
+        let (question, first) = asking(largest_question());
+        let (permit, second) = asking(largest_permit());
+        for (state, shape, pointer) in [
+            (&question, first, Action::Pick(1)),
+            (&permit, second, Action::Allow),
+            (&permit, second, Action::Always),
+        ] {
+            check(state, shape, pointer, None);
+        }
         for (shape, pointer, only) in [
             (settings, Action::Style(Style::Plum), None),
             (home, Action::PlayPause, None),
             (home, Action::PlayPause, wave_spot(home)),
             (Shape::MusicChip, Action::Join, wave_spot(Shape::MusicChip)),
         ] {
-            let (w, h) = (620, 560);
-            let mut px = vec![0; w * h];
-            let mut lines = Lines::new(Blocks);
-            let mut render = |px: &mut [u32], glow, now, only| {
-                let f = Frame {
-                    pointer: Some(pointer),
-                    glow,
-                    now,
-                    only,
-                    ..frame(shape)
-                };
-                draw(&state, &f, None, &mut lines, &mut Canvas::new(w, h, px));
-            };
-            // Only one of the two changes: the light under the pointer, or the wave.
-            let (glow, now) = if only.is_none() { (1.0, 0) } else { (0.0, 700) };
-            render(&mut px, 0.0, 0, None);
-            let before = px.clone();
-            render(&mut px, glow, now, only.or(reach(shape, pointer)));
-            let mut whole = vec![0; w * h];
-            render(&mut whole, glow, now, None);
-            assert!(px == whole, "{pointer:?} in {shape:?}");
-            assert!(px != before, "{pointer:?} in {shape:?} changed nothing");
+            check(&state, shape, pointer, only);
         }
     }
 }

@@ -61,6 +61,27 @@ unsafe fn make_font(height: i32, weight: u32, family: PCWSTR) -> HFONT {
 }
 
 impl Rasterize for Gdi {
+    fn width(&mut self, text: &str, px: f32, weight: Weight) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let weight = if weight == Weight::Bold {
+            FW_SEMIBOLD
+        } else {
+            FW_NORMAL
+        };
+        // SAFETY: every object is created, used and freed here.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let font = make_font((px * OVERSAMPLE as f32).round() as i32, weight.0, family(px));
+            let old = SelectObject(dc, font.into());
+            let mut size = Default::default();
+            let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+            SelectObject(dc, old);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteDC(dc);
+            size.cx as f32 / OVERSAMPLE as f32
+        }
+    }
+
     fn line(&mut self, text: &str, px: f32, weight: Weight, max_width: f32) -> Mask {
         let mut text: Vec<u16> = text
             .chars()
