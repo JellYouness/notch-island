@@ -1,6 +1,6 @@
 {
-  "version": "0.6.0",
-  "file": "jazeera-notch-0.6.0.exe",
-  "sha256": "9c9af308ad588ae112989a5c175d39d7d6e3c1ad9a70dd9936f338781dcbaac2",
-  "notes": "A Features page to turn every part on or off. Volume and brightness on the island. Answer Claude with Alt and a letter, shown on each button. A sign while the microphone or camera is in use. Start with Windows, under Settings, App."
+  "version": "0.7.0",
+  "file": "jazeera-notch-0.7.0.exe",
+  "sha256": "3da84723545a4c77d44c4f41aedad268a59316b88d57eddbc7679850ab30d3c9",
+  "notes": "Notes and a to-do list. Windows notifications on the island, with a choice of apps under Settings, App. Features is now a list with an on/off switch on each line."
 }
