@@ -18,6 +18,7 @@ use island_core::view::{
     tab_bar, targets, wave_spot,
 };
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
@@ -88,13 +89,11 @@ const HOOKS_MS: u32 = 700;
 const PICTURE_SIDE: u32 = 800;
 const UPDATE_MS: u32 = 24 * 60 * 60 * 1000;
 
-const MENU_CLAUDE: usize = 1;
 const MENU_CALENDAR: usize = 2;
 const MENU_CALENDAR_OFF: usize = 3;
 const MENU_CLEAR: usize = 4;
 const MENU_QUIT: usize = 5;
 const MENU_UPDATE: usize = 6;
-const MENU_CODEX: usize = 7;
 
 /// Everything that moves. Values are logical units, or 0 to 1.
 struct Motion {
@@ -242,6 +241,8 @@ struct Island {
     /// Those on other screens.
     others: Vec<Pane>,
     calendar: Option<String>,
+    /// Settings files of assistants that the person pointed to.
+    profiles: Vec<String>,
     system: Sender<Request>,
     /// The person has not turned animation off in Windows.
     animate: bool,
@@ -367,6 +368,7 @@ fn start(updated: bool) -> Result<()> {
             animate: animations_on(),
             screens: screens::all(),
             chosen: settings.screens,
+            profiles: settings.profiles,
             dragging: None,
             busy: false,
             clipboard_tries: 0,
@@ -396,7 +398,7 @@ fn start(updated: bool) -> Result<()> {
             calendar::refresh(notify, false);
             SetTimer(Some(hwnd), TIMER_CALENDAR, CALENDAR_MS, None);
         }
-        claude::refresh();
+        with(|i| claude::refresh(&i.profiles));
         update::look(notify, false);
         SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
 
@@ -608,12 +610,7 @@ impl Island {
 
     /// Looks up which assistants are connected, for the settings to show.
     fn find_connections(&mut self) {
-        let look = |agent| {
-            let files = claude::settings_files(agent);
-            (!files.is_empty()).then(|| claude::connected(&files))
-        };
-        self.state.links.claude = look(Agent::Claude) == Some(true);
-        self.state.links.codex = look(Agent::Codex);
+        self.state.links.profiles = claude::profiles(&self.profiles);
     }
 
     fn update_pane(&mut self) {
@@ -1172,6 +1169,7 @@ impl Island {
             look: self.state.look,
             picture: self.picture.clone(),
             screens: self.chosen.clone(),
+            profiles: self.profiles.clone(),
         };
         let error = settings.save().err()?;
         Some(Later::Message(format!(
@@ -1258,6 +1256,23 @@ impl Island {
                 self.state.has_picture = true;
                 self.each(Self::load_backdrop);
                 return self.save();
+            }
+            UiEvent::ProfileChosen(path) => {
+                let Some((agent, file)) = claude::hooks_file(Path::new(&path)) else {
+                    return Some(Later::Message(
+                        "Choose Claude Code's settings.json, or Codex's config.toml or hooks.json.".into(),
+                    ));
+                };
+                let name = file.to_string_lossy().into_owned();
+                if !self.profiles.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                    self.profiles.push(name.clone());
+                }
+                self.find_connections();
+                self.update();
+                let failed = self.save();
+                // It was chosen to be connected.
+                let connect = || Later::Do(Effect::Connect(agent, name));
+                return failed.or_else(|| (!claude::connected(&file)).then(connect));
             }
             UiEvent::Picture(mut image) => {
                 if self.state.look.style == Style::Picture {
@@ -1421,9 +1436,9 @@ fn run_later(hwnd: HWND, later: Later) {
     with(|i| i.busy = true);
     let mut next = None;
     match later {
-        Later::Do(Effect::Connect(agent)) => {
-            let files = claude::settings_files(agent);
-            next = connect(hwnd, agent, &files, !claude::connected(&files));
+        Later::Do(Effect::Connect(agent, file)) => {
+            let file = Path::new(&file);
+            next = connect(hwnd, agent, file, !claude::connected(file));
         }
         Later::Do(Effect::Calendar) => next = switch_calendar(hwnd),
         Later::Do(effect) => do_effect(hwnd, effect),
@@ -1473,7 +1488,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
         }
         Effect::OpenUrl(target) => open(hwnd, &target),
         Effect::OpenFile(target) => {
-            if std::path::Path::new(&target).exists() {
+            if Path::new(&target).exists() {
                 open(hwnd, &target);
             } else {
                 message(Some(hwnd), &format!("This file is no longer there:\n{target}"));
@@ -1497,6 +1512,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             }
         }
         Effect::Update => offer_update(hwnd),
+        Effect::FindProfile => thumbs::choose_profile(Notify::new(root())),
         Effect::CheckUpdate => update::look(Notify::new(root()), true),
         Effect::PickPicture => {
             if let Some(Later::Message(text)) = with(|i| i.save()).flatten() {
@@ -1505,7 +1521,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             thumbs::choose_picture(Notify::new(root()));
         }
         // Handled before it gets here.
-        Effect::Connect(_) | Effect::Calendar => {}
+        Effect::Connect(..) | Effect::Calendar => {}
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save => {}
     }
 }
@@ -1539,9 +1555,6 @@ fn open(hwnd: HWND, target: &str) {
 }
 
 fn menu(hwnd: HWND) -> Option<Later> {
-    let claude_files = claude::settings_files(Agent::Claude);
-    let codex_files = claude::settings_files(Agent::Codex);
-    let (with_claude, with_codex) = (claude::connected(&claude_files), claude::connected(&codex_files));
     let (has_calendar, updating) = with(|i| (i.calendar.is_some(), i.updating))?;
     let offered = with(|i| i.offer.as_ref().map(|o| o.version.clone())).flatten();
     let update_text = HSTRING::from(match &offered {
@@ -1555,16 +1568,6 @@ fn menu(hwnd: HWND) -> Option<Later> {
         let add = |id: usize, text: PCWSTR| {
             let _ = AppendMenuW(menu, MF_STRING, id, text);
         };
-        if with_claude {
-            add(MENU_CLAUDE, w!("Disconnect Claude Code"));
-        } else {
-            add(MENU_CLAUDE, w!("Connect Claude Code..."));
-        }
-        if with_codex {
-            add(MENU_CODEX, w!("Disconnect Codex"));
-        } else if !codex_files.is_empty() {
-            add(MENU_CODEX, w!("Connect Codex..."));
-        }
         add(MENU_CALENDAR, w!("Use the calendar link I copied"));
         if has_calendar {
             add(MENU_CALENDAR_OFF, w!("Remove calendar"));
@@ -1583,8 +1586,6 @@ fn menu(hwnd: HWND) -> Option<Later> {
         chosen.0 as usize
     };
     match chosen {
-        MENU_CLAUDE => connect(hwnd, Agent::Claude, &claude_files, !with_claude),
-        MENU_CODEX => connect(hwnd, Agent::Codex, &codex_files, !with_codex),
         MENU_CALENDAR => use_calendar(hwnd),
         MENU_CALENDAR_OFF => with(|i| i.set_calendar(None)).flatten(),
         MENU_CLEAR => {
@@ -1632,8 +1633,7 @@ fn switch_calendar(hwnd: HWND) -> Option<Later> {
     sure.then(|| with(|i| i.set_calendar(None)).flatten()).flatten()
 }
 
-fn connect(hwnd: HWND, agent: Agent, files: &[std::path::PathBuf], add: bool) -> Option<Later> {
-    let list: String = files.iter().map(|f| format!("\n{}", f.display())).collect();
+fn connect(hwnd: HWND, agent: Agent, file: &Path, add: bool) -> Option<Later> {
     let (name, after) = match agent {
         Agent::Claude => (
             "Claude Code",
@@ -1647,28 +1647,22 @@ fn connect(hwnd: HWND, agent: Agent, files: &[std::path::PathBuf], add: bool) ->
     };
     let question = format!(
         "This adds Jazeera Notch to the hooks of {name}. You can then allow or deny what it wants to do and \
-         answer its questions from the island. It changes these files and keeps a copy of each one:\n{list}\n\n\
-         {after}"
+         answer its questions from the island. It changes this file and keeps a copy of it:\n\n{}\n\n\
+         {after}",
+        file.display()
     );
     if add && !confirm(hwnd, &question) {
         return None;
     }
-    let errors: String = files
-        .iter()
-        .filter_map(|f| {
-            claude::change(f, agent, add)
-                .err()
-                .map(|e| format!("\n{}: {e}", f.display()))
-        })
-        .collect();
+    let result = claude::change(file, agent, add);
     with(|i| {
         i.find_connections();
         i.update();
     });
-    let text = match (errors.is_empty(), add) {
-        (false, _) => format!("These files were left as they were:\n{errors}"),
-        (true, true) => format!("{name} is connected."),
-        (true, false) => format!("{name} is disconnected."),
+    let text = match (result, add) {
+        (Err(e), _) => format!("This file was left as it was:\n\n{}: {e}", file.display()),
+        (Ok(()), true) => format!("{name} is connected."),
+        (Ok(()), false) => format!("{name} is disconnected."),
     };
     Some(Later::Message(text))
 }

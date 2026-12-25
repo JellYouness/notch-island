@@ -195,11 +195,20 @@ pub enum Tab {
 /// What the settings say about things outside the island.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Links {
-    pub claude: bool,
-    /// Nothing if Codex is not on this computer.
-    pub codex: Option<bool>,
+    pub profiles: Vec<Profile>,
     pub calendar: bool,
     pub updates: Updates,
+}
+
+/// One set of settings of an assistant, which can be connected on its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub agent: Agent,
+    /// The file that holds its hooks.
+    pub file: String,
+    /// What tells it apart from the others.
+    pub detail: String,
+    pub connected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -234,8 +243,10 @@ pub enum Action {
     /// Counted from the left.
     Screen(usize),
     Tab(Tab),
-    /// Connect or disconnect.
-    Connect(Agent),
+    /// Connect or disconnect this profile.
+    Connect(usize),
+    /// Look for a profile that is not in the list.
+    FindProfile,
     Calendar,
     ForgetClips,
     CheckUpdate,
@@ -273,7 +284,9 @@ pub enum Effect {
     PickPicture,
     Update,
     CheckUpdate,
-    Connect(Agent),
+    /// Connect or disconnect the profile with this file.
+    Connect(Agent, String),
+    FindProfile,
     /// Use the copied link, or forget the one in use.
     Calendar,
 }
@@ -292,8 +305,8 @@ pub struct Body {
     pub screens: usize,
     /// The part of the settings on show.
     pub tab: Tab,
-    /// Codex is on this computer.
-    pub codex: bool,
+    /// Profiles of the assistants that can be connected.
+    pub profiles: usize,
 }
 
 /// The alert at the top of the open island.
@@ -516,7 +529,7 @@ impl State {
                     _ => 0,
                 },
                 tab: self.tab,
-                codex: self.links.codex.is_some(),
+                profiles: self.links.profiles.len(),
             });
             return Shape::Open { alert, body };
         }
@@ -842,7 +855,11 @@ impl State {
             Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
             Action::Show(page) => self.show(page),
             Action::Tab(tab) => self.tab = tab,
-            Action::Connect(agent) => return Some(Effect::Connect(agent)),
+            Action::Connect(i) => {
+                let profile = self.links.profiles.get(i)?;
+                return Some(Effect::Connect(profile.agent, profile.file.clone()));
+            }
+            Action::FindProfile => return Some(Effect::FindProfile),
             Action::Calendar => return Some(Effect::Calendar),
             Action::ForgetClips => self.clear_clips(),
             Action::CheckUpdate => {

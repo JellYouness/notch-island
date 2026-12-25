@@ -345,6 +345,17 @@ fn our_program(hook: &Value) -> Option<&str> {
     (known || Some(name) == own_name()).then_some(program)
 }
 
+/// The assistant a settings file belongs to, and the name of the file in the same
+/// folder that holds its hooks. Nothing if it is not a file of theirs.
+pub fn hooks_beside(name: &str) -> Option<(Agent, String)> {
+    let name = name.to_ascii_lowercase();
+    match name.as_str() {
+        "settings.json" | "settings.local.json" => Some((Agent::Claude, name)),
+        "hooks.json" | "config.toml" => Some((Agent::Codex, "hooks.json".into())),
+        _ => None,
+    }
+}
+
 fn own_name() -> Option<String> {
     let path = std::env::current_exe().ok()?;
     Some(path.file_name()?.to_str()?.to_ascii_lowercase())
@@ -552,6 +563,14 @@ mod tests {
             let other = connect("{}", agent, r"C:\a\other.exe").unwrap();
             assert!(!is_connected(&other));
         }
+    }
+
+    #[test]
+    fn a_chosen_file_leads_to_the_hooks() {
+        let of = |name| hooks_beside(name).map(|(agent, file)| (agent == Agent::Codex, file));
+        assert_eq!(of("Settings.json"), Some((false, "settings.json".into())));
+        assert_eq!(of("config.toml"), Some((true, "hooks.json".into())));
+        assert_eq!(of("package.json"), None);
     }
 
     #[test]

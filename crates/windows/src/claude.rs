@@ -6,8 +6,10 @@ use crate::island::find_island;
 use crate::settings::write_file;
 use island_core::ask::{Answer, decision};
 use island_core::claude::{
-    Agent, CODEX_ARG, Kind, connect, connected_program, disconnect, is_connected, is_outdated, parse_hook,
+    Agent, CODEX_ARG, Kind, connect, connected_program, disconnect, hooks_beside, is_connected, is_outdated,
+    parse_hook,
 };
+use island_core::state::Profile;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -303,19 +305,76 @@ impl Processes {
     }
 }
 
-/// The settings files on this PC that can hold an assistant's hooks.
-pub fn settings_files(agent: Agent) -> Vec<PathBuf> {
-    match agent {
-        Agent::Claude => claude_files(),
-        Agent::Codex => codex_file().into_iter().collect(),
+/// More would make the settings too tall.
+const MOST_CLAUDE: usize = 5;
+const MOST_CODEX: usize = 2;
+
+/// The profiles on this PC, with the files the person pointed to first.
+fn files(added: &[String]) -> Vec<(Agent, PathBuf)> {
+    let added = added
+        .iter()
+        .map(PathBuf::from)
+        .filter(|f| f.parent().is_some_and(Path::is_dir));
+    let mut all: Vec<(Agent, PathBuf)> = added.filter_map(|f| hooks_file(&f)).collect();
+    all.extend(claude_files().into_iter().map(|f| (Agent::Claude, f)));
+    all.extend(codex_file().map(|f| (Agent::Codex, f)));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|(_, f)| seen.insert(f.to_string_lossy().to_lowercase()));
+    // Claude first. Within each, the order stays.
+    all.sort_by_key(|(agent, _)| *agent == Agent::Codex);
+    all
+}
+
+/// The file with the hooks for a settings file the person pointed to.
+pub fn hooks_file(chosen: &Path) -> Option<(Agent, PathBuf)> {
+    let (agent, name) = hooks_beside(chosen.file_name()?.to_str()?)?;
+    Some((agent, chosen.with_file_name(name)))
+}
+
+pub fn profiles(added: &[String]) -> Vec<Profile> {
+    let (mut claude, mut codex) = (0, 0);
+    let mut all = files(added);
+    all.retain(|(agent, _)| {
+        let (count, most) = match agent {
+            Agent::Claude => (&mut claude, MOST_CLAUDE),
+            Agent::Codex => (&mut codex, MOST_CODEX),
+        };
+        *count += 1;
+        *count <= most
+    });
+    let profile = |(agent, file): (Agent, PathBuf)| Profile {
+        agent,
+        detail: detail(&file),
+        connected: connected(&file),
+        file: file.to_string_lossy().into_owned(),
+    };
+    all.into_iter().map(profile).collect()
+}
+
+/// The folder of a profile, short enough to tell it from the others.
+fn detail(file: &Path) -> String {
+    let folder = file.parent().unwrap_or(Path::new(""));
+    if !folder.is_dir() {
+        return "Not used on this PC yet".into();
+    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    match (folder.parent(), name(folder)) {
+        (parent, Some(own)) if parent == home.as_deref() => own,
+        // For example a project's own settings.
+        (Some(parent), Some(own)) => match name(parent) {
+            Some(above) => format!("{above}\\{own}"),
+            None => folder.display().to_string(),
+        },
+        _ => folder.display().to_string(),
     }
 }
 
-/// Codex's hooks, if Codex has been used here.
+/// Codex's hooks, whether or not it has been used here.
 fn codex_file() -> Option<PathBuf> {
     let home = || Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex"));
     let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(home)?;
-    folder.is_dir().then(|| folder.join("hooks.json"))
+    Some(folder.join("hooks.json"))
 }
 
 /// Claude Code's settings files on this PC: the usual one, the one named by
@@ -340,10 +399,8 @@ fn claude_files() -> Vec<PathBuf> {
     folders.into_iter().map(|f| f.join("settings.json")).collect()
 }
 
-pub fn connected(files: &[PathBuf]) -> bool {
-    files
-        .iter()
-        .any(|f| std::fs::read_to_string(f).is_ok_and(|s| is_connected(&s)))
+pub fn connected(file: &Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|s| is_connected(&s))
 }
 
 /// This program as a hook has to name it.
@@ -371,20 +428,17 @@ fn program(agent: Agent) -> Result<String, String> {
 
 /// Brings hooks up to date that an earlier version of this program wrote, or one
 /// that has been moved here since.
-pub fn refresh() {
-    for agent in [Agent::Claude, Agent::Codex] {
-        let Ok(program) = program(agent) else { continue };
-        for file in settings_files(agent) {
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let Some(before) = connected_program(&text) else {
-                continue;
-            };
-            let ours = before == program.trim_matches('"') || !Path::new(&before).exists();
-            if ours && is_outdated(&text, agent, &program) {
-                let _ = change(&file, agent, true);
-            }
+pub fn refresh(added: &[String]) {
+    for (agent, file) in files(added) {
+        let (Ok(program), Ok(text)) = (program(agent), std::fs::read_to_string(&file)) else {
+            continue;
+        };
+        let Some(before) = connected_program(&text) else {
+            continue;
+        };
+        let ours = before == program.trim_matches('"') || !Path::new(&before).exists();
+        if ours && is_outdated(&text, agent, &program) {
+            let _ = change(&file, agent, true);
         }
     }
 }

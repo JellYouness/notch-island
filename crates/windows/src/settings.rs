@@ -18,6 +18,8 @@ pub struct Settings {
     pub picture: Option<String>,
     /// The names of the screens with an island, if not only the main one.
     pub screens: Vec<String>,
+    /// Settings files of Claude Code and Codex that the person pointed to.
+    pub profiles: Vec<String>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -59,6 +61,7 @@ impl Settings {
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
             screens: strings(&v["screens"]).into_iter().chain(one).collect(),
+            profiles: strings(&v["profiles"]),
         }
     }
 
@@ -71,6 +74,7 @@ impl Settings {
             "look": self.look.encode(),
             "picture": self.picture,
             "screens": self.screens,
+            "profiles": self.profiles,
         });
         write_file(&path, &format!("{v:#}\n"))
     }
