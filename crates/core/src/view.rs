@@ -1,38 +1,47 @@
 //! Turns the state into pixels. Sizes are in logical units and multiplied by the
 //! screen's scale when drawn.
 
-use crate::canvas::{Canvas, Mask, Rect};
-use crate::state::{Action, Body, Page, Run, Shape, State, Tone, countdown};
+use crate::canvas::{Canvas, Image, Mask, Panel, Rect, SHADOW};
+use crate::motion::smooth;
+use crate::state::{Action, Alert, Body, Page, Run, Shape, Source, State, Tone, clock, countdown};
 
 const OPEN_W: f32 = 360.0;
-const ALERT_H: f32 = 66.0;
-const TABS_H: f32 = 38.0;
-const PLAYER_H: f32 = 74.0;
-const MEETING_H: f32 = 48.0;
-const FOCUS_H: f32 = 74.0;
-const EMPTY_H: f32 = 64.0;
-const ROW_H: f32 = 30.0;
-const LIST_PAD: f32 = 8.0;
-const PAD: f32 = 14.0;
+const ALERT_H: f32 = 72.0;
+const TABS_H: f32 = 44.0;
+const PLAYER_H: f32 = 142.0;
+const SILENCE_H: f32 = 72.0;
+const MEETING_H: f32 = 56.0;
+const FOCUS_H: f32 = 76.0;
+const EMPTY_H: f32 = 104.0;
+const ROW_H: f32 = 34.0;
+const LIST_PAD: f32 = 10.0;
+const PAD: f32 = 18.0;
+const CHIP_H: f32 = 30.0;
 
-const BACKGROUND: u32 = 0xff0b_0b0d;
+const BLACK: u32 = 0xff00_0000;
 const WHITE: u32 = 0xffff_ffff;
-const GREY: u32 = 0xff9a_9aa2;
-const DIM: u32 = 0xff4a_4a50;
-const TILE: u32 = 0xff26_262b;
-const ORANGE: u32 = 0xffe0_8a5c;
-const GREEN: u32 = 0xff5f_cf8a;
-const BLUE: u32 = 0xff6a_a8f7;
-const RED: u32 = 0xffee_6a62;
+/// Apple's dark greys, from text down to surfaces.
+const GREY: u32 = 0xff98_989f;
+const DIM: u32 = 0xff48_484a;
+const RAISED: u32 = 0xff2c_2c2e;
+const TILE: u32 = 0xff1c_1c1e;
+const CLAUDE: u32 = 0xffe5_8461;
+const ORANGE: u32 = 0xffff_9f0a;
+const GREEN: u32 = 0xff30_d158;
+const BLUE: u32 = 0xff40_a0ff;
+const RED: u32 = 0xffff_453a;
 
 const PAGES: [Page; 4] = [Page::Home, Page::Shelf, Page::Clipboard, Page::Focus];
+const TAB_W: f32 = 40.0;
 
-fn tone_color(tone: Tone) -> u32 {
-    match tone {
-        Tone::Ask => ORANGE,
-        Tone::Good => GREEN,
-        Tone::Info => BLUE,
-        Tone::Bad => RED,
+fn alert_color(alert: &Alert) -> u32 {
+    match (&alert.source, alert.tone) {
+        (Source::Claude(_), Tone::Ask) => CLAUDE,
+        (Source::Focus, _) => ORANGE,
+        (_, Tone::Ask) => ORANGE,
+        (_, Tone::Good) => GREEN,
+        (_, Tone::Info) => BLUE,
+        (_, Tone::Bad) => RED,
     }
 }
 
@@ -96,7 +105,10 @@ impl<R: Rasterize> Lines<R> {
 fn body_height(body: Body) -> f32 {
     TABS_H
         + match body.page {
-            Page::Home => PLAYER_H + if body.meeting { MEETING_H } else { 0.0 },
+            Page::Home => {
+                let player = if body.track { PLAYER_H } else { SILENCE_H };
+                player + if body.meeting { MEETING_H } else { 0.0 }
+            }
             Page::Focus => FOCUS_H,
             _ if body.rows == 0 => EMPTY_H,
             _ => body.rows as f32 * ROW_H + LIST_PAD,
@@ -105,14 +117,39 @@ fn body_height(body: Body) -> f32 {
 
 pub fn size(shape: Shape) -> (f32, f32) {
     match shape {
-        Shape::Rest => (72.0, 6.0),
-        Shape::MusicChip => (190.0, 28.0),
-        Shape::FocusChip => (92.0, 28.0),
-        Shape::AlertChip | Shape::MeetingChip => (216.0, 28.0),
+        Shape::Rest => (76.0, 5.0),
+        Shape::MusicChip { title: false } => (92.0, CHIP_H),
+        Shape::MusicChip { title: true } => (220.0, CHIP_H),
+        Shape::FocusChip => (104.0, CHIP_H),
+        Shape::AlertChip { claude: true } => (158.0, CHIP_H),
+        Shape::AlertChip { claude: false } | Shape::MeetingChip => (220.0, CHIP_H),
+        Shape::Notice => (236.0, 34.0),
         Shape::Open { alert, body } => (
             OPEN_W,
             if alert { ALERT_H } else { 0.0 } + body.map_or(0.0, body_height),
         ),
+    }
+}
+
+/// How far the drawing reaches past the island's own size: on each side, and below.
+pub fn margin(shape: Shape) -> (f32, f32) {
+    match shape {
+        Shape::Open { .. } => (SHADOW + 4.0, SHADOW + 6.0),
+        _ => (flare(size(shape).1), 0.0),
+    }
+}
+
+fn flare(height: f32) -> f32 {
+    (height * 0.3).min(12.0)
+}
+
+/// Whether the shape has a wave that moves with the music.
+pub fn has_wave(shape: Shape) -> bool {
+    let home = |b: Body| b.page == Page::Home && b.track;
+    match shape {
+        Shape::MusicChip { .. } => true,
+        Shape::Open { body, .. } => body.is_some_and(home),
+        _ => false,
     }
 }
 
@@ -124,47 +161,48 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
     let mut out = Vec::new();
     let mut top = 0.0;
     if alert {
-        out.push((Rect::new(OPEN_W - 40.0, 14.0, 32.0, 40.0), Action::DismissAlert));
+        out.push((Rect::new(OPEN_W - 48.0, 14.0, 44.0, 44.0), Action::DismissAlert));
         out.push((Rect::new(0.0, 0.0, OPEN_W, ALERT_H), Action::OpenAlert));
         top = ALERT_H;
     }
     let Some(body) = body else { return out };
     for (i, page) in PAGES.into_iter().enumerate() {
         out.push((
-            Rect::new(PAD - 6.0 + 36.0 * i as f32, top + 5.0, 36.0, 30.0),
+            Rect::new(12.0 + TAB_W * i as f32, top + 6.0, TAB_W, 34.0),
             Action::Show(page),
         ));
     }
     top += TABS_H;
     match body.page {
         Page::Home => {
-            for (i, action) in [Action::Previous, Action::PlayPause, Action::Next]
-                .into_iter()
-                .enumerate()
-            {
-                out.push((Rect::new(232.0 + 38.0 * i as f32, top + 14.0, 38.0, 38.0), action));
+            if body.track {
+                for (action, x) in MEDIA {
+                    out.push((Rect::new(x - 28.0, top + 88.0, 56.0, 46.0), action));
+                }
             }
             if body.meeting {
-                out.push((
-                    Rect::new(OPEN_W - 70.0, top + PLAYER_H + 6.0, 56.0, 28.0),
-                    Action::Join,
-                ));
+                top += if body.track { PLAYER_H } else { SILENCE_H };
+                out.push((Rect::new(OPEN_W - 78.0, top + 11.0, 60.0, 30.0), Action::Join));
             }
         }
         Page::Focus => {
-            out.push((Rect::new(118.0, top + 14.0, 34.0, 38.0), Action::FocusShorter));
-            out.push((Rect::new(152.0, top + 14.0, 34.0, 38.0), Action::FocusLonger));
-            out.push((Rect::new(196.0, top + 19.0, 72.0, 28.0), Action::FocusToggle));
-            out.push((Rect::new(274.0, top + 19.0, 72.0, 28.0), Action::FocusReset));
+            let circles: &[Action] = if body.adjust {
+                &[Action::FocusToggle, Action::FocusShorter, Action::FocusLonger]
+            } else {
+                &[Action::FocusToggle, Action::FocusReset]
+            };
+            for (i, action) in circles.iter().enumerate() {
+                out.push((Rect::new(PAD + 54.0 * i as f32, top + 10.0, 46.0, 46.0), *action));
+            }
         }
         Page::Shelf | Page::Clipboard => {
             for i in 0..body.rows {
-                let row = Rect::new(8.0, top + ROW_H * i as f32, OPEN_W - 16.0, ROW_H);
+                let row = Rect::new(10.0, top + ROW_H * i as f32, OPEN_W - 20.0, ROW_H);
                 if body.page == Page::Shelf {
                     out.push((
                         Rect {
-                            x: OPEN_W - 40.0,
-                            w: 32.0,
+                            x: OPEN_W - 46.0,
+                            w: 36.0,
                             ..row
                         },
                         Action::ShelfRemove(i),
@@ -179,31 +217,209 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
     out
 }
 
+const MEDIA: [(Action, f32); 3] = [
+    (Action::Previous, OPEN_W / 2.0 - 68.0),
+    (Action::PlayPause, OPEN_W / 2.0),
+    (Action::Next, OPEN_W / 2.0 + 68.0),
+];
+
+/// Where the cover is, with its corner radius. The rectangle is relative to the
+/// middle of the island's top edge, so it can travel from one shape to another.
+pub type ArtSpot = (Rect, f32);
+
+pub fn art_spot(shape: Shape) -> Option<ArtSpot> {
+    let half = size(shape).0 / 2.0;
+    match shape {
+        Shape::MusicChip { .. } => Some((Rect::new(7.0 - half, 5.0, 20.0, 20.0), 5.5)),
+        Shape::Open {
+            alert,
+            body: Some(body),
+        } if body.page == Page::Home && body.track => {
+            let top = TABS_H + if alert { ALERT_H } else { 0.0 };
+            Some((Rect::new(PAD - half, top + 6.0, 54.0, 54.0), 11.0))
+        }
+        _ => None,
+    }
+}
+
+/// The change from one shape to the next.
+pub struct Transition {
+    /// What was on screen when it began.
+    pub old: Image,
+    /// Between two open shapes the content just crosses over. Otherwise it melts:
+    /// the old blurs away while the new comes into focus.
+    pub melt: bool,
+    /// The island is getting bigger.
+    pub grows: bool,
+    /// From 0 to 1.
+    pub progress: f32,
+    /// Where the new content is drawn first. Kept, because frames come quickly.
+    layer: Image,
+    /// Where the cover travels from.
+    pub art: Option<ArtSpot>,
+}
+
+impl Transition {
+    /// Starts from the pixels on screen. The cover is taken out of them, because
+    /// it travels to its new place by itself.
+    pub fn new(mut old: Image, from: Shape, to: Shape, art: Option<ArtSpot>, scale: f32) -> Self {
+        let art = art.filter(|_| art_spot(to).is_some());
+        if let Some((spot, _)) = art {
+            let (w, h) = (old.w, old.h);
+            let r = Rect {
+                x: spot.x + w as f32 / scale / 2.0,
+                ..spot
+            }
+            .scaled(scale);
+            let r = Rect::new(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0);
+            Canvas {
+                w,
+                h,
+                px: &mut old.px,
+            }
+            .fill(r, 0.0, BLACK, 1.0);
+        }
+        let is_open = |s| matches!(s, Shape::Open { .. });
+        let melt = !(is_open(from) && is_open(to));
+        Self {
+            old,
+            melt,
+            grows: size(to).1 + size(to).0 > size(from).1 + size(from).0,
+            progress: 0.0,
+            layer: Image::default(),
+            art,
+        }
+    }
+}
+
 /// How one frame should look.
 pub struct Frame {
     pub shape: Shape,
     /// Current size in logical units, which differs from the shape's own size
-    /// during an animation.
+    /// during a transition.
     pub size: (f32, f32),
-    /// How visible the content is.
-    pub fade: f32,
     pub scale: f32,
-    /// What the pointer is on.
-    pub pointer: Option<Action>,
     pub now: u64,
+    /// What the pointer is on, and how far its highlight has faded in.
+    pub pointer: Option<Action>,
+    pub glow: f32,
+    /// What is held down, and how far it has sunk in.
+    pub pressed: Option<Action>,
+    pub sink: f32,
+    /// The position of the tab highlight, counted in tabs.
+    pub tab: f32,
+    /// How far the cover has travelled, following the same spring as the size.
+    pub travel: f32,
+    /// Whether the wave moves.
+    pub lively: bool,
 }
 
-/// Draws the island centred at the top of the canvas and returns its rectangle in pixels.
-pub fn draw<R: Rasterize>(state: &State, f: &Frame, lines: &mut Lines<R>, canvas: &mut Canvas) -> Rect {
-    canvas.clear();
-    let (w, h) = (f.size.0 * f.scale, f.size.1 * f.scale);
-    let panel = Rect::new((canvas.w as f32 - w) / 2.0, 0.0, w, h);
-    canvas.fill(panel, 0.0, BACKGROUND, 1.0);
+/// Draws the island centred at the top of the canvas. Returns where the cover is.
+pub fn draw<R: Rasterize>(
+    state: &State,
+    f: &Frame,
+    transition: Option<&mut Transition>,
+    lines: &mut Lines<R>,
+    canvas: &mut Canvas,
+) -> Option<ArtSpot> {
+    canvas.clear(BLACK);
+    let mut spot = art_spot(f.shape);
+    let middle = canvas.w as f32 / f.scale / 2.0;
+    if let Some(t) = transition {
+        let p = t.progress;
+        // The new content has not begun to show yet.
+        let hidden = t.melt && p <= 0.12;
+        let mut layer = std::mem::take(&mut t.layer);
+        (layer.w, layer.h) = (canvas.w, canvas.h);
+        layer.px.clear();
+        layer.px.resize(canvas.w * canvas.h, BLACK);
+        let mut on_layer = Canvas {
+            w: canvas.w,
+            h: canvas.h,
+            px: &mut layer.px,
+        };
+        if !hidden {
+            content(state, f, lines, &mut on_layer, middle, None);
+        }
+        if t.melt {
+            if p < 0.45 {
+                t.old.blur((f.scale * 0.9).round() as usize);
+            }
+            let blur = if hidden {
+                0.0
+            } else {
+                (1.0 - smooth(p / 0.75)) * 7.0 * f.scale
+            };
+            layer.blur(blur as usize);
+            let (from, to) = if t.grows { (0.9, 1.12) } else { (1.08, 0.88) };
+            canvas.add_layer(&t.old, 1.0 + (to - 1.0) * smooth(p / 0.5), 1.0 - smooth(p / 0.4));
+            canvas.add_layer(&layer, from + (1.0 - from) * smooth(p), smooth((p - 0.12) / 0.6));
+        } else {
+            let share = smooth(p / 0.6);
+            canvas.add_layer(&t.old, 1.0, 1.0 - share);
+            canvas.add_layer(&layer, 1.0, share);
+        }
+        t.layer = layer;
+        let mut alpha = 1.0;
+        if let (Some(to), Some(from)) = (spot, t.art) {
+            spot = Some((from.0.toward(to.0, f.travel), from.1 + (to.1 - from.1) * f.travel));
+        } else {
+            alpha = smooth((p - 0.12) / 0.6);
+        }
+        if let Some(spot) = spot {
+            draw_art(state, canvas, f.scale, middle, spot, alpha);
+        }
+    } else {
+        content(state, f, lines, canvas, middle, spot);
+    }
 
+    let (w, h) = (f.size.0 * f.scale, f.size.1 * f.scale);
+    let panel = Panel {
+        body: Rect::new((canvas.w as f32 - w) / 2.0, 0.0, w, h),
+        radius: (f.size.1 * 0.5).min(30.0) * f.scale,
+        flare: flare(f.size.1) * f.scale,
+    };
+    canvas.cut(panel, f.scale, smooth((f.size.1 - 34.0) / 36.0));
+    spot
+}
+
+fn draw_art(state: &State, canvas: &mut Canvas, scale: f32, middle: f32, spot: ArtSpot, alpha: f32) {
+    let (rect, radius) = (
+        Rect {
+            x: spot.0.x + middle,
+            ..spot.0
+        }
+        .scaled(scale),
+        spot.1 * scale,
+    );
+    canvas.fill(rect, radius, TILE, alpha);
+    if let Some(art) = &state.art {
+        return canvas.image(art, rect, radius, alpha);
+    }
+    // A note, for songs without a cover.
+    let u = rect.w / 20.0;
+    let at = |x: f32, y: f32| (rect.x + x * u, rect.y + y * u);
+    canvas.line(at(8.5, 13.5), at(8.5, 6.2), 1.3 * u, GREY, alpha);
+    canvas.line(at(8.5, 6.2), at(13.0, 5.4), 1.8 * u, GREY, alpha);
+    canvas.line(at(13.0, 5.4), at(13.0, 12.5), 1.3 * u, GREY, alpha);
+    canvas.line(at(7.2, 13.7), at(7.4, 13.7), 3.2 * u, GREY, alpha);
+    canvas.line(at(11.7, 12.7), at(11.9, 12.7), 3.2 * u, GREY, alpha);
+}
+
+fn content<R: Rasterize>(
+    state: &State,
+    f: &Frame,
+    lines: &mut Lines<R>,
+    canvas: &mut Canvas,
+    middle: f32,
+    art: Option<ArtSpot>,
+) {
+    if let Some(spot) = art {
+        draw_art(state, canvas, f.scale, middle, spot, 1.0);
+    }
     // Content keeps its final layout and the panel uncovers it.
-    let x = (canvas.w as f32 / f.scale - size(f.shape).0) / 2.0;
     let mut p = Pen {
-        x,
+        x: middle - size(f.shape).0 / 2.0,
         y: 0.0,
         frame: f,
         state,
@@ -212,33 +428,28 @@ pub fn draw<R: Rasterize>(state: &State, f: &Frame, lines: &mut Lines<R>, canvas
     };
     match f.shape {
         Shape::Rest => {}
-        Shape::MusicChip => p.music_chip(),
-        Shape::AlertChip => p.alert_chip(),
+        Shape::MusicChip { title } => p.music_chip(title),
+        Shape::AlertChip { claude } => p.alert_chip(claude),
         Shape::MeetingChip => p.meeting_chip(),
         Shape::FocusChip => p.focus_chip(),
+        Shape::Notice => p.notice(),
         Shape::Open { alert, body } => {
             if alert {
-                p.alert();
+                p.alert(body.is_some());
                 p.y += ALERT_H;
             }
             if let Some(body) = body {
                 p.tabs(body.page);
                 p.y += TABS_H;
                 match body.page {
-                    Page::Home => p.home(body.meeting),
+                    Page::Home => p.home(body),
                     Page::Shelf => p.shelf(body.rows),
                     Page::Clipboard => p.clipboard(body.rows),
-                    Page::Focus => p.focus(),
+                    Page::Focus => p.focus(body.adjust),
                 }
             }
         }
     }
-
-    // The top edge is square because it touches the edge of the screen.
-    let radius = (f.size.1 * 0.5).min(20.0) * f.scale;
-    let outline = Rect::new(panel.x, -radius * 2.0, w, h + radius * 2.0);
-    canvas.keep_inside(outline, radius);
-    panel
 }
 
 struct Pen<'a, 'b, R> {
@@ -250,24 +461,56 @@ struct Pen<'a, 'b, R> {
     canvas: &'a mut Canvas<'b>,
 }
 
+type Point = (f32, f32);
+
 impl<R: Rasterize> Pen<'_, '_, R> {
+    fn at(&self, p: Point) -> Point {
+        (
+            (self.x + p.0) * self.frame.scale,
+            (self.y + p.1) * self.frame.scale,
+        )
+    }
+
     fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
         Rect::new(self.x + x, self.y + y, w, h).scaled(self.frame.scale)
     }
 
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
-        let r = self.rect(x, y, w, h);
-        self.canvas
-            .fill(r, radius * self.frame.scale, color, self.frame.fade);
+        self.tint(x, y, w, h, radius, color, 1.0);
     }
 
-    fn polygon(&mut self, points: &[(f32, f32)], color: u32) {
-        let s = self.frame.scale;
-        let points: Vec<_> = points
-            .iter()
-            .map(|p| ((self.x + p.0) * s, (self.y + p.1) * s))
-            .collect();
-        self.canvas.polygon(&points, color, self.frame.fade);
+    #[allow(clippy::too_many_arguments)]
+    fn tint(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32, alpha: f32) {
+        let r = self.rect(x, y, w, h);
+        self.canvas.fill(r, radius * self.frame.scale, color, alpha);
+    }
+
+    fn circle(&mut self, x: f32, y: f32, radius: f32, color: u32, alpha: f32) {
+        self.tint(
+            x - radius,
+            y - radius,
+            radius * 2.0,
+            radius * 2.0,
+            radius,
+            color,
+            alpha,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, width: f32, color: u32) {
+        let (r, s) = (self.rect(x, y, w, h), self.frame.scale);
+        self.canvas.outline(r, radius * s, width * s, color, 1.0);
+    }
+
+    fn line(&mut self, a: Point, b: Point, width: f32, color: u32) {
+        let (a, b) = (self.at(a), self.at(b));
+        self.canvas.line(a, b, width * self.frame.scale, color, 1.0);
+    }
+
+    fn polygon(&mut self, points: &[Point], round: f32, color: u32) {
+        let points: Vec<_> = points.iter().map(|p| self.at(*p)).collect();
+        self.canvas.polygon(&points, round * self.frame.scale, color, 1.0);
     }
 
     /// Text centred vertically on `middle`, starting at `x`.
@@ -290,98 +533,263 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         align: f32,
     ) {
         let scale = self.frame.scale;
+        let (x, y) = self.at((x, middle));
         let mask = self.lines.get(s, px * scale, weight, (max * scale).floor());
-        let left = (self.x + x) * scale - mask.w as f32 * align;
-        let top = (self.y + middle) * scale - mask.h as f32 / 2.0;
-        self.canvas.mask(mask, left, top, color, self.frame.fade);
+        self.canvas.mask(
+            mask,
+            x - mask.w as f32 * align,
+            y - mask.h as f32 / 2.0,
+            color,
+            1.0,
+        );
     }
 
-    fn pointed(&self, action: Action) -> bool {
-        self.frame.pointer == Some(action)
+    /// How strongly the pointer lights this part up, 0 to 1.
+    fn glow(&self, action: Action) -> f32 {
+        if self.frame.pointer == Some(action) {
+            self.frame.glow
+        } else {
+            0.0
+        }
     }
 
-    fn button(&mut self, label: &str, x: f32, y: f32, w: f32, action: Action, main: bool) {
-        let (back, front) = match (main, self.pointed(action)) {
-            (true, false) => (WHITE, BACKGROUND),
-            (true, true) => (0xffd8_d8dc, BACKGROUND),
-            (false, false) => (TILE, WHITE),
-            (false, true) => (0xff38_383f, WHITE),
+    /// How large to draw a part while it is held down.
+    fn press(&self, action: Action) -> f32 {
+        if self.frame.pressed == Some(action) {
+            1.0 - 0.12 * self.frame.sink
+        } else {
+            1.0
+        }
+    }
+
+    /// A colour part of the way to white.
+    fn lit(&self, color: u32, action: Action) -> u32 {
+        let t = self.glow(action);
+        let mix = |s: u32| {
+            let c = ((color >> s) & 255) as f32;
+            ((c + (255.0 - c) * t) as u32) << s
         };
-        self.fill(x, y, w, 28.0, 14.0, back);
-        self.aligned(
-            label,
-            x + w / 2.0,
-            y + 14.0,
-            12.0,
-            Weight::Bold,
-            front,
-            w - 8.0,
-            0.5,
-        );
+        BLACK | mix(16) | mix(8) | mix(0)
     }
 
-    fn cross(&mut self, x: f32, y: f32, color: u32) {
-        let (r, t) = (4.0, 0.75);
-        self.polygon(
-            &[
-                (x - r + t, y - r - t),
-                (x + r + t, y + r - t),
-                (x + r - t, y + r + t),
-                (x - r - t, y - r + t),
-            ],
-            color,
-        );
-        self.polygon(
-            &[
-                (x + r + t, y - r + t),
-                (x - r + t, y + r + t),
-                (x - r - t, y + r - t),
-                (x + r - t, y - r - t),
-            ],
-            color,
-        );
-    }
+    // Icons. Each is drawn around its centre, `u` being its size against a 16 unit grid.
 
-    fn art(&mut self, x: f32, y: f32, side: f32, radius: f32) {
-        self.fill(x, y, side, side, radius, TILE);
-        let r = self.rect(x, y, side, side);
-        match &self.state.art {
-            Some(art) => self
-                .canvas
-                .image(art, r, radius * self.frame.scale, self.frame.fade),
-            None => self.bars(x + side * 0.3, y + side * 0.5, side * 0.4, GREY),
+    fn spark(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        for i in 0..4 {
+            let (sin, cos) = (std::f32::consts::FRAC_PI_4 * i as f32 + 0.2).sin_cos();
+            let r = u * if i % 2 == 0 { 6.6 } else { 5.6 };
+            self.line(
+                (x - cos * r, y - sin * r),
+                (x + cos * r, y + sin * r),
+                1.9 * u,
+                color,
+            );
         }
     }
 
-    /// Three bars, the sign for sound, in a square of the given side.
-    fn bars(&mut self, x: f32, middle: f32, side: f32, color: u32) {
-        let w = side / 5.0;
-        for (i, tall) in [0.55, 1.0, 0.7].into_iter().enumerate() {
-            let h = side * tall;
-            self.fill(x + w * 2.0 * i as f32, middle - h / 2.0, w, h, w / 2.0, color);
+    fn cross(&mut self, x: f32, y: f32, r: f32, width: f32, color: u32) {
+        self.line((x - r, y - r), (x + r, y + r), width, color);
+        self.line((x + r, y - r), (x - r, y + r), width, color);
+    }
+
+    fn battery(&mut self, x: f32, y: f32, percent: u8, plugged: bool) {
+        let color = match percent {
+            _ if plugged => GREEN,
+            0..=20 => RED,
+            _ => WHITE,
+        };
+        self.outline(x - 11.0, y - 5.5, 21.0, 11.0, 3.4, 1.0, 0xff6e_6e73);
+        self.fill(x + 11.0, y - 2.0, 1.4, 4.0, 0.7, 0xff6e_6e73);
+        let level = 17.0 * f32::from(percent.min(100)) / 100.0;
+        self.fill(x - 9.0, y - 3.5, level.max(2.0), 7.0, 1.8, color);
+    }
+
+    fn bluetooth(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        let w = 1.5 * u;
+        self.line((x, y - 6.0 * u), (x, y + 6.0 * u), w, color);
+        for s in [-1.0, 1.0] {
+            self.line((x, y + 6.0 * s * u), (x + 3.4 * u, y + 2.9 * s * u), w, color);
+            self.line(
+                (x + 3.4 * u, y + 2.9 * s * u),
+                (x - 3.4 * u, y - 2.9 * s * u),
+                w,
+                color,
+            );
         }
     }
 
-    fn chip(&mut self, color: u32, label: &str) {
-        self.fill(14.0, 10.0, 8.0, 8.0, 4.0, color);
-        let room = size(self.frame.shape).0 - 44.0;
-        self.text(label, 30.0, 14.0, 12.0, Weight::Regular, WHITE, room);
+    fn timer(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        self.outline(
+            x - 6.5 * u,
+            y - 6.5 * u,
+            13.0 * u,
+            13.0 * u,
+            6.5 * u,
+            1.5 * u,
+            color,
+        );
+        self.line((x, y - 3.4 * u), (x, y), 1.5 * u, color);
+        self.line((x, y), (x + 2.4 * u, y + 1.4 * u), 1.5 * u, color);
     }
 
-    fn music_chip(&mut self) {
-        let title = self.state.track.as_ref().map_or("", |t| t.title.as_str());
-        self.art(8.0, 4.0, 20.0, 5.0);
-        self.text(title, 36.0, 14.0, 12.0, Weight::Regular, WHITE, 122.0);
-        self.bars(166.0, 14.0, 12.0, GREEN);
+    fn calendar(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        self.outline(
+            x - 6.5 * u,
+            y - 5.8 * u,
+            13.0 * u,
+            12.6 * u,
+            3.0 * u,
+            1.5 * u,
+            color,
+        );
+        self.line(
+            (x - 5.6 * u, y - 2.0 * u),
+            (x + 5.6 * u, y - 2.0 * u),
+            1.4 * u,
+            color,
+        );
+        self.line(
+            (x - 3.0 * u, y - 7.0 * u),
+            (x - 3.0 * u, y - 5.0 * u),
+            1.6 * u,
+            color,
+        );
+        self.line(
+            (x + 3.0 * u, y - 7.0 * u),
+            (x + 3.0 * u, y - 5.0 * u),
+            1.6 * u,
+            color,
+        );
     }
 
-    fn alert_chip(&mut self) {
-        let Some(alert) = self.state.alert() else { return };
-        match self.state.sessions_waiting() {
-            n if n > 1 && alert.tone == Tone::Ask => {
-                self.chip(ORANGE, &format!("Claude needs you in {n} sessions"));
+    fn tray(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        let w = 1.5 * u;
+        let path = [(-6.2, 0.6), (-6.2, 5.4), (6.2, 5.4), (6.2, 0.6)];
+        for pair in path.windows(2) {
+            let place = |p: (f32, f32)| (x + p.0 * u, y + p.1 * u);
+            self.line(place(pair[0]), place(pair[1]), w, color);
+        }
+        self.line((x, y - 6.0 * u), (x, y + 1.4 * u), w, color);
+        self.line((x - 2.8 * u, y - 1.2 * u), (x, y + 1.6 * u), w, color);
+        self.line((x + 2.8 * u, y - 1.2 * u), (x, y + 1.6 * u), w, color);
+    }
+
+    fn clipboard_icon(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        self.outline(
+            x - 5.2 * u,
+            y - 5.6 * u,
+            10.4 * u,
+            12.6 * u,
+            2.6 * u,
+            1.5 * u,
+            color,
+        );
+        self.fill(x - 2.8 * u, y - 7.0 * u, 5.6 * u, 3.4 * u, 1.4 * u, color);
+        self.line(
+            (x - 2.2 * u, y + 0.2 * u),
+            (x + 2.2 * u, y + 0.2 * u),
+            1.3 * u,
+            color,
+        );
+        self.line(
+            (x - 2.2 * u, y + 3.2 * u),
+            (x + 1.0 * u, y + 3.2 * u),
+            1.3 * u,
+            color,
+        );
+    }
+
+    fn source_icon(&mut self, source: &Source, x: f32, y: f32, u: f32, color: u32) {
+        match source {
+            Source::Claude(_) => self.spark(x, y, u, color),
+            Source::Meeting(_) => self.calendar(x, y, u, color),
+            Source::Focus => self.timer(x, y, u, color),
+            Source::Device(_) => self.bluetooth(x, y, u, color),
+            Source::Power => {
+                self.polygon(
+                    &[
+                        (x + 1.6 * u, y - 6.0 * u),
+                        (x + 0.4 * u, y + 0.8 * u),
+                        (x - 3.8 * u, y + 0.8 * u),
+                    ],
+                    0.5 * u,
+                    color,
+                );
+                self.polygon(
+                    &[
+                        (x - 0.4 * u, y - 0.8 * u),
+                        (x + 3.8 * u, y - 0.8 * u),
+                        (x - 1.6 * u, y + 6.0 * u),
+                    ],
+                    0.5 * u,
+                    color,
+                );
             }
-            _ => self.chip(tone_color(alert.tone), &alert.title),
+        }
+    }
+
+    /// Bars that rise and fall with the music, in the cover's colour.
+    fn wave(&mut self, x: f32, middle: f32, bars: usize, height: f32) {
+        let playing = self.state.track.as_ref().is_some_and(|t| t.playing);
+        let color = self.state.accent.unwrap_or(WHITE);
+        let t = if self.frame.lively {
+            (self.frame.now % 3_600_000) as f32 / 1000.0
+        } else {
+            0.4
+        };
+        for i in 0..bars {
+            let n = i as f32;
+            // Two waves of unrelated speed never repeat visibly.
+            let beat =
+                (t * (5.1 + n * 0.83) + n * 1.9).sin() * 0.5 + (t * (8.3 - n * 0.57) + n * 0.7).sin() * 0.5;
+            let hill = 1.0 - ((n + 0.5) / bars as f32 - 0.5).abs() * 0.9;
+            let h = if playing {
+                height * hill * (0.5 + 0.5 * beat)
+            } else {
+                0.0
+            };
+            let h = h.max(2.4);
+            self.fill(x + 4.0 * n, middle - h / 2.0, 2.4, h, 1.2, color);
+        }
+    }
+
+    // Closed shapes.
+
+    fn music_chip(&mut self, title: bool) {
+        let w = size(self.frame.shape).0;
+        if title && let Some(t) = &self.state.track {
+            self.text(&t.title, 36.0, CHIP_H / 2.0, 12.5, Weight::Bold, WHITE, w - 78.0);
+        }
+        self.wave(w - 32.0, CHIP_H / 2.0, 5, 15.0);
+    }
+
+    fn alert_chip(&mut self, claude: bool) {
+        let Some(alert) = self.state.alert() else { return };
+        let (color, w) = (alert_color(alert), size(self.frame.shape).0);
+        self.source_icon(&alert.source, 19.0, 15.0, 0.85, color);
+        if !claude {
+            return self.text(&alert.title, 34.0, 15.0, 12.5, Weight::Bold, WHITE, w - 48.0);
+        }
+        let label = if alert.tone == Tone::Ask {
+            "Claude needs you"
+        } else {
+            "Claude finished"
+        };
+        self.text(label, 34.0, 15.0, 12.5, Weight::Bold, WHITE, w - 42.0);
+        let waiting = self.state.sessions_waiting();
+        if waiting > 1 {
+            // A count on the icon, like an app's badge.
+            self.circle(26.0, 9.0, 5.5, color, 1.0);
+            self.aligned(
+                &waiting.to_string(),
+                26.0,
+                9.0,
+                8.5,
+                Weight::Bold,
+                BLACK,
+                12.0,
+                0.5,
+            );
         }
     }
 
@@ -390,171 +798,241 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             return;
         };
         let when = self.state.when(m.start, self.frame.now);
+        self.calendar(19.0, 15.0, 0.85, BLUE);
         // The time is the part that must not be cut off.
-        self.fill(14.0, 10.0, 8.0, 8.0, 4.0, BLUE);
-        self.text(&m.title, 30.0, 14.0, 12.0, Weight::Regular, WHITE, 116.0);
-        self.aligned(&when, 202.0, 14.0, 12.0, Weight::Regular, GREY, 60.0, 1.0);
+        self.text(&m.title, 34.0, 15.0, 12.5, Weight::Bold, WHITE, 112.0);
+        self.aligned(&when, 206.0, 15.0, 12.5, Weight::Regular, BLUE, 60.0, 1.0);
+    }
+
+    fn focus_color(&self) -> u32 {
+        if self.state.focus.on_break { GREEN } else { ORANGE }
     }
 
     fn focus_chip(&mut self) {
         let focus = &self.state.focus;
-        let color = if focus.on_break { GREEN } else { ORANGE };
-        self.chip(color, &countdown(focus.left(self.frame.now), true));
+        let left = focus.left(self.frame.now);
+        let (share, color) = (left as f32 / focus.length() as f32, self.focus_color());
+        self.ring(19.0, 15.0, 7.0, 2.4, share, color);
+        self.aligned(&countdown(left), 91.0, 15.0, 13.0, Weight::Bold, color, 60.0, 1.0);
     }
 
-    fn alert(&mut self) {
+    fn ring(&mut self, x: f32, y: f32, radius: f32, width: f32, share: f32, color: u32) {
+        let (c, s) = (self.at((x, y)), self.frame.scale);
+        self.canvas.arc(c, radius * s, width * s, 1.0, color, 0.28);
+        self.canvas.arc(c, radius * s, width * s, share, color, 1.0);
+    }
+
+    fn notice(&mut self) {
         let Some(alert) = self.state.alert() else { return };
-        self.fill(PAD, 15.0, 36.0, 36.0, 10.0, TILE);
-        self.fill(PAD + 13.0, 28.0, 10.0, 10.0, 5.0, tone_color(alert.tone));
-        self.text(&alert.title, 62.0, 24.0, 13.0, Weight::Bold, WHITE, 250.0);
-        self.text(&alert.detail, 62.0, 43.0, 12.0, Weight::Regular, GREY, 250.0);
-        let color = if self.pointed(Action::DismissAlert) {
-            WHITE
+        let (color, w) = (alert_color(alert), size(self.frame.shape).0);
+        let mut right = w - 16.0;
+        if let (Source::Power, Some((percent, plugged))) = (&alert.source, self.state.power) {
+            self.battery(right - 11.0, 17.0, percent, plugged);
+            right -= 30.0;
+        }
+        self.source_icon(&alert.source, 21.0, 17.0, 0.9, color);
+        self.text(&alert.title, 37.0, 17.0, 13.0, Weight::Bold, WHITE, 112.0);
+        self.aligned(&alert.detail, right, 17.0, 13.0, Weight::Bold, color, 80.0, 1.0);
+    }
+
+    // The open island.
+
+    fn alert(&mut self, divided: bool) {
+        let Some(alert) = self.state.alert() else { return };
+        let color = alert_color(alert);
+        self.circle(38.0, 36.0, 20.0, color, 0.2);
+        self.source_icon(&alert.source, 38.0, 36.0, 1.25, color);
+        self.text(&alert.title, 70.0, 27.0, 14.0, Weight::Bold, WHITE, 236.0);
+        self.text(&alert.detail, 70.0, 47.0, 12.5, Weight::Regular, GREY, 236.0);
+        let k = self.press(Action::DismissAlert);
+        self.circle(
+            OPEN_W - 29.0,
+            36.0,
+            12.0 * k,
+            self.lit(RAISED, Action::DismissAlert),
+            1.0,
+        );
+        let ink = if self.glow(Action::DismissAlert) > 0.5 {
+            BLACK
         } else {
             GREY
         };
-        self.cross(OPEN_W - 24.0, 33.0, color);
+        self.cross(OPEN_W - 29.0, 36.0, 3.4 * k, 1.7, ink);
+        if divided {
+            self.fill(PAD, ALERT_H - 0.5, OPEN_W - PAD * 2.0, 0.8, 0.0, RAISED);
+        }
     }
 
     fn tabs(&mut self, current: Page) {
+        self.fill(
+            14.0 + TAB_W * self.frame.tab,
+            9.0,
+            TAB_W - 4.0,
+            28.0,
+            14.0,
+            RAISED,
+        );
         for (i, page) in PAGES.into_iter().enumerate() {
-            let x = PAD - 6.0 + 36.0 * i as f32;
-            let back = if page == current { TILE } else { BACKGROUND };
-            if page == current {
-                self.fill(x + 2.0, 7.0, 32.0, 26.0, 13.0, back);
-            }
-            let color = if page == current || self.pointed(Action::Show(page)) {
+            let x = 12.0 + TAB_W * (i as f32 + 0.5);
+            let color = if page == current {
                 WHITE
             } else {
-                GREY
+                self.lit(GREY, Action::Show(page))
             };
-            self.tab_icon(page, x + 18.0, 20.0, color, back);
+            match page {
+                Page::Home => {
+                    for (n, h) in [5.0, 12.0, 8.0, 3.6].into_iter().enumerate() {
+                        self.fill(x - 6.6 + 3.8 * n as f32, 23.0 - h / 2.0, 1.9, h, 0.95, color);
+                    }
+                }
+                Page::Shelf => self.tray(x, 23.0, 0.95, color),
+                Page::Clipboard => self.clipboard_icon(x, 23.0, 0.95, color),
+                Page::Focus => self.timer(x, 23.0, 0.95, color),
+            }
         }
         if let Some((percent, plugged)) = self.state.power {
-            let color = if !plugged && percent <= 20 { RED } else { GREY };
+            self.battery(OPEN_W - PAD - 12.0, 23.0, percent, plugged);
             let label = format!("{percent}%");
             self.aligned(
                 &label,
-                OPEN_W - PAD - 2.0,
-                20.0,
+                OPEN_W - PAD - 30.0,
+                23.0,
                 12.0,
                 Weight::Regular,
-                color,
+                GREY,
                 60.0,
                 1.0,
             );
-            if plugged {
-                let (x, y) = (OPEN_W - PAD - 40.0, 20.0);
-                self.polygon(
-                    &[(x + 1.5, y - 6.0), (x + 0.5, y + 1.0), (x - 4.0, y + 1.0)],
-                    GREEN,
-                );
-                self.polygon(
-                    &[(x - 0.5, y - 1.0), (x + 4.0, y - 1.0), (x - 1.5, y + 6.0)],
-                    GREEN,
-                );
-            }
         }
     }
 
-    fn tab_icon(&mut self, page: Page, x: f32, y: f32, color: u32, back: u32) {
-        match page {
-            Page::Home => self.bars(x - 6.0, y, 12.0, color),
-            Page::Shelf => {
-                // An open tray.
-                self.fill(x - 7.0, y - 5.0, 14.0, 11.0, 3.0, color);
-                self.fill(x - 5.5, y - 5.5, 11.0, 10.0, 2.0, back);
-                self.fill(x - 3.5, y - 1.0, 7.0, 3.0, 1.0, color);
+    fn home(&mut self, body: Body) {
+        if body.track {
+            self.player();
+            self.y += PLAYER_H;
+        } else {
+            self.fill(PAD, 6.0, 48.0, 48.0, 11.0, TILE);
+            for (n, h) in [8.0, 18.0, 12.0].into_iter().enumerate() {
+                self.fill(PAD + 16.5 + 6.0 * n as f32, 30.0 - h / 2.0, 3.0, h, 1.5, DIM);
             }
-            Page::Clipboard => {
-                self.fill(x - 5.5, y - 6.0, 11.0, 13.0, 2.5, color);
-                self.fill(x - 4.0, y - 4.5, 8.0, 10.0, 1.5, back);
-                self.fill(x - 3.0, y - 7.5, 6.0, 4.0, 1.5, color);
-                self.fill(x - 2.5, y - 1.0, 5.0, 1.5, 0.5, color);
-                self.fill(x - 2.5, y + 2.0, 5.0, 1.5, 0.5, color);
-            }
-            Page::Focus => {
-                self.fill(x - 6.5, y - 6.5, 13.0, 13.0, 6.5, color);
-                self.fill(x - 5.0, y - 5.0, 10.0, 10.0, 5.0, back);
-                self.fill(x - 0.75, y - 3.5, 1.5, 4.25, 0.5, color);
-                self.fill(x - 0.75, y - 0.75, 3.75, 1.5, 0.5, color);
-            }
+            self.text("Nothing playing", 80.0, 21.0, 14.0, Weight::Bold, WHITE, 250.0);
+            self.text(
+                "Music and videos show up here",
+                80.0,
+                41.0,
+                12.5,
+                Weight::Regular,
+                GREY,
+                250.0,
+            );
+            self.y += SILENCE_H;
         }
-    }
-
-    fn home(&mut self, meeting: bool) {
-        self.art(PAD, 5.0, 56.0, 10.0);
-        match &self.state.track {
-            None => self.text("Nothing playing", 84.0, 33.0, 13.0, Weight::Regular, GREY, 260.0),
-            Some(t) if t.artist.is_empty() => {
-                self.text(&t.title, 84.0, 33.0, 14.0, Weight::Bold, WHITE, 140.0);
-            }
-            Some(t) => {
-                self.text(&t.title, 84.0, 24.0, 14.0, Weight::Bold, WHITE, 140.0);
-                self.text(&t.artist, 84.0, 44.0, 12.0, Weight::Regular, GREY, 140.0);
-            }
-        }
-        if self.state.track.is_some() {
-            for (i, action) in [Action::Previous, Action::PlayPause, Action::Next]
-                .into_iter()
-                .enumerate()
-            {
-                self.media_button(action, 251.0 + 38.0 * i as f32, 33.0);
-            }
-        }
-        let Some(m) = self.state.meeting(self.frame.now).filter(|_| meeting) else {
+        let Some(m) = self.state.meeting(self.frame.now).filter(|_| body.meeting) else {
             return;
         };
-        let y = PLAYER_H;
-        self.fill(PAD, y, OPEN_W - PAD * 2.0, 1.0, 0.0, TILE);
-        self.fill(PAD, y + 9.0, 3.0, 22.0, 1.5, BLUE);
-        let room = if m.link.is_some() { 170.0 } else { 220.0 };
         let when = self.state.when(m.start, self.frame.now);
-        self.text(&m.title, 26.0, y + 13.0, 12.0, Weight::Bold, WHITE, room + 80.0);
-        self.text(&when, 26.0, y + 28.0, 11.0, Weight::Regular, GREY, room);
+        self.fill(PAD, 0.0, OPEN_W - PAD * 2.0, 0.8, 0.0, RAISED);
+        self.fill(PAD, 11.0, 3.5, 30.0, 1.75, BLUE);
+        let room = if m.link.is_some() { 230.0 } else { 300.0 };
+        self.text(&m.title, 31.0, 17.0, 13.0, Weight::Bold, WHITE, room);
+        self.text(&when, 31.0, 35.0, 12.0, Weight::Regular, GREY, room);
         if m.link.is_some() {
-            self.button("Join", OPEN_W - 70.0, y + 6.0, 56.0, Action::Join, true);
+            let k = self.press(Action::Join);
+            let (w, h) = (60.0 * k, 30.0 * k);
+            let (x, y) = (OPEN_W - 48.0, 26.0);
+            self.fill(
+                x - w / 2.0,
+                y - h / 2.0,
+                w,
+                h,
+                h / 2.0,
+                self.lit(GREEN, Action::Join),
+            );
+            self.aligned("Join", x, y, 13.0, Weight::Bold, BLACK, 50.0, 0.5);
         }
     }
 
-    fn media_button(&mut self, action: Action, x: f32, y: f32) {
-        let Some(track) = &self.state.track else { return };
-        let playing = track.playing;
-        let enabled = match action {
-            Action::Previous => track.can_previous,
-            Action::Next => track.can_next,
-            _ => true,
+    fn player(&mut self) {
+        let Some(t) = &self.state.track else { return };
+        let (title, artist) = if t.artist.is_empty() {
+            (33.0, 0.0)
+        } else {
+            (24.0, 44.0)
         };
-        if enabled && self.pointed(action) {
-            self.fill(x - 17.0, y - 17.0, 34.0, 34.0, 17.0, TILE);
+        self.text(&t.title, 86.0, title, 15.0, Weight::Bold, WHITE, 214.0);
+        if artist > 0.0 {
+            self.text(&t.artist, 86.0, artist, 13.0, Weight::Regular, GREY, 214.0);
         }
-        let color = if enabled { WHITE } else { DIM };
-        match action {
-            Action::PlayPause if playing => {
-                self.fill(x - 6.0, y - 7.5, 4.0, 15.0, 1.0, color);
-                self.fill(x + 2.0, y - 7.5, 4.0, 15.0, 1.0, color);
+        self.wave(OPEN_W - PAD - 22.4, 33.0, 6, 20.0);
+
+        let (x, w, y) = (62.0, OPEN_W - 124.0, 76.0);
+        self.fill(x, y - 2.5, w, 5.0, 2.5, RAISED);
+        if t.duration > 0 {
+            let done = t.position_at(self.frame.now);
+            let share = done as f32 / t.duration as f32;
+            self.fill(x, y - 2.5, (w * share).max(5.0), 5.0, 2.5, 0xffd1_d1d6);
+            // Both labels change at the same moment.
+            let (passed, total) = (done / 1000, t.duration / 1000);
+            let left = format!("-{}", clock(total.saturating_sub(passed)));
+            self.text(&clock(passed), PAD, y, 11.0, Weight::Regular, GREY, 44.0);
+            self.aligned(&left, OPEN_W - PAD, y, 11.0, Weight::Regular, GREY, 44.0, 1.0);
+        }
+        let (playing, previous, next) = (t.playing, t.can_previous, t.can_next);
+        for (action, x) in MEDIA {
+            let y = 111.0;
+            let enabled = match action {
+                Action::Previous => previous,
+                Action::Next => next,
+                _ => true,
+            };
+            let k = self.press(action);
+            if enabled {
+                self.circle(x, y, 21.0 * k, RAISED, self.glow(action));
             }
-            Action::PlayPause => {
-                self.polygon(&[(x - 5.0, y - 8.0), (x + 8.0, y), (x - 5.0, y + 8.0)], color);
-            }
-            Action::Previous => {
-                self.polygon(&[(x + 5.5, y - 6.0), (x + 5.5, y + 6.0), (x - 4.0, y)], color);
-                self.fill(x - 6.5, y - 6.0, 2.0, 12.0, 1.0, color);
-            }
-            _ => {
-                self.polygon(&[(x - 5.5, y - 6.0), (x + 4.0, y), (x - 5.5, y + 6.0)], color);
-                self.fill(x + 4.5, y - 6.0, 2.0, 12.0, 1.0, color);
+            let color = if enabled { WHITE } else { DIM };
+            match action {
+                Action::PlayPause if playing => {
+                    for side in [-5.6, 5.6] {
+                        self.fill(
+                            x + (side - 2.8) * k,
+                            y - 10.5 * k,
+                            5.6 * k,
+                            21.0 * k,
+                            1.8 * k,
+                            color,
+                        );
+                    }
+                }
+                Action::PlayPause => {
+                    let points = [(-6.4, -9.2), (9.6, 0.0), (-6.4, 9.2)];
+                    self.polygon(&points.map(|p| (x + p.0 * k, y + p.1 * k)), 1.6 * k, color);
+                }
+                _ => {
+                    let d = if action == Action::Next { 1.0 } else { -1.0 };
+                    for start in [-10.6, 0.6] {
+                        let mut points = [(start, -6.2), (start + 9.4, 0.0), (start, 6.2)];
+                        if d < 0.0 {
+                            points.swap(0, 2);
+                        }
+                        self.polygon(&points.map(|p| (x + p.0 * d * k, y + p.1 * k)), 1.2 * k, color);
+                    }
+                }
             }
         }
     }
 
-    fn empty(&mut self, title: &str, detail: &str) {
-        self.aligned(title, OPEN_W / 2.0, 18.0, 13.0, Weight::Bold, WHITE, 320.0, 0.5);
+    fn empty(&mut self, page: Page, title: &str, detail: &str, color: u32) {
+        self.circle(OPEN_W / 2.0, 24.0, 19.0, TILE, 1.0);
+        match page {
+            Page::Shelf => self.tray(OPEN_W / 2.0, 24.0, 1.15, color),
+            _ => self.clipboard_icon(OPEN_W / 2.0, 24.0, 1.15, color),
+        }
+        self.aligned(title, OPEN_W / 2.0, 57.0, 14.0, Weight::Bold, WHITE, 320.0, 0.5);
         self.aligned(
             detail,
             OPEN_W / 2.0,
-            37.0,
-            12.0,
+            77.0,
+            12.5,
             Weight::Regular,
             GREY,
             320.0,
@@ -562,30 +1040,39 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         );
     }
 
-    fn row(&mut self, i: usize, label: &str, pointed: bool, room: f32) {
+    fn row(&mut self, i: usize, label: &str, x: f32, glow: f32, room: f32) {
         let y = ROW_H * i as f32;
-        if pointed {
-            self.fill(8.0, y + 1.0, OPEN_W - 16.0, ROW_H - 2.0, 8.0, TILE);
-        }
-        self.text(label, 18.0, y + ROW_H / 2.0, 12.0, Weight::Regular, WHITE, room);
+        self.tint(10.0, y + 1.0, OPEN_W - 20.0, ROW_H - 2.0, 10.0, RAISED, glow);
+        self.text(label, x, y + ROW_H / 2.0, 13.0, Weight::Regular, WHITE, room);
     }
 
     /// Shows where the visible rows are in a longer list.
     fn scrollbar(&mut self, rows: usize, total: usize) {
         if total > rows {
-            let track = rows as f32 * ROW_H - 4.0;
+            let track = rows as f32 * ROW_H - 8.0;
             let h = track * rows as f32 / total as f32;
-            let y = 2.0 + track * self.state.first_row() as f32 / total as f32;
-            self.fill(OPEN_W - 6.0, y, 3.0, h, 1.5, DIM);
+            let y = 4.0 + track * self.state.first_row() as f32 / total as f32;
+            self.fill(OPEN_W - 7.0, y, 3.0, h, 1.5, DIM);
         }
     }
 
     fn shelf(&mut self, rows: usize) {
-        if self.state.dragging && rows == 0 {
-            return self.empty("Drop to keep it here", "The file itself stays where it is");
-        }
         if rows == 0 {
-            return self.empty("Drop files here", "Then drag them out wherever you need them");
+            return if self.state.dragging {
+                self.empty(
+                    Page::Shelf,
+                    "Drop to keep it here",
+                    "The file itself stays where it is",
+                    GREEN,
+                )
+            } else {
+                self.empty(
+                    Page::Shelf,
+                    "Drop files here",
+                    "Then drag them out wherever you need them",
+                    GREY,
+                )
+            };
         }
         for i in 0..rows {
             let Some(path) = self.state.file(i) else { break };
@@ -594,15 +1081,17 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(path);
-            let remove = self.pointed(Action::ShelfRemove(i));
-            let pointed = remove || self.pointed(Action::ShelfOpen(i));
-            self.row(i, name, pointed, 290.0);
-            if pointed {
-                self.cross(
-                    OPEN_W - 24.0,
-                    ROW_H * (i as f32 + 0.5),
-                    if remove { WHITE } else { GREY },
-                );
+            let remove = self.glow(Action::ShelfRemove(i));
+            let glow = remove.max(self.glow(Action::ShelfOpen(i)));
+            self.row(i, name, 44.0, glow, 262.0);
+            let y = ROW_H * (i as f32 + 0.5);
+            // A sheet of paper in the colour of its kind.
+            self.fill(21.0, y - 8.0, 13.0, 16.0, 3.0, file_color(name));
+            self.line((24.5, y + 0.5), (30.5, y + 0.5), 1.2, 0xb300_0000);
+            self.line((24.5, y + 3.8), (28.5, y + 3.8), 1.2, 0xb300_0000);
+            if glow > 0.0 {
+                let color = if remove > 0.0 { WHITE } else { GREY };
+                self.cross(OPEN_W - 28.0, y, 3.4, 1.6, color);
             }
         }
         self.scrollbar(rows, self.state.shelf.len());
@@ -610,7 +1099,12 @@ impl<R: Rasterize> Pen<'_, '_, R> {
 
     fn clipboard(&mut self, rows: usize) {
         if rows == 0 {
-            return self.empty("Nothing copied yet", "Text you copy will show up here");
+            return self.empty(
+                Page::Clipboard,
+                "Nothing copied yet",
+                "Text you copy shows up here",
+                GREY,
+            );
         }
         for i in 0..rows {
             let Some(clip) = self.state.clips.get(self.state.first_row() + i) else {
@@ -619,36 +1113,93 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             // Only the start is visible, so do not lay out a whole document.
             let start: String = clip.trim_start().chars().take(80).collect();
             let line = start.split_whitespace().collect::<Vec<_>>().join(" ");
-            self.row(i, &line, self.pointed(Action::ClipCopy(i)), 318.0);
+            self.row(i, &line, 22.0, self.glow(Action::ClipCopy(i)), 312.0);
         }
         self.scrollbar(rows, self.state.clips.len());
     }
 
-    fn focus(&mut self) {
+    fn focus(&mut self, adjust: bool) {
         let focus = &self.state.focus;
-        let (run, on_break) = (focus.run, focus.on_break);
-        let time = countdown(focus.left(self.frame.now), false);
-        let label = if on_break { "Break" } else { "Focus" };
-        self.text(&time, PAD + 2.0, 25.0, 26.0, Weight::Bold, WHITE, 100.0);
-        self.text(label, PAD + 2.0, 49.0, 12.0, Weight::Regular, GREY, 100.0);
-        if run == Run::Stopped && !on_break {
-            for (action, x) in [(Action::FocusShorter, 135.0), (Action::FocusLonger, 169.0)] {
-                let color = if self.pointed(action) { WHITE } else { GREY };
-                self.fill(x - 5.0, 32.25, 10.0, 1.5, 0.5, color);
-                if action == Action::FocusLonger {
-                    self.fill(x - 0.75, 28.0, 1.5, 10.0, 0.5, color);
+        let color = self.focus_color();
+        let (running, on_break) = (matches!(focus.run, Run::Running { .. }), focus.on_break);
+        let time = countdown(focus.left(self.frame.now));
+        self.aligned(
+            &time,
+            OPEN_W - PAD,
+            33.0,
+            34.0,
+            Weight::Regular,
+            color,
+            130.0,
+            1.0,
+        );
+        let scale = self.frame.scale;
+        let digits = self
+            .lines
+            .get(&time, 34.0 * scale, Weight::Regular, (130.0 * scale).floor())
+            .w as f32;
+        let beside = OPEN_W - PAD - digits / scale - 10.0;
+
+        let circle = |i: usize| PAD + 23.0 + 54.0 * i as f32;
+        let k = self.press(Action::FocusToggle);
+        let (x, y) = (circle(0), 33.0);
+        self.circle(
+            x,
+            y,
+            23.0 * k,
+            color,
+            0.24 + 0.12 * self.glow(Action::FocusToggle),
+        );
+        if running {
+            for side in [-4.0, 4.0] {
+                self.fill(
+                    x + (side - 2.1) * k,
+                    y - 8.0 * k,
+                    4.2 * k,
+                    16.0 * k,
+                    1.4 * k,
+                    color,
+                );
+            }
+        } else {
+            let points = [(-4.4, -6.6), (6.9, 0.0), (-4.4, 6.6)];
+            self.polygon(&points.map(|p| (x + p.0 * k, y + p.1 * k)), 1.3 * k, color);
+        }
+        let others: &[Action] = if adjust {
+            &[Action::FocusShorter, Action::FocusLonger]
+        } else {
+            &[Action::FocusReset]
+        };
+        for (i, action) in others.iter().enumerate() {
+            let (x, k) = (circle(i + 1), self.press(*action));
+            self.circle(x, y, 23.0 * k, RAISED, 1.0);
+            self.circle(x, y, 23.0 * k, WHITE, 0.1 * self.glow(*action));
+            match action {
+                Action::FocusReset => self.cross(x, y, 5.6 * k, 2.2, WHITE),
+                _ => {
+                    self.line((x - 6.5 * k, y), (x + 6.5 * k, y), 2.2, WHITE);
+                    if *action == Action::FocusLonger {
+                        self.line((x, y - 6.5 * k), (x, y + 6.5 * k), 2.2, WHITE);
+                    }
                 }
             }
         }
-        let start = match run {
-            Run::Running { .. } => "Pause",
-            Run::Paused { .. } => "Resume",
-            Run::Stopped => "Start",
-        };
-        self.button(start, 196.0, 19.0, 72.0, Action::FocusToggle, true);
-        if run != Run::Stopped || on_break {
-            self.button("Reset", 274.0, 19.0, 72.0, Action::FocusReset, false);
+        if !adjust {
+            let label = if on_break { "Break" } else { "Focus" };
+            self.aligned(label, beside, 38.0, 13.0, Weight::Bold, color, 60.0, 1.0);
         }
+    }
+}
+
+fn file_color(name: &str) -> u32 {
+    let kind = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+    match kind.as_str() {
+        "pdf" => RED,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "heic" => BLUE,
+        "mp4" | "mov" | "mkv" | "mp3" | "wav" | "m4a" => 0xffbf_5af2,
+        "xls" | "xlsx" | "csv" => GREEN,
+        "zip" | "rar" | "7z" | "exe" | "msi" => ORANGE,
+        _ => 0xffc7_c7cc,
     }
 }
 
@@ -670,50 +1221,106 @@ mod tests {
     }
 
     fn open(alert: bool, page: Page, rows: usize) -> Shape {
+        let home = page == Page::Home;
+        let body = Body {
+            page,
+            rows,
+            meeting: home,
+            track: home,
+            adjust: page == Page::Focus,
+        };
         Shape::Open {
             alert,
-            body: Some(Body {
-                page,
-                rows,
-                meeting: page == Page::Home,
-            }),
+            body: Some(body),
+        }
+    }
+
+    fn frame(shape: Shape) -> Frame {
+        Frame {
+            shape,
+            size: size(shape),
+            scale: 1.5,
+            now: 0,
+            pointer: None,
+            glow: 0.0,
+            pressed: None,
+            sink: 0.0,
+            tab: 0.0,
+            travel: 1.0,
+            lively: true,
         }
     }
 
     #[test]
-    fn every_shape_stays_in_its_outline() {
+    fn every_shape_fits_its_margins() {
         let mut state = State::default();
         state.add_files(vec!["C:\\a\\file.txt".into()]);
         state.add_clip("hello".into());
         for shape in [
             Shape::Rest,
-            Shape::MusicChip,
-            Shape::AlertChip,
+            Shape::MusicChip { title: true },
+            Shape::AlertChip { claude: true },
             Shape::MeetingChip,
             Shape::FocusChip,
+            Shape::Notice,
             open(true, Page::Home, 0),
             open(true, Page::Clipboard, 5),
             open(false, Page::Shelf, 1),
             open(false, Page::Focus, 0),
         ] {
-            let full = size(shape);
-            let (w, h) = (600, 420);
+            let (full, room) = (size(shape), margin(shape));
+            // One pixel of slack around what the platform would allocate.
+            let w = ((full.0 + room.0 * 2.0) * 1.5).ceil() as usize + 2;
+            let h = ((full.1 + room.1) * 1.5).ceil() as usize + 1;
             let mut px = vec![0; w * h];
             let mut canvas = Canvas { w, h, px: &mut px };
-            let frame = Frame {
-                shape,
-                size: full,
-                fade: 1.0,
-                scale: 1.5,
-                pointer: None,
-                now: 0,
-            };
-            let r = draw(&state, &frame, &mut Lines::new(Blocks), &mut canvas);
-            for (i, p) in px.iter().enumerate() {
-                let inside = r.contains((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
-                assert!(inside || *p >> 24 < 130, "{shape:?} drew outside at {i}");
+            draw(&state, &frame(shape), None, &mut Lines::new(Blocks), &mut canvas);
+            for y in 0..h {
+                assert!(
+                    px[y * w] >> 24 < 12 && px[y * w + w - 1] >> 24 < 12,
+                    "{shape:?} is cut at a side"
+                );
             }
+            assert!(
+                px[(h - 1) * w..].iter().all(|p| p >> 24 < 12),
+                "{shape:?} is cut below"
+            );
             assert_eq!(px[w / 2] >> 24, 255);
+        }
+    }
+
+    #[test]
+    fn a_transition_ends_exactly_at_the_new_shape() {
+        let state = State::default();
+        let shape = open(false, Page::Focus, 0);
+        let render = |transition: Option<&mut Transition>| {
+            let (w, h) = (620, 260);
+            let mut px = vec![0; w * h];
+            let mut canvas = Canvas { w, h, px: &mut px };
+            draw(
+                &state,
+                &frame(shape),
+                transition,
+                &mut Lines::new(Blocks),
+                &mut canvas,
+            );
+            px
+        };
+        for melt in [true, false] {
+            let old = Image {
+                w: 200,
+                h: 40,
+                px: vec![0xffff_ffff; 8000],
+            };
+            let mut t = Transition {
+                melt,
+                progress: 1.0,
+                ..Transition::new(old, Shape::Rest, shape, None, 1.5)
+            };
+            let (a, b) = (render(None), render(Some(&mut t)));
+            let near =
+                |a: &u32, b: &u32| (0..4).all(|i| (a >> (i * 8) & 255).abs_diff(b >> (i * 8) & 255) <= 1);
+            assert!(a.iter().zip(&b).all(|(a, b)| near(a, b)));
         }
     }
 
@@ -738,8 +1345,8 @@ mod tests {
         };
         assert_eq!(hit(336.0, 34.0), Some(Action::DismissAlert));
         assert_eq!(hit(100.0, 34.0), Some(Action::OpenAlert));
-        assert_eq!(hit(60.0, ALERT_H + 20.0), Some(Action::Show(Page::Shelf)));
-        assert_eq!(hit(336.0, ALERT_H + TABS_H + 40.0), Some(Action::ShelfRemove(1)));
+        assert_eq!(hit(70.0, ALERT_H + 20.0), Some(Action::Show(Page::Shelf)));
+        assert_eq!(hit(330.0, ALERT_H + TABS_H + 40.0), Some(Action::ShelfRemove(1)));
         assert_eq!(hit(100.0, ALERT_H + TABS_H + 40.0), Some(Action::ShelfOpen(1)));
     }
 }

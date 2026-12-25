@@ -23,6 +23,7 @@ features = [
     "Web_Http_Filters",
     "Web_Http_Headers",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Security_Cryptography",

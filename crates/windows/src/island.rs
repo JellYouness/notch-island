@@ -6,13 +6,16 @@ use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::{claude, clipboard, drag};
+use island_core::canvas::Image;
 use island_core::claude::Event;
+use island_core::motion::{Feel, Spring};
 use island_core::state::{Action, Effect, Page, Shape, State};
-use island_core::view::{Frame, Lines, draw, size, targets};
+use island_core::view::{ArtSpot, Frame, Lines, Transition, draw, has_wave, margin, size, targets};
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, COPYDATASTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,7 +28,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
 pub const CLASS: PCWSTR = w!("NotchIslandWindow");
 const TITLE: PCWSTR = w!("Notch Island");
@@ -38,7 +41,31 @@ const TIMER_CHANGE: usize = 3;
 const TIMER_CALENDAR: usize = 4;
 const TIMER_CLIPBOARD: usize = 5;
 
-const ANIMATION_SECONDS: f32 = 0.22;
+const TIMER_WAVE: usize = 6;
+
+/// Opening has a little life in it. Closing just gets out of the way.
+const OPENING: Feel = Feel {
+    response: 0.42,
+    damping: 0.8,
+};
+const CLOSING: Feel = Feel {
+    response: 0.34,
+    damping: 1.0,
+};
+/// For what follows the pointer: highlights, presses and the tab marker.
+const TOUCH: Feel = Feel {
+    response: 0.22,
+    damping: 1.0,
+};
+const SLIDE: Feel = Feel {
+    response: 0.32,
+    damping: 0.86,
+};
+const CROSS_SECONDS: f32 = 0.42;
+/// The wave needs far fewer frames than a movement does.
+const WAVE_MS: u32 = 42;
+/// Drives animation while a menu or drag runs its own message loop.
+const FALLBACK_MS: u32 = 15;
 /// Passing over the island on the way to a window's title bar must not open it.
 const HOVER_DELAY_MS: u32 = 130;
 const HOVER_CHECK_MS: u32 = 120;
@@ -50,9 +77,68 @@ const MENU_CALENDAR_OFF: usize = 3;
 const MENU_CLEAR: usize = 4;
 const MENU_QUIT: usize = 5;
 
-struct Animation {
-    from: (f32, f32),
-    started: Instant,
+/// Everything that moves. Values are logical units, or 0 to 1.
+struct Motion {
+    width: Spring,
+    height: Spring,
+    /// The cover's way from one shape to the next.
+    travel: Spring,
+    tab: Spring,
+    glow: Spring,
+    sink: Spring,
+    feel: Feel,
+    transition: Option<Transition>,
+    /// Room for the largest size on the way, so the bitmap is made only once.
+    room: (f32, f32, f32),
+    last: Instant,
+}
+
+impl Motion {
+    fn moving(&self) -> bool {
+        let still = self.width.settled(0.05)
+            && self.height.settled(0.05)
+            && self.travel.settled(0.002)
+            && self.tab.settled(0.005)
+            && self.glow.settled(0.01)
+            && self.sink.settled(0.01);
+        !still || self.transition.is_some()
+    }
+
+    /// Moves on to the present.
+    fn step(&mut self) {
+        // After a pause, continue rather than jump.
+        let dt = self.last.elapsed().as_secs_f32().min(0.034);
+        self.last = Instant::now();
+        for spring in [&mut self.width, &mut self.height, &mut self.travel] {
+            spring.step(self.feel, dt);
+        }
+        self.tab.step(SLIDE, dt);
+        self.glow.step(TOUCH, dt);
+        self.sink.step(TOUCH, dt);
+        if let Some(t) = &mut self.transition {
+            t.progress += dt / CROSS_SECONDS;
+            if t.progress >= 1.0 && self.travel.settled(0.002) {
+                self.transition = None;
+            }
+        }
+        if !self.moving() {
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        self.transition = None;
+        for spring in [
+            &mut self.width,
+            &mut self.height,
+            &mut self.travel,
+            &mut self.tab,
+            &mut self.glow,
+            &mut self.sink,
+        ] {
+            spring.finish();
+        }
+    }
 }
 
 struct Island {
@@ -63,13 +149,19 @@ struct Island {
     lines: Lines<Gdi>,
     surface: Option<Surface>,
     shape: Shape,
-    animation: Option<Animation>,
-    /// The size on screen now, in logical units.
-    size: (f32, f32),
+    motion: Motion,
+    /// The person has not turned animation off in Windows.
+    animate: bool,
+    /// Frames are being drawn one after the other.
+    running: bool,
+    /// Where the cover was drawn last.
+    art: Option<ArtSpot>,
     scale: f32,
     pointer: Option<Action>,
     /// What the left button went down on, and where.
     pressed: Option<(Action, POINT)>,
+    /// The part that is drawn sinking in or coming back up.
+    sinking: Option<Action>,
     hover_pending: bool,
     /// A menu, message or drag of our own is open, so the pointer may wander.
     busy: bool,
@@ -154,11 +246,25 @@ fn start() -> Result<()> {
             lines: Lines::new(Gdi),
             surface: None,
             shape: Shape::Rest,
-            animation: None,
-            size: size(Shape::Rest),
+            motion: Motion {
+                width: Spring::at(size(Shape::Rest).0),
+                height: Spring::at(size(Shape::Rest).1),
+                travel: Spring::at(1.0),
+                tab: Spring::at(0.0),
+                glow: Spring::at(0.0),
+                sink: Spring::at(0.0),
+                feel: CLOSING,
+                transition: None,
+                room: (0.0, 0.0, 0.0),
+                last: Instant::now(),
+            },
+            animate: animations_on(),
+            running: false,
+            art: None,
             scale: GetDpiForWindow(hwnd) as f32 / 96.0,
             pointer: None,
             pressed: None,
+            sinking: None,
             hover_pending: false,
             busy: false,
             fullscreen: false,
@@ -181,8 +287,25 @@ fn start() -> Result<()> {
         }
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            DispatchMessageW(&msg);
+        loop {
+            // Input first, then one frame, in step with the screen.
+            if with(|i| i.running) == Some(true) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return Ok(());
+                    }
+                    DispatchMessageW(&msg);
+                }
+                // Returns when the screen has shown the previous frame.
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                with(Island::next_frame);
+            } else if GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            } else {
+                break;
+            }
         }
     }
     Ok(())
@@ -199,6 +322,16 @@ fn app_bar(hwnd: HWND, add: bool) {
     };
     // SAFETY: `data` is a valid local.
     unsafe { SHAppBarMessage(if add { ABM_NEW } else { ABM_REMOVE }, &mut data) };
+}
+
+fn animations_on() -> bool {
+    let mut on = BOOL(1);
+    let out = Some((&raw mut on).cast());
+    // SAFETY: fills in a local of the size this setting has.
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, out, Default::default());
+    }
+    on.as_bool()
 }
 
 fn message(hwnd: Option<HWND>, text: &str) {
@@ -273,62 +406,150 @@ impl Island {
         self.state.tick(now);
         let shape = self.state.shape(now);
         if shape != self.shape {
-            self.shape = shape;
-            self.animation = Some(Animation {
-                from: self.size,
-                started: Instant::now(),
-            });
-            self.timer(TIMER_ANIMATE, 10);
-            // The text of the old shape is not needed again soon.
-            self.lines.clear();
-            self.pointer = self.pointer_position().and_then(|p| self.action_at(p));
+            self.change_shape(shape);
+            self.set_pointer(self.pointer_position().and_then(|p| self.action_at(p)));
+        }
+        let tab = [Page::Home, Page::Shelf, Page::Clipboard, Page::Focus];
+        self.motion.tab.target = tab.iter().position(|p| *p == self.state.page).unwrap_or(0) as f32;
+        if !matches!(shape, Shape::Open { body: Some(_), .. }) {
+            self.motion.tab.finish();
         }
         match self.state.next_change(now) {
             // Counting from the wall clock, so a minute late at most after sleep.
             Some(at) => self.timer(TIMER_CHANGE, (at - now).clamp(10, 60 * 60 * 1000) as u32),
             None => self.stop_timer(TIMER_CHANGE),
         }
-        self.paint(now);
+        let playing = self.state.track.as_ref().is_some_and(|t| t.playing);
+        if playing && self.animate && !self.fullscreen && has_wave(shape) {
+            self.timer(TIMER_WAVE, WAVE_MS);
+        } else {
+            self.stop_timer(TIMER_WAVE);
+        }
+        self.refresh();
     }
 
-    fn paint(&mut self, now: u64) {
-        let full = size(self.shape);
-        let mut fade = 1.0;
-        let mut room = full;
-        if let Some(a) = &self.animation {
-            let t = (a.started.elapsed().as_secs_f32() / ANIMATION_SECONDS).min(1.0);
-            let eased = 1.0 - (1.0 - t).powi(3);
-            let mix = |from: f32, to: f32| from + (to - from) * eased;
-            self.size = (mix(a.from.0, full.0), mix(a.from.1, full.1));
-            room = (full.0.max(a.from.0), full.1.max(a.from.1));
-            fade = t;
-            if t >= 1.0 {
-                self.animation = None;
-                self.size = full;
-                room = full;
-                self.stop_timer(TIMER_ANIMATE);
-            }
+    /// Starts moving toward a new shape from wherever the island is now.
+    fn change_shape(&mut self, shape: Shape) {
+        let (from, to) = (self.shape, size(shape));
+        let now = (self.motion.width.value, self.motion.height.value);
+        self.shape = shape;
+        // The text of the old shape is not needed again soon.
+        self.lines.clear();
+        let m = &mut self.motion;
+        // A new turn on the way may still have the old shadow to show.
+        let edge = if m.moving() { m.room.2 } else { 0.0 };
+        (m.width.target, m.height.target) = to;
+        m.feel = if to.1 > now.1 { OPENING } else { CLOSING };
+        let (a, b) = (margin(from), margin(shape));
+        // A little more for the overshoot.
+        let edge = edge.max(a.0).max(b.0).max(a.1).max(b.1);
+        m.room = (now.0.max(to.0) * 1.03, now.1.max(to.1) * 1.04, edge);
+        if let Some(surface) = self.surface.as_mut().filter(|_| self.animate) {
+            let canvas = surface.canvas();
+            // Without the see-through edge, which would look like a frame inside.
+            let px = canvas
+                .px
+                .iter()
+                .map(|p| if p >> 24 == 255 { *p } else { 0xff00_0000 })
+                .collect();
+            let old = Image {
+                w: canvas.w,
+                h: canvas.h,
+                px,
+            };
+            m.transition = Some(Transition::new(old, from, shape, self.art, self.scale));
+            m.travel = Spring::between(0.0, 1.0);
         }
+    }
 
+    fn set_pointer(&mut self, pointer: Option<Action>) {
+        if pointer == self.pointer {
+            return;
+        }
+        if pointer.is_some() {
+            // Each part lights up from dark. Rows follow the pointer at once.
+            let row = |a| {
+                matches!(
+                    a,
+                    Some(Action::ShelfOpen(_) | Action::ClipCopy(_) | Action::ShelfRemove(_))
+                )
+            };
+            let glow = if row(pointer) && row(self.pointer) {
+                1.0
+            } else {
+                0.0
+            };
+            self.motion.glow = Spring::between(glow, 1.0);
+        }
+        self.pointer = pointer;
+    }
+
+    /// Draws now if everything stands still, or keeps the frames coming.
+    fn refresh(&mut self) {
+        if !self.animate {
+            self.motion.finish();
+        }
+        if !self.motion.moving() {
+            return self.paint();
+        }
+        if !self.running {
+            self.running = true;
+            self.motion.last = Instant::now();
+            self.timer(TIMER_ANIMATE, FALLBACK_MS);
+            self.next_frame();
+        }
+    }
+
+    fn next_frame(&mut self) {
+        self.motion.step();
+        if !self.motion.moving() {
+            self.running = false;
+            self.stop_timer(TIMER_ANIMATE);
+        }
+        self.paint();
+    }
+
+    fn paint(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        let m = &mut self.motion;
+        let (side, below) = margin(self.shape);
+        let (w, h) = if m.moving() {
+            (m.room.0 + m.room.2 * 2.0, m.room.1 + m.room.2)
+        } else {
+            (m.width.value + side * 2.0, m.height.value + below)
+        };
         // The bitmap is only ever as large as the current shape needs.
         // SAFETY: plain call.
         let screen = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let mut w = (room.0 * self.scale).ceil() as i32;
+        let mut w = (w * self.scale).ceil() as i32;
         w += (w ^ screen) & 1; // An exact middle keeps the edges sharp.
-        let h = (room.1 * self.scale).ceil() as i32;
+        let h = (h * self.scale).ceil() as i32;
         if self.surface.as_ref().is_none_or(|s| (s.w, s.h) != (w, h)) {
             self.surface = Surface::new(w, h).ok();
         }
         let Some(surface) = &mut self.surface else { return };
         let frame = Frame {
             shape: self.shape,
-            size: self.size,
-            fade,
+            size: (m.width.value.max(1.0), m.height.value.max(1.0)),
             scale: self.scale,
+            now: now(),
             pointer: self.pointer,
-            now,
+            glow: m.glow.value,
+            pressed: self.sinking,
+            sink: m.sink.value,
+            tab: m.tab.value,
+            travel: m.travel.value,
+            lively: self.animate,
         };
-        draw(&self.state, &frame, &mut self.lines, &mut surface.canvas());
+        self.art = draw(
+            &self.state,
+            &frame,
+            m.transition.as_mut(),
+            &mut self.lines,
+            &mut surface.canvas(),
+        );
         let _ = surface.present(self.hwnd, (screen - w) / 2);
     }
 
@@ -360,13 +581,23 @@ impl Island {
         }
         let action = self.action_at(self.to_logical(p));
         if action != self.pointer {
-            self.pointer = action;
-            self.paint(now());
+            self.set_pointer(action);
+            self.refresh();
         }
         None
     }
 
+    fn press(&mut self, p: POINT) {
+        self.pressed = self.action_at(self.to_logical(p)).map(|a| (a, p));
+        self.sinking = self.pressed.map(|p| p.0);
+        self.motion.sink = Spring::between(0.0, 1.0);
+        self.refresh();
+    }
+
     fn click(&mut self, p: POINT) -> Option<Later> {
+        // Even a quick tap goes all the way down before it springs back.
+        self.motion.sink = Spring::between(1.0, 0.0);
+        self.refresh();
         let (pressed, _) = self.pressed.take()?;
         if self.action_at(self.to_logical(p)) != Some(pressed) {
             return None;
@@ -400,7 +631,9 @@ impl Island {
 
     fn timer_fired(&mut self, id: usize) -> Option<Later> {
         match id {
-            TIMER_ANIMATE => self.paint(now()),
+            // The message loop does this better, unless another loop is running.
+            TIMER_ANIMATE if self.running && self.motion.last.elapsed().as_millis() > 25 => self.next_frame(),
+            TIMER_WAVE if !self.running => self.paint(),
             TIMER_CHANGE => self.update(),
             TIMER_CLIPBOARD => {
                 self.stop_timer(TIMER_CLIPBOARD);
@@ -455,8 +688,8 @@ impl Island {
     fn ui_event(&mut self, event: UiEvent) -> Option<Later> {
         let mut later = None;
         match event {
-            UiEvent::Track(track) => self.state.track = track,
-            UiEvent::Art(art) => self.state.art = art,
+            UiEvent::Track(track) => self.state.set_track(track, now()),
+            UiEvent::Art(art) => self.state.set_art(art),
             UiEvent::DeviceConnected { name, battery } => self.state.device_connected(&name, battery, now()),
             UiEvent::DeviceDisconnected { name } => self.state.device_disconnected(&name, now()),
             UiEvent::DeviceLow { name, battery } => self.state.device_low(&name, battery, now()),
@@ -515,6 +748,7 @@ impl Island {
 
     fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
+        self.update();
         // SAFETY: our own window.
         unsafe {
             let _ = ShowWindow(self.hwnd, if fullscreen { SW_HIDE } else { SW_SHOWNOACTIVATE });
@@ -724,7 +958,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONDOWN => {
             with(|i| {
                 let p = point(lp);
-                i.pressed = i.action_at(i.to_logical(p)).map(|a| (a, p));
+                i.press(p);
             });
             // SAFETY: our own window.
             unsafe { SetCapture(hwnd) };
@@ -765,6 +999,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_TIMECHANGE => {
             with(|i| {
                 i.state.utc_offset_minutes = utc_offset_minutes();
+                i.update();
+            });
+            None
+        }
+        WM_SETTINGCHANGE => {
+            with(|i| {
+                i.animate = animations_on();
                 i.update();
             });
             None

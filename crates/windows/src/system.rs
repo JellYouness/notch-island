@@ -80,6 +80,7 @@ pub enum Request {
     SessionChanged,
     TrackChanged,
     PlaybackChanged,
+    TimelineChanged,
     Appeared(Device),
     Vanished(HSTRING),
     /// The devices connected before we started have all been listed.
@@ -131,7 +132,7 @@ fn run(notify: &Notify, sender: &Sender<Request>, requests: &Receiver<Request>) 
                         music.report(notify, true);
                     }
                     Request::TrackChanged => music.report(notify, true),
-                    Request::PlaybackChanged => music.report(notify, false),
+                    Request::PlaybackChanged | Request::TimelineChanged => music.report(notify, false),
                     command => music.control(&command),
                 }
             }
@@ -146,7 +147,7 @@ struct Music {
     manager: Manager,
     sender: Sender<Request>,
     /// The session we listen to, with the tokens that stop listening.
-    session: Option<(Session, i64, i64)>,
+    session: Option<(Session, [i64; 3])>,
 }
 
 impl Music {
@@ -166,14 +167,15 @@ impl Music {
 
     /// Listens to whichever player Windows considers current.
     fn follow_current(&mut self) {
-        if let Some((old, track, playback)) = self.session.take() {
+        if let Some((old, [track, playback, timeline])) = self.session.take() {
             let _ = old.RemoveMediaPropertiesChanged(track);
             let _ = old.RemovePlaybackInfoChanged(playback);
+            let _ = old.RemoveTimelinePropertiesChanged(timeline);
         }
         let Ok(session) = self.manager.GetCurrentSession() else {
             return;
         };
-        let (a, b) = (self.sender.clone(), self.sender.clone());
+        let (a, b, c) = (self.sender.clone(), self.sender.clone(), self.sender.clone());
         let track = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
             let _ = a.send(Request::TrackChanged);
             Ok(())
@@ -182,7 +184,14 @@ impl Music {
             let _ = b.send(Request::PlaybackChanged);
             Ok(())
         }));
-        self.session = Some((session, track.unwrap_or_default(), playback.unwrap_or_default()));
+        let timeline = session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = c.send(Request::TimelineChanged);
+            Ok(())
+        }));
+        self.session = Some((
+            session,
+            [track, playback, timeline].map(Result::unwrap_or_default),
+        ));
     }
 
     fn report(&self, notify: &Notify, with_art: bool) {
@@ -199,7 +208,7 @@ impl Music {
     }
 
     fn control(&self, request: &Request) {
-        let Some((session, ..)) = &self.session else {
+        let Some((session, _)) = &self.session else {
             return;
         };
         // The player reports back through its events.
@@ -217,6 +226,7 @@ fn read_track(
     let properties = session.TryGetMediaPropertiesAsync()?.join()?;
     let playback = session.GetPlaybackInfo()?;
     let controls = playback.Controls()?;
+    let (duration, position, as_of) = read_timeline(session).unwrap_or_default();
     let track = Track {
         title: properties.Title()?.to_string_lossy(),
         artist: properties.Artist()?.to_string_lossy(),
@@ -224,8 +234,32 @@ fn read_track(
             == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
         can_previous: controls.IsPreviousEnabled()?,
         can_next: controls.IsNextEnabled()?,
+        duration,
+        position,
+        as_of,
     };
     Ok((track, properties))
+}
+
+/// Length, position and when that position was right, all in milliseconds.
+fn read_timeline(session: &Session) -> Result<(u64, u64, u64)> {
+    /// From 1601, where Windows starts counting, to 1970.
+    const EPOCH: i64 = 11_644_473_600_000;
+    let t = session.GetTimelineProperties()?;
+    let ms = |ticks: i64| (ticks / 10_000).max(0) as u64;
+    let start = t.StartTime()?.duration;
+    let as_of = t.LastUpdatedTime()?.universal_time / 10_000 - EPOCH;
+    // Some players never fill this in. Then the position is as good as new.
+    let as_of = if as_of > 0 {
+        as_of as u64
+    } else {
+        crate::calendar::now()
+    };
+    Ok((
+        ms(t.EndTime()?.duration - start),
+        ms(t.Position()?.duration - start),
+        as_of,
+    ))
 }
 
 /// Decodes the cover straight to the small size we keep.

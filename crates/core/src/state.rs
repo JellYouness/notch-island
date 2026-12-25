@@ -9,6 +9,9 @@ const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 /// How long a new alert stays open before it shrinks to a reminder.
 const OPEN_FOR: u64 = 8 * SECOND;
+/// The same for a session whose window is already in front. Several sessions can
+/// share one window, so it still opens.
+const GLANCE_FOR: u64 = 3 * SECOND;
 /// How long before a meeting the island opens.
 const REMIND_BEFORE: u64 = 5 * MINUTE;
 /// How long before a meeting the closed island mentions it.
@@ -16,6 +19,8 @@ const MENTION_BEFORE: u64 = 15 * MINUTE;
 /// How long the "join" reminders stay useful after a meeting has started.
 const JOIN_AFTER: u64 = 2 * MINUTE;
 const BREAK_MINUTES: u64 = 5;
+/// How long a new song's title stays beside its cover.
+const TITLE_FOR: u64 = 4 * SECOND;
 
 /// Clipboard history limits. Together they bound the memory it can take.
 const CLIP_COUNT: usize = 20;
@@ -33,6 +38,22 @@ pub struct Track {
     pub playing: bool,
     pub can_previous: bool,
     pub can_next: bool,
+    /// Length in milliseconds, or 0 when the player does not say.
+    pub duration: u64,
+    /// Where the song was at `as_of`.
+    pub position: u64,
+    pub as_of: u64,
+}
+
+impl Track {
+    pub fn position_at(&self, now: u64) -> u64 {
+        let moved = if self.playing {
+            now.saturating_sub(self.as_of)
+        } else {
+            0
+        };
+        (self.position + moved).min(self.duration)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,6 +151,10 @@ pub struct Body {
     /// List rows shown, or 0 when the page has no list or an empty one.
     pub rows: usize,
     pub meeting: bool,
+    /// Something is playing or paused.
+    pub track: bool,
+    /// The focus timer's length can be changed.
+    pub adjust: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -137,10 +162,17 @@ pub enum Shape {
     /// A thin handle on the edge of the screen.
     #[default]
     Rest,
-    MusicChip,
-    AlertChip,
+    /// The cover and a moving wave, with the title for a moment after it changes.
+    MusicChip {
+        title: bool,
+    },
+    AlertChip {
+        claude: bool,
+    },
     MeetingChip,
     FocusChip,
+    /// Small news on one line, such as "Charging 54%".
+    Notice,
     Open {
         alert: bool,
         body: Option<Body>,
@@ -171,7 +203,7 @@ impl Default for Focus {
 }
 
 impl Focus {
-    fn length(&self) -> u64 {
+    pub fn length(&self) -> u64 {
         MINUTE
             * if self.on_break {
                 BREAK_MINUTES
@@ -186,6 +218,10 @@ impl Focus {
             Run::Running { ends } => ends.saturating_sub(now),
             Run::Paused { left } => left,
         }
+    }
+
+    fn adjustable(&self) -> bool {
+        self.run == Run::Stopped && !self.on_break
     }
 
     fn toggle(&mut self, now: u64) {
@@ -204,6 +240,8 @@ impl Focus {
 pub struct State {
     pub track: Option<Track>,
     pub art: Option<Image>,
+    /// The cover's colour.
+    pub accent: Option<u32>,
     pub alerts: Vec<Alert>,
     pub page: Page,
     /// The pointer is on the island.
@@ -222,6 +260,7 @@ pub struct State {
     announced: Vec<(u64, String)>,
     scroll: usize,
     open_until: u64,
+    title_until: u64,
 }
 
 impl State {
@@ -263,14 +302,20 @@ impl State {
                 page: self.page,
                 rows,
                 meeting,
+                track: self.track.is_some(),
+                adjust: self.focus.adjustable(),
             });
             return Shape::Open { alert, body };
         }
-        if alert && now < self.open_until {
-            return Shape::Open { alert, body: None };
-        }
-        if alert {
-            return Shape::AlertChip;
+        if let Some(top) = self.alert() {
+            let brief = matches!(top.source, Source::Power | Source::Device(_));
+            return match now < self.open_until {
+                _ if brief => Shape::Notice,
+                true => Shape::Open { alert, body: None },
+                false => Shape::AlertChip {
+                    claude: top.session().is_some(),
+                },
+            };
         }
         if matches!(self.focus.run, Run::Running { .. }) {
             return Shape::FocusChip;
@@ -280,9 +325,25 @@ impl State {
             return Shape::MeetingChip;
         }
         if self.track.as_ref().is_some_and(|t| t.playing) {
-            return Shape::MusicChip;
+            return Shape::MusicChip {
+                title: now < self.title_until,
+            };
         }
         Shape::Rest
+    }
+
+    pub fn set_track(&mut self, track: Option<Track>, now: u64) {
+        let name = |t: &Option<Track>| t.as_ref().filter(|t| t.playing).map(|t| t.title.clone());
+        let new = name(&track);
+        if new.is_some() && new != name(&self.track) {
+            self.title_until = now + TITLE_FOR;
+        }
+        self.track = track;
+    }
+
+    pub fn set_art(&mut self, art: Option<Image>) {
+        self.accent = art.as_ref().map(Image::accent);
+        self.art = art;
     }
 
     fn push(&mut self, alert: Alert, now: u64, open_for: u64) {
@@ -292,7 +353,7 @@ impl State {
     }
 
     /// Applies a Claude event. `in_view` means the person is already looking at
-    /// that session's window, so the alert starts small.
+    /// that session's window, so the alert is brief.
     pub fn claude(&mut self, event: Event, now: u64, in_view: bool) {
         let same = |a: &Alert| a.session().is_some_and(|e| e.session == event.session);
         let asks = |a: &Alert| {
@@ -347,7 +408,7 @@ impl State {
             expires,
             source: Source::Claude(event),
         };
-        self.push(alert, now, if in_view { 0 } else { OPEN_FOR });
+        self.push(alert, now, if in_view { GLANCE_FOR } else { OPEN_FOR });
     }
 
     fn notice(&mut self, source: Source, title: String, detail: &str, tone: Tone, now: u64, lasts: u64) {
@@ -370,15 +431,11 @@ impl State {
             return;
         };
         let crossed = |limit: u8| old > limit && percent <= limit;
-        let left = format!("{percent}% left");
+        let left = format!("{percent}%");
         if plugged != was_plugged {
             let title = if plugged { "Charging" } else { "On battery" };
-            let detail = if plugged {
-                format!("{percent}% charged")
-            } else {
-                left
-            };
-            self.notice(Source::Power, title.into(), &detail, Tone::Info, now, 4 * SECOND);
+            let tone = if plugged { Tone::Good } else { Tone::Info };
+            self.notice(Source::Power, title.into(), &left, tone, now, 4 * SECOND);
         } else if !plugged && (crossed(20) || crossed(10)) {
             self.notice(
                 Source::Power,
@@ -392,7 +449,7 @@ impl State {
     }
 
     pub fn device_connected(&mut self, name: &str, battery: Option<u8>, now: u64) {
-        let detail = battery.map_or("Connected".into(), |b| format!("Connected · {b}% battery"));
+        let detail = battery.map_or("Connected".into(), |b| format!("{b}%"));
         self.notice(
             Source::Device(name.into()),
             name.into(),
@@ -415,7 +472,7 @@ impl State {
     }
 
     pub fn device_low(&mut self, name: &str, battery: u8, now: u64) {
-        let detail = format!("Battery low · {battery}% left");
+        let detail = format!("{battery}% left");
         self.notice(
             Source::Device(name.into()),
             name.into(),
@@ -525,8 +582,7 @@ impl State {
                 };
             }
             // The length can only be set while its buttons are on show.
-            Action::FocusShorter | Action::FocusLonger
-                if self.focus.run != Run::Stopped || self.focus.on_break => {}
+            Action::FocusShorter | Action::FocusLonger if !self.focus.adjustable() => {}
             Action::FocusShorter => self.focus.minutes = self.focus.minutes.saturating_sub(5).max(5),
             Action::FocusLonger => self.focus.minutes = (self.focus.minutes + 5).min(120),
         }
@@ -584,12 +640,24 @@ impl State {
             }
         );
         if let Run::Running { ends } = self.focus.run {
-            let left = ends.saturating_sub(now);
-            // Count down by the second only where seconds are shown.
-            let seconds = focus_page || (shape == Shape::FocusChip && left <= MINUTE);
-            let unit = if seconds { SECOND } else { MINUTE };
             times.push(ends);
-            times.push(ends.saturating_sub((left.max(1) - 1) / unit * unit));
+            if focus_page || shape == Shape::FocusChip {
+                let left = ends.saturating_sub(now);
+                times.push(ends - (left.max(1) - 1) / SECOND * SECOND);
+            }
+        }
+        if let Some(track) = self.track.as_ref().filter(|t| t.playing) {
+            times.push(self.title_until);
+            let shown = matches!(
+                shape,
+                Shape::Open {
+                    body: Some(Body { page: Page::Home, .. }),
+                    ..
+                }
+            );
+            if shown && track.duration > 0 {
+                times.push(now + SECOND - track.position_at(now) % SECOND);
+            }
         }
         for m in &self.meetings {
             let marks = [MENTION_BEFORE, REMIND_BEFORE, 0].map(|before| m.start.saturating_sub(before));
@@ -631,13 +699,19 @@ fn starts_in(start: u64, now: u64) -> String {
     }
 }
 
-/// "24:59", or whole minutes for the closed island.
-pub fn countdown(left: u64, short: bool) -> String {
-    let seconds = left.div_ceil(SECOND);
-    if short && left > MINUTE {
-        return format!("{} min", left.div_ceil(MINUTE));
+/// "24:59", rounded up, so that a timer ends when it reads zero.
+pub fn countdown(left: u64) -> String {
+    clock(left.div_ceil(SECOND))
+}
+
+/// "3:07" or "1:02:03"
+pub fn clock(seconds: u64) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
     }
-    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 #[cfg(test)]
@@ -679,13 +753,13 @@ mod tests {
         s.claude(event("a", permission(1)), 0, false);
         assert_eq!(s.shape(10), ALERT_ONLY);
         assert_eq!(s.next_change(10), Some(OPEN_FOR));
-        assert_eq!(s.shape(OPEN_FOR), Shape::AlertChip);
+        assert_eq!(s.shape(OPEN_FOR), Shape::AlertChip { claude: true });
         assert_eq!(s.next_change(OPEN_FOR), None, "a waiting alert costs nothing");
 
         s.claude(event("a", Kind::Waiting), 9_000, false);
         assert_eq!(
             s.shape(9_001),
-            Shape::AlertChip,
+            Shape::AlertChip { claude: true },
             "the later reminder does not reopen it"
         );
         s.claude(event("a", ran(2)), 9_000, false);
@@ -708,10 +782,11 @@ mod tests {
     }
 
     #[test]
-    fn an_alert_for_the_window_in_front_starts_small() {
+    fn an_alert_for_the_window_in_front_is_brief() {
         let mut s = State::default();
         s.claude(event("a", permission(1)), 50, true);
-        assert_eq!(s.shape(51), Shape::AlertChip);
+        assert_eq!(s.shape(51), ALERT_ONLY);
+        assert_eq!(s.shape(50 + GLANCE_FOR), Shape::AlertChip { claude: true });
     }
 
     #[test]
@@ -771,7 +846,7 @@ mod tests {
         s.act(Action::FocusShorter, 0);
         s.act(Action::FocusToggle, 0);
         assert_eq!(s.shape(1), Shape::FocusChip);
-        assert_eq!(s.next_change(0), Some(MINUTE), "the chip changes once a minute");
+        assert_eq!(s.next_change(0), Some(SECOND));
         s.act(Action::FocusToggle, MINUTE);
         assert_eq!(s.focus.run, Run::Paused { left: 19 * MINUTE });
         s.act(Action::FocusToggle, 5 * MINUTE);
@@ -787,8 +862,7 @@ mod tests {
         assert_eq!(s.alert().unwrap().title, "Focus time is up");
         s.act(Action::OpenAlert, 24 * MINUTE);
         assert_eq!(s.focus.run, Run::Running { ends: 29 * MINUTE });
-        assert_eq!(countdown(MINUTE + 1, true), "2 min");
-        assert_eq!(countdown(61 * SECOND, false), "1:01");
+        assert_eq!(countdown(61 * SECOND), "1:01");
     }
 
     #[test]
@@ -825,16 +899,43 @@ mod tests {
     }
 
     #[test]
-    fn music_shows_only_while_playing() {
-        let mut s = State {
-            track: Some(Track {
-                playing: true,
+    fn music_shows_its_title_briefly_and_only_while_playing() {
+        let song = |playing| {
+            let title = "a".into();
+            Some(Track {
+                title,
+                playing,
+                duration: 60_000,
+                position: 10_000,
+                as_of: 0,
                 ..Default::default()
-            }),
-            ..Default::default()
+            })
         };
-        assert_eq!(s.shape(0), Shape::MusicChip);
-        s.track.as_mut().unwrap().playing = false;
-        assert_eq!(s.shape(0), Shape::Rest);
+        let mut s = State::default();
+        s.set_track(song(true), 0);
+        assert_eq!(s.shape(1), Shape::MusicChip { title: true });
+        assert_eq!(s.next_change(1), Some(TITLE_FOR));
+        s.set_track(song(true), 5_000);
+        assert_eq!(
+            s.shape(5_000),
+            Shape::MusicChip { title: false },
+            "the same song is not news"
+        );
+        assert_eq!(s.track.as_ref().unwrap().position_at(5_000), 15_000);
+        assert_eq!(s.track.as_ref().unwrap().position_at(90_000), 60_000);
+        s.set_track(song(false), 6_000);
+        assert_eq!(s.shape(6_000), Shape::Rest);
+        assert_eq!(s.track.as_ref().unwrap().position_at(9_000), 10_000);
+    }
+
+    #[test]
+    fn small_news_takes_one_line() {
+        let mut s = State::default();
+        s.device_connected("Buds", Some(60), 0);
+        assert_eq!(s.shape(1), Shape::Notice);
+        assert_eq!(s.alert().unwrap().detail, "60%");
+        s.tick(4_000);
+        assert_eq!(s.shape(4_000), Shape::Rest);
+        assert_eq!(clock(3_723), "1:02:03");
     }
 }

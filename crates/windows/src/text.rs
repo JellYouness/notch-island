@@ -4,15 +4,61 @@
 
 use island_core::canvas::Mask;
 use island_core::view::{Rasterize, Weight};
+use std::sync::OnceLock;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 const OVERSAMPLE: usize = 4;
 /// Nothing on the island has room for more characters than this.
 const MAX_CHARS: usize = 200;
 
 pub struct Gdi;
+
+/// Windows 11's own interface font, or the older one where it is missing. The
+/// small and large cuts have different spacing.
+fn family(px: f32) -> PCWSTR {
+    static NEW: OnceLock<bool> = OnceLock::new();
+    // SAFETY: the font and device context are freed again.
+    let new = *NEW.get_or_init(|| unsafe {
+        let dc = CreateCompatibleDC(None);
+        let font = make_font(20, FW_NORMAL.0, w!("Segoe UI Variable Text"));
+        let old = SelectObject(dc, font.into());
+        let mut name = [0; 64];
+        let length = GetTextFaceW(dc, Some(&mut name)).max(0) as usize;
+        SelectObject(dc, old);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        String::from_utf16_lossy(&name[..length.min(64)]).contains("Variable")
+    });
+    match new {
+        true if px >= 28.0 => w!("Segoe UI Variable Display"),
+        true => w!("Segoe UI Variable Text"),
+        false => w!("Segoe UI"),
+    }
+}
+
+unsafe fn make_font(height: i32, weight: u32, family: PCWSTR) -> HFONT {
+    // SAFETY: plain call. The caller frees the font.
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_TT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            family,
+        )
+    }
+}
 
 impl Rasterize for Gdi {
     fn line(&mut self, text: &str, px: f32, weight: Weight, max_width: f32) -> Mask {
@@ -36,22 +82,7 @@ impl Rasterize for Gdi {
         // read only while the bitmap that owns them exists.
         unsafe {
             let dc = CreateCompatibleDC(None);
-            let font = CreateFontW(
-                -(px * over as f32).round() as i32,
-                0,
-                0,
-                0,
-                weight.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
+            let font = make_font((px * over as f32).round() as i32, weight.0, family(px));
             let old_font = SelectObject(dc, font.into());
             let mut r = RECT::default();
             let flags = DT_SINGLELINE | DT_NOPREFIX;
