@@ -1,0 +1,12 @@
+[package]
+name = "island-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# preserve_order keeps the user's Claude settings file in its original order.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+fontdue = "0.9"

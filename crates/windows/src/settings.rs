@@ -1,0 +1,91 @@
+//! What survives a restart: the paths on the shelf and the calendar link.
+//! The link gives read access to the calendar, so it is stored encrypted for
+//! this Windows account. Clipboard history is never written to disk.
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData};
+use windows::core::PCWSTR;
+
+#[derive(Default)]
+pub struct Settings {
+    pub shelf: Vec<String>,
+    pub calendar: Option<String>,
+}
+
+fn path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("NotchIsland")
+            .join("settings.json"),
+    )
+}
+
+/// Replaces a file in one step, so a crash cannot leave half of it behind.
+pub fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
+    // Follow links, so that a settings file kept elsewhere is not replaced by a copy.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut name = path.clone().into_os_string();
+    name.push(".new");
+    std::fs::write(&name, text)?;
+    std::fs::rename(&name, &path)
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let text = path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let shelf = v["shelf"].as_array().into_iter().flatten();
+        Self {
+            shelf: shelf.filter_map(|p| p.as_str().map(String::from)).collect(),
+            calendar: v["calendar"].as_str().and_then(decrypt),
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = path().ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
+        let calendar = self.calendar.as_deref().and_then(encrypt);
+        let v = json!({"shelf": self.shelf, "calendar": calendar});
+        write_file(&path, &format!("{v:#}\n"))
+    }
+}
+
+/// Copies out and frees what the encryption functions return.
+fn take(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+    // SAFETY: Windows allocated `cbData` bytes at `pbData` for us to free.
+    unsafe {
+        let bytes = std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec();
+        LocalFree(Some(HLOCAL(blob.pbData.cast())));
+        bytes
+    }
+}
+
+fn encrypt(text: &str) -> Option<String> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: text.len() as u32,
+        pbData: text.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: the input is only read, and outlives the call.
+    unsafe { CryptProtectData(&input, PCWSTR::null(), None, None, None, 0, &mut out).ok()? };
+    Some(take(out).iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn decrypt(hex: &str) -> Option<String> {
+    let byte = |i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+    let mut bytes = (0..hex.len()).step_by(2).map(byte).collect::<Option<Vec<u8>>>()?;
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_mut_ptr(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: as in `encrypt`.
+    unsafe { CryptUnprotectData(&input, None, None, None, None, 0, &mut out).ok()? };
+    String::from_utf8(take(out)).ok()
+}

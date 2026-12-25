@@ -1,0 +1,31 @@
+# Notch Island
+
+A small island at the top of the screen: now playing with controls, a file shelf, clipboard history,
+the next meeting, battery and Bluetooth alerts, a focus timer, and an alert when Claude Code needs you.
+Native Rust with no browser engine inside.
+
+## Use
+
+Start `notch-island.exe`. A thin handle appears at the top middle of the main screen.
+
+- **Point at it** to open it. The four icons are home, shelf, clipboard and focus timer.
+- **Shelf:** drop files on the handle, click one to open it, or drag it out. Files are never moved.
+- **Clipboard:** click a line to copy it again. History holds text only, lives in memory and is gone after
+  quitting. Copies that password managers mark as private are skipped.
+- **Meetings:** copy your calendar's private iCal link, right-click the island, then choose
+  "Use the calendar link I copied". The link is stored encrypted for your Windows account.
+- **Claude Code:** right-click the island, then "Connect Claude Code...". This adds hooks to Claude Code's
+  `settings.json` and keeps a copy of the original beside it. It covers sessions on this PC, not cloud sessions.
+  Connect again if you move the program.
+- **Quit:** right-click, then "Quit".
+
+The island hides while another window is full screen.
+
+## Build
+
+    cargo build --release --target x86_64-pc-windows-gnu   # from Linux, with mingw-w64
+    cargo build --release                                  # on Windows
+    cargo test -p island-core
+
+`crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
+`crates/windows` holds the window and system events. A Mac app would be a third crate on the same core.
