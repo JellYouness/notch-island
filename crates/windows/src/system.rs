@@ -1,0 +1,419 @@
+//! What Windows tells us about music and Bluetooth. One background thread waits
+//! for events, so nothing here polls while nothing happens.
+
+use island_core::calendar::Meeting;
+use island_core::canvas::Image;
+use island_core::state::Track;
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+use windows::Devices::Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice};
+use windows::Devices::Enumeration::{
+    DeviceInformation, DeviceInformationKind, DeviceInformationUpdate, DeviceWatcher,
+};
+use windows::Foundation::{IReference, TypedEventHandler};
+use windows::Media::Control::*;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
+use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::core::{GUID, HSTRING, IInspectable, Interface, Result, init_mta};
+use windows_collections::IIterable;
+
+/// Carries a boxed `UiEvent` in its LPARAM.
+pub const WM_UI_EVENT: u32 = WM_APP + 1;
+
+/// Covers are kept at this size, enough for the island at 200% scaling.
+const ART_SIDE: u32 = 112;
+const BATTERY_CHECK: Duration = Duration::from_secs(600);
+/// A device that drops and returns within this time is not news.
+const QUIET: Duration = Duration::from_secs(60);
+const LOW_BATTERY: u8 = 20;
+
+pub enum UiEvent {
+    Track(Option<Track>),
+    Art(Option<Image>),
+    DeviceConnected {
+        name: String,
+        battery: Option<u8>,
+    },
+    DeviceDisconnected {
+        name: String,
+    },
+    DeviceLow {
+        name: String,
+        battery: u8,
+    },
+    Meetings {
+        result: std::result::Result<Vec<Meeting>, String>,
+        asked: bool,
+    },
+}
+
+/// Hands events to the window's thread.
+#[derive(Clone, Copy)]
+pub struct Notify(isize);
+
+impl Notify {
+    pub fn new(hwnd: HWND) -> Self {
+        Self(hwnd.0 as isize)
+    }
+
+    pub fn send(&self, event: UiEvent) {
+        let event = Box::into_raw(Box::new(event));
+        // SAFETY: the window takes ownership of the box when it gets the message,
+        // and we take it back if the message could not be posted.
+        unsafe {
+            let hwnd = HWND(self.0 as *mut _);
+            if PostMessageW(Some(hwnd), WM_UI_EVENT, WPARAM(0), LPARAM(event as isize)).is_err() {
+                drop(Box::from_raw(event));
+            }
+        }
+    }
+}
+
+pub enum Request {
+    Previous,
+    PlayPause,
+    Next,
+    SessionChanged,
+    TrackChanged,
+    PlaybackChanged,
+    Appeared(Device),
+    Vanished(HSTRING),
+    /// The devices connected before we started have all been listed.
+    Listed,
+}
+
+pub struct Device {
+    id: HSTRING,
+    name: String,
+    container: Option<GUID>,
+}
+
+pub fn start(notify: Notify) -> Sender<Request> {
+    let (sender, receiver) = channel();
+    let ours = sender.clone();
+    std::thread::spawn(move || {
+        let _ = init_mta();
+        run(&notify, &ours, &receiver);
+    });
+    sender
+}
+
+fn run(notify: &Notify, sender: &Sender<Request>, requests: &Receiver<Request>) {
+    let mut music = Music::new(sender.clone()).ok();
+    if let Some(music) = &mut music {
+        music.follow_current();
+        music.report(notify, true);
+    }
+    let mut bluetooth = Bluetooth::new(sender);
+    loop {
+        // Battery levels have no event, so check now and then, but only with
+        // something connected.
+        let request = if bluetooth.devices.is_empty() {
+            requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            requests.recv_timeout(BATTERY_CHECK)
+        };
+        match request {
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => bluetooth.check_batteries(notify),
+            Ok(Request::Appeared(device)) => bluetooth.appeared(device, notify),
+            Ok(Request::Vanished(id)) => bluetooth.vanished(&id, notify),
+            Ok(Request::Listed) => bluetooth.lists_pending -= 1,
+            Ok(request) => {
+                let Some(music) = &mut music else { continue };
+                match request {
+                    Request::SessionChanged => {
+                        music.follow_current();
+                        music.report(notify, true);
+                    }
+                    Request::TrackChanged => music.report(notify, true),
+                    Request::PlaybackChanged => music.report(notify, false),
+                    command => music.control(&command),
+                }
+            }
+        }
+    }
+}
+
+type Session = GlobalSystemMediaTransportControlsSession;
+type Manager = GlobalSystemMediaTransportControlsSessionManager;
+
+struct Music {
+    manager: Manager,
+    sender: Sender<Request>,
+    /// The session we listen to, with the tokens that stop listening.
+    session: Option<(Session, i64, i64)>,
+}
+
+impl Music {
+    fn new(sender: Sender<Request>) -> Result<Self> {
+        let manager = Manager::RequestAsync()?.join()?;
+        let changed = sender.clone();
+        manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = changed.send(Request::SessionChanged);
+            Ok(())
+        }))?;
+        Ok(Self {
+            manager,
+            sender,
+            session: None,
+        })
+    }
+
+    /// Listens to whichever player Windows considers current.
+    fn follow_current(&mut self) {
+        if let Some((old, track, playback)) = self.session.take() {
+            let _ = old.RemoveMediaPropertiesChanged(track);
+            let _ = old.RemovePlaybackInfoChanged(playback);
+        }
+        let Ok(session) = self.manager.GetCurrentSession() else {
+            return;
+        };
+        let (a, b) = (self.sender.clone(), self.sender.clone());
+        let track = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = a.send(Request::TrackChanged);
+            Ok(())
+        }));
+        let playback = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = b.send(Request::PlaybackChanged);
+            Ok(())
+        }));
+        self.session = Some((session, track.unwrap_or_default(), playback.unwrap_or_default()));
+    }
+
+    fn report(&self, notify: &Notify, with_art: bool) {
+        let session = self.session.as_ref().map(|s| &s.0);
+        let Some((track, properties)) = session.and_then(|s| read_track(s).ok()) else {
+            notify.send(UiEvent::Track(None));
+            notify.send(UiEvent::Art(None));
+            return;
+        };
+        notify.send(UiEvent::Track(Some(track)));
+        if with_art {
+            notify.send(UiEvent::Art(read_art(&properties).ok()));
+        }
+    }
+
+    fn control(&self, request: &Request) {
+        let Some((session, ..)) = &self.session else {
+            return;
+        };
+        // The player reports back through its events.
+        let _ = match request {
+            Request::Previous => session.TrySkipPreviousAsync(),
+            Request::Next => session.TrySkipNextAsync(),
+            _ => session.TryTogglePlayPauseAsync(),
+        };
+    }
+}
+
+fn read_track(
+    session: &Session,
+) -> Result<(Track, GlobalSystemMediaTransportControlsSessionMediaProperties)> {
+    let properties = session.TryGetMediaPropertiesAsync()?.join()?;
+    let playback = session.GetPlaybackInfo()?;
+    let controls = playback.Controls()?;
+    let track = Track {
+        title: properties.Title()?.to_string_lossy(),
+        artist: properties.Artist()?.to_string_lossy(),
+        playing: playback.PlaybackStatus()?
+            == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+        can_previous: controls.IsPreviousEnabled()?,
+        can_next: controls.IsNextEnabled()?,
+    };
+    Ok((track, properties))
+}
+
+/// Decodes the cover straight to the small size we keep.
+fn read_art(properties: &GlobalSystemMediaTransportControlsSessionMediaProperties) -> Result<Image> {
+    let stream = properties.Thumbnail()?.OpenReadAsync()?.join()?;
+    // SAFETY: COM calls on this thread's apartment, with buffers sized to match.
+    unsafe {
+        let stream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let decoder =
+            factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let short = w.min(h).max(1);
+        let fit =
+            |side: u32| (side as u64 * ART_SIDE as u64 / short as u64).clamp(1, 4 * ART_SIDE as u64) as u32;
+        let (w, h) = (fit(w), fit(h));
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let mut bytes = vec![0u8; (w * h * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), w * 4, &mut bytes)?;
+        let px = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|p| u32::from_le_bytes(*p))
+            .collect();
+        Ok(Image {
+            w: w as usize,
+            h: h as usize,
+            px,
+        })
+    }
+}
+
+struct Bluetooth {
+    devices: Vec<Device>,
+    /// Low batteries already reported, by device name.
+    warned: Vec<String>,
+    last_seen: HashMap<String, Instant>,
+    lists_pending: i32,
+    /// Watching stops when these are dropped.
+    _watchers: Vec<DeviceWatcher>,
+}
+
+const CONTAINER: &str = "System.Devices.Aep.ContainerId";
+/// DEVPKEY_Bluetooth_Battery, the level shown in Windows' own settings.
+const BATTERY: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
+
+fn property<T>(device: &DeviceInformation, name: &str) -> Option<T>
+where
+    T: windows::core::RuntimeType + 'static,
+{
+    let value = device.Properties().ok()?.Lookup(&HSTRING::from(name)).ok()?;
+    value.cast::<IReference<T>>().ok()?.Value().ok()
+}
+
+fn watch(selector: &HSTRING, sender: &Sender<Request>) -> Result<DeviceWatcher> {
+    let wanted = IIterable::<HSTRING>::from(vec![HSTRING::from(CONTAINER)]);
+    let watcher = DeviceInformation::CreateWatcherAqsFilterAndAdditionalProperties(selector, &wanted)?;
+    let (added, removed, listed) = (sender.clone(), sender.clone(), sender.clone());
+    watcher.Added(&TypedEventHandler::<DeviceWatcher, DeviceInformation>::new(
+        move |_, device| {
+            if let Some(device) = device.as_ref() {
+                let _ = added.send(Request::Appeared(Device {
+                    id: device.Id()?,
+                    name: device.Name()?.to_string_lossy(),
+                    container: property(device, CONTAINER),
+                }));
+            }
+            Ok(())
+        },
+    ))?;
+    watcher.Removed(&TypedEventHandler::<DeviceWatcher, DeviceInformationUpdate>::new(
+        move |_, device| {
+            if let Some(device) = device.as_ref() {
+                let _ = removed.send(Request::Vanished(device.Id()?));
+            }
+            Ok(())
+        },
+    ))?;
+    watcher.EnumerationCompleted(&TypedEventHandler::<DeviceWatcher, IInspectable>::new(
+        move |_, _| {
+            let _ = listed.send(Request::Listed);
+            Ok(())
+        },
+    ))?;
+    watcher.Start()?;
+    Ok(watcher)
+}
+
+/// Reads the level Windows keeps for the device, if the device reports one.
+fn battery(device: &Device) -> Option<u8> {
+    let filter = HSTRING::from(format!(
+        "System.Devices.ContainerId:=\"{{{:?}}}\"",
+        device.container?
+    ));
+    let wanted = IIterable::<HSTRING>::from(vec![HSTRING::from(BATTERY)]);
+    let kind = DeviceInformationKind::Device;
+    let nodes =
+        DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&filter, &wanted, kind);
+    let nodes = nodes.ok()?.join().ok()?;
+    nodes.into_iter().find_map(|node| property::<u8>(&node, BATTERY))
+}
+
+impl Bluetooth {
+    fn new(sender: &Sender<Request>) -> Self {
+        let connected = BluetoothConnectionStatus::Connected;
+        let selectors = [
+            BluetoothDevice::GetDeviceSelectorFromConnectionStatus(connected),
+            BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(connected),
+        ];
+        let watchers: Vec<_> = selectors
+            .into_iter()
+            .flatten()
+            .filter_map(|s| watch(&s, sender).ok())
+            .collect();
+        Self {
+            devices: Vec::new(),
+            warned: Vec::new(),
+            last_seen: HashMap::new(),
+            lists_pending: watchers.len() as i32,
+            _watchers: watchers,
+        }
+    }
+
+    fn is_connected(&self, name: &str) -> bool {
+        self.devices.iter().any(|d| d.name == name)
+    }
+
+    /// Whether to stay silent about a device because it was just here.
+    fn recent(&mut self, name: &str) -> bool {
+        let last = self.last_seen.insert(name.into(), Instant::now());
+        last.is_some_and(|t| t.elapsed() < QUIET)
+    }
+
+    fn appeared(&mut self, device: Device, notify: &Notify) {
+        // Many headphones show up twice, once for each kind of Bluetooth.
+        let known = self.is_connected(&device.name);
+        let name = device.name.clone();
+        self.devices.push(device);
+        if known || name.is_empty() || self.lists_pending > 0 || self.recent(&name) {
+            return;
+        }
+        // The level arrives shortly after the connection.
+        std::thread::sleep(Duration::from_secs(2));
+        let battery = self.devices.last().and_then(battery);
+        notify.send(UiEvent::DeviceConnected { name, battery });
+    }
+
+    fn vanished(&mut self, id: &HSTRING, notify: &Notify) {
+        let Some(index) = self.devices.iter().position(|d| d.id == *id) else {
+            return;
+        };
+        let name = self.devices.remove(index).name;
+        if name.is_empty() || self.is_connected(&name) {
+            return;
+        }
+        self.warned.retain(|w| *w != name);
+        if !self.recent(&name) {
+            notify.send(UiEvent::DeviceDisconnected { name });
+        }
+    }
+
+    fn check_batteries(&mut self, notify: &Notify) {
+        for device in &self.devices {
+            let Some(level) = battery(device) else { continue };
+            let warned = self.warned.contains(&device.name);
+            if level > LOW_BATTERY {
+                self.warned.retain(|w| *w != device.name);
+            } else if !warned {
+                self.warned.push(device.name.clone());
+                notify.send(UiEvent::DeviceLow {
+                    name: device.name.clone(),
+                    battery: level,
+                });
+            }
+        }
+    }
+}
