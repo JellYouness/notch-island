@@ -48,6 +48,8 @@ const TITLE: PCWSTR = w!("Jazeera Notch");
 const WM_APPBAR: u32 = WM_APP + 2;
 /// The window's screen is no longer chosen.
 const WM_RETIRE: u32 = WM_APP + 3;
+/// The window may have lost the keyboard.
+const WM_UNFOCUSED: u32 = WM_APP + 6;
 
 const TIMER_ANIMATE: usize = 1;
 const TIMER_HOVER: usize = 2;
@@ -1986,18 +1988,22 @@ fn connect(agent: Agent, file: &Path, add: bool) -> Option<Later> {
 /// Takes the keyboard when somebody begins to write, and gives it back afterwards.
 fn move_keyboard(hwnd: HWND) {
     thread_local! {
-        static BEFORE: Cell<isize> = const { Cell::new(0) };
+        /// Who had the keyboard, for as long as we have it.
+        static BEFORE: Cell<Option<isize>> = const { Cell::new(None) };
     }
     let writing = at(hwnd, |i| i.state.notes.writing) == Some(true);
+    if writing == BEFORE.get().is_some() {
+        return;
+    }
     // SAFETY: plain calls. They send messages to our window, so it is not borrowed now.
     unsafe {
         let front = GetForegroundWindow();
-        if writing && front != hwnd {
-            BEFORE.set(front.0 as isize);
+        if writing {
+            BEFORE.set(Some(front.0 as isize));
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
-        } else if !writing && front == hwnd {
-            let _ = SetForegroundWindow(HWND(BEFORE.get() as *mut _));
+        } else if let Some(before) = BEFORE.take().filter(|_| front == hwnd) {
+            let _ = SetForegroundWindow(HWND(before as *mut _));
         }
     }
 }
@@ -2055,7 +2061,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             None
         }
-        WM_KILLFOCUS => at(hwnd, Island::stop_writing).flatten(),
+        WM_KILLFOCUS => {
+            // Windows may take the focus for a moment while it gives it to us.
+            // SAFETY: our own window.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_UNFOCUSED, WPARAM(0), LPARAM(0));
+            }
+            None
+        }
+        // SAFETY: plain call.
+        WM_UNFOCUSED if unsafe { GetFocus() } != hwnd => {
+            let later = at(hwnd, Island::stop_writing).flatten();
+            move_keyboard(hwnd);
+            later
+        }
         notices::WM_NOTICE => {
             at(hwnd, Island::listen);
             None
