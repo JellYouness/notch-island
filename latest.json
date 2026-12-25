@@ -1,6 +1,6 @@
 {
-  "version": "0.7.0",
-  "file": "jazeera-notch-0.7.0.exe",
-  "sha256": "3da84723545a4c77d44c4f41aedad268a59316b88d57eddbc7679850ab30d3c9",
-  "notes": "Notes and a to-do list. Windows notifications on the island, with a choice of apps under Settings, App. Features is now a list with an on/off switch on each line."
+  "version": "0.8.0",
+  "file": "jazeera-notch-0.8.0.exe",
+  "sha256": "7a411f7a0002e1b1106233cad82b61c98f931901bfc60f6a84a1e084107bcb72",
+  "notes": "A calendar page: up to six calendars in one list of the next seven days, with buttons to show or hide each one. Add them under Settings, App, Calendars."
 }
