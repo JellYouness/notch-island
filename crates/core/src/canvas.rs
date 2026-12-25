@@ -1,6 +1,8 @@
 //! A small software painter. Pixels are premultiplied 0xAARRGGBB, which is what
 //! a layered window on Windows and a CGImage on macOS both accept.
 
+use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -16,6 +18,14 @@ impl Rect {
 
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    /// The smallest rectangle around both.
+    pub fn join(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let right = (self.x + self.w).max(other.x + other.w);
+        let bottom = (self.y + self.h).max(other.y + other.h);
+        Self::new(x, y, right - x, bottom - y)
     }
 
     pub fn scaled(&self, s: f32) -> Self {
@@ -75,6 +85,8 @@ pub struct Canvas<'a> {
     pub w: usize,
     pub h: usize,
     pub px: &'a mut [u32],
+    /// The columns and rows that may change. Everything else stays as it is.
+    clip: (Range<usize>, Range<usize>),
 }
 
 /// Multiplies all four channels by a/255, two at a time.
@@ -164,9 +176,31 @@ impl Panel {
     }
 }
 
-impl Canvas<'_> {
-    pub fn clear(&mut self, color: u32) {
-        self.px.fill(color);
+impl<'a> Canvas<'a> {
+    pub fn new(w: usize, h: usize, px: &'a mut [u32]) -> Self {
+        let clip = (0..w, 0..h);
+        Self { w, h, px, clip }
+    }
+
+    /// Limits all drawing to the pixels that `r` touches.
+    pub fn limit(&mut self, r: Rect) {
+        let part = |from: f32, length: f32, end: usize| {
+            let clamp = |v: f32| (v.max(0.0) as usize).min(end);
+            clamp(from.floor())..clamp((from + length).ceil())
+        };
+        self.clip = (part(r.x, r.w, self.w), part(r.y, r.h, self.h));
+    }
+
+    /// Left, top, right and bottom of the pixels that may change.
+    pub fn limits(&self) -> [usize; 4] {
+        let (x, y) = &self.clip;
+        [x.start, y.start, x.end, y.end]
+    }
+
+    pub fn clear(&mut self) {
+        for y in self.clip.1.clone() {
+            self.px[y * self.w..][self.clip.0.clone()].fill(0);
+        }
     }
 
     fn blend(&mut self, x: usize, y: usize, color: u32, cover: f32) {
@@ -181,10 +215,11 @@ impl Canvas<'_> {
 
     /// Calls `color` with the centre of every pixel the rectangle touches.
     fn paint(&mut self, r: Rect, color: impl Fn(f32, f32) -> (u32, f32)) {
-        let x0 = (r.x - 1.0).max(0.0) as usize;
-        let y0 = (r.y - 1.0).max(0.0) as usize;
-        let x1 = ((r.x + r.w + 1.0).ceil().max(0.0) as usize).min(self.w);
-        let y1 = ((r.y + r.h + 1.0).ceil().max(0.0) as usize).min(self.h);
+        let (columns, rows) = self.clip.clone();
+        let x0 = ((r.x - 1.0).max(0.0) as usize).max(columns.start);
+        let y0 = ((r.y - 1.0).max(0.0) as usize).max(rows.start);
+        let x1 = ((r.x + r.w + 1.0).ceil().max(0.0) as usize).min(columns.end);
+        let y1 = ((r.y + r.h + 1.0).ceil().max(0.0) as usize).min(rows.end);
         for y in y0..y1 {
             for x in x0..x1 {
                 let (c, cover) = color(x as f32 + 0.5, y as f32 + 0.5);
@@ -294,14 +329,22 @@ impl Canvas<'_> {
     }
 
     pub fn mask(&mut self, m: &Mask, x: f32, y: f32, color: u32, alpha: f32) {
-        let (x, y) = (x.round() as i32, y.round() as i32);
-        for my in 0..m.h {
-            for mx in 0..m.w {
-                let (px, py) = (x + mx as i32, y + my as i32);
-                if px >= 0 && py >= 0 && (px as usize) < self.w && (py as usize) < self.h {
-                    let cover = m.a[my * m.w + mx] as f32 / 255.0;
-                    self.blend(px as usize, py as usize, color, alpha * cover);
-                }
+        // Half a pixel always goes the same way, whatever the last bits of `x` are.
+        // Otherwise a line of text would jump between two frames.
+        let whole = |v: f32| (v - 0.01).round() as i32;
+        let (x, y) = (whole(x), whole(y));
+        let (columns, rows) = self.clip.clone();
+        // The part of the mask that lands inside the clip.
+        let part = |at: i32, length: usize, clip: Range<usize>| {
+            let from = (clip.start as i32 - at).max(0) as usize;
+            let to = (clip.end as i32 - at).clamp(0, length as i32) as usize;
+            from..to
+        };
+        for my in part(y, m.h, rows) {
+            for mx in part(x, m.w, columns.clone()) {
+                let cover = m.a[my * m.w + mx] as f32 / 255.0;
+                let at = ((x + mx as i32) as usize, (y + my as i32) as usize);
+                self.blend(at.0, at.1, color, alpha * cover);
             }
         }
     }
@@ -376,7 +419,9 @@ impl Canvas<'_> {
             p.flare..bottom - calm
         };
         let inner = if p.floating { p.body.y + 3.0 } else { 0.0 }..bottom - 3.0;
-        for y in 0..self.h {
+        let (columns, rows) = self.clip.clone();
+        let mut ground = GroundRow::new(ground, columns.clone());
+        for y in rows {
             let fy = y as f32 + 0.5;
             // Beside the corners the edge zone is wide, elsewhere it is thin.
             let zone = if straight.contains(&fy) { 3.0 } else { calm };
@@ -385,13 +430,13 @@ impl Canvas<'_> {
             } else {
                 0.0..0.0
             };
-            let row = ground.row(fy, &p.body);
-            for x in 0..self.w {
+            ground.move_to(fy, &p.body);
+            for x in columns.clone() {
                 let fx = x as f32 + 0.5;
                 let out = &mut self.px[y * self.w + x];
                 let fill = |c: u32| match c >> 24 {
                     255 => c,
-                    a => c + mul(row.at(fx), 255 - a),
+                    a => c + mul(ground.at(x), 255 - a),
                 };
                 if deep.contains(&fx) {
                     *out = fill(*out);
@@ -427,67 +472,59 @@ pub struct Ground<'a> {
     pub image: Option<(&'a Image, Rect)>,
 }
 
-/// One row of the ground.
+/// One row of the ground, prepared so that a pixel costs little.
 struct GroundRow<'a> {
+    ground: &'a Ground<'a>,
     color: u32,
-    image: Option<ImageRow<'a>>,
+    /// The picture's pixels at this height.
+    line: Vec<u32>,
+    /// For each column of the canvas from `first` on: the picture's column to its
+    /// left, and the share of the one after it.
+    columns: Vec<(u16, u8)>,
+    first: usize,
 }
 
-/// The two rows of a picture that a row of the canvas lies between.
-struct ImageRow<'a> {
-    a: &'a [u32],
-    b: &'a [u32],
-    /// The share of the second.
-    down: u32,
-    left: f32,
-    /// Picture pixels to a canvas pixel.
-    scale: f32,
-}
-
-impl Ground<'_> {
-    fn row(&self, y: f32, body: &Rect) -> GroundRow<'_> {
-        let t = byte((y - body.y) / body.h);
-        let image = self.image.filter(|(i, _)| i.w > 0 && i.h > 0).map(|(image, r)| {
-            let at = ((y - r.y) / r.h * image.h as f32 - 0.5).clamp(0.0, image.h as f32 - 1.0);
-            let first = at as usize;
-            let second = (first + 1).min(image.h - 1);
-            let row = |i: usize| &image.px[i * image.w..][..image.w];
-            ImageRow {
-                a: row(first),
-                b: row(second),
-                down: byte(at.fract()),
-                left: r.x,
-                scale: image.w as f32 / r.w,
-            }
+impl<'a> GroundRow<'a> {
+    fn new(ground: &'a Ground<'a>, columns: Range<usize>) -> Self {
+        let first = columns.start;
+        let columns = ground.image.map_or(Vec::new(), |(image, r)| {
+            let last = image.w.saturating_sub(1) as f32;
+            let place = |x: usize| {
+                let at = ((x as f32 + 0.5 - r.x) / r.w * image.w as f32 - 0.5).clamp(0.0, last);
+                (at as u16, byte(at.fract()) as u8)
+            };
+            columns.map(place).collect()
         });
-        GroundRow {
-            color: mix(self.top, self.bottom, t),
-            image,
+        Self {
+            ground,
+            color: 0,
+            line: Vec::new(),
+            columns,
+            first,
         }
     }
-}
 
-impl GroundRow<'_> {
-    fn at(&self, x: f32) -> u32 {
-        let Some(ImageRow {
-            a,
-            b,
-            down,
-            left,
-            scale,
-        }) = &self.image
-        else {
+    fn move_to(&mut self, y: f32, body: &Rect) {
+        let Ground { top, bottom, image } = self.ground;
+        self.color = mix(*top, *bottom, byte((y - body.y) / body.h));
+        self.line.clear();
+        if let Some((image, r)) = image.filter(|(i, _)| i.w > 0 && i.h > 0) {
+            let at = ((y - r.y) / r.h * image.h as f32 - 0.5).clamp(0.0, image.h as f32 - 1.0);
+            let row = |i: usize| &image.px[i.min(image.h - 1) * image.w..][..image.w];
+            let (a, b, down) = (row(at as usize), row(at as usize + 1), byte(at.fract()));
+            self.line.extend(a.iter().zip(b).map(|(a, b)| mix(*a, *b, down)));
+            // So that the last pixel has one after it.
+            self.line.extend_from_within(image.w - 1..);
+        }
+    }
+
+    fn at(&self, x: usize) -> u32 {
+        if self.line.is_empty() {
             return self.color;
-        };
-        let at = ((x - left) * scale - 0.5).clamp(0.0, a.len() as f32 - 1.0);
-        let first = at as usize;
-        let second = (first + 1).min(a.len() - 1);
-        let along = byte(at.fract());
-        mix(
-            mix(a[first], a[second], along),
-            mix(b[first], b[second], along),
-            *down,
-        )
+        }
+        let (column, share) = self.columns[x - self.first];
+        let column = column as usize;
+        mix(self.line[column], self.line[column + 1], share as u32)
     }
 }
 
@@ -496,7 +533,8 @@ fn mix(a: u32, b: u32, t: u32) -> u32 {
     if a == b {
         a
     } else {
-        add(mul(a, 255 - t), mul(b, t))
+        // Never overflows: both parts are largest when a and b are 255, and then exact.
+        mul(a, 255 - t) + mul(b, t)
     }
 }
 
@@ -663,7 +701,7 @@ mod tests {
 
     fn on_canvas(w: usize, h: usize, f: impl FnOnce(&mut Canvas)) -> Vec<u32> {
         let mut px = vec![0; w * h];
-        f(&mut Canvas { w, h, px: &mut px });
+        f(&mut Canvas::new(w, h, &mut px));
         px
     }
 
@@ -696,7 +734,7 @@ mod tests {
         };
         for share in [0.0, 0.3, 0.5, 1.0] {
             let px = on_canvas(8, 4, |c| {
-                c.clear(0xff00_0000);
+                c.px.fill(0xff00_0000);
                 c.add_layer(&layer, 1.0, share);
                 c.add_layer(&layer, 1.0, 1.0 - share);
             });

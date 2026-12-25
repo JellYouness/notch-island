@@ -1,6 +1,6 @@
 //! How the island looks, as chosen on its settings page.
 
-use crate::canvas::Image;
+use crate::canvas::{Image, SHADOW};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Style {
@@ -115,6 +115,9 @@ pub enum Choice {
     Alerts,
 }
 
+/// The answer to `Choice::Place` that leaves it to dragging.
+const MANUAL: usize = 3;
+
 pub const CHOICES: [Choice; 4] = [Choice::Shape, Choice::Place, Choice::Music, Choice::Alerts];
 
 impl Choice {
@@ -123,14 +126,14 @@ impl Choice {
             Choice::Shape => "Shape",
             Choice::Place => "Place",
             Choice::Music => "Music pill",
-            Choice::Alerts => "Claude and meetings",
+            Choice::Alerts => "Alerts",
         }
     }
 
     pub fn answers(self) -> &'static [&'static str] {
         match self {
             Choice::Shape => &["Notch", "Floating"],
-            Choice::Place => &["Left", "Middle", "Right"],
+            Choice::Place => &["Left", "Middle", "Right", "Manual"],
             Choice::Music => &["Show", "Hide"],
             Choice::Alerts => &["Card", "Icon"],
         }
@@ -142,6 +145,9 @@ pub struct Look {
     pub style: Style,
     /// The number of the answer to each choice.
     answers: [usize; CHOICES.len()],
+    /// Where the person dragged the island: its middle and its top edge, as shares
+    /// of the screen.
+    pub spot: (f32, f32),
 }
 
 impl Default for Look {
@@ -149,6 +155,7 @@ impl Default for Look {
         Self {
             style: Style::default(),
             answers: [0, 1, 0, 0],
+            spot: (0.5, 0.0),
         }
     }
 }
@@ -159,23 +166,43 @@ impl Look {
     }
 
     pub fn choose(&mut self, choice: Choice, answer: usize) {
+        if choice == Choice::Place && answer == MANUAL && !self.manual() {
+            // It starts where it already is.
+            self.spot = (self.place(), 0.0);
+        }
         if answer < choice.answers().len() {
             self.answers[choice as usize] = answer;
         }
     }
 
-    pub fn floating(&self) -> bool {
-        self.answer(Choice::Shape) == 1
+    /// The person drags the island where they want it.
+    pub fn manual(&self) -> bool {
+        self.answer(Choice::Place) == MANUAL
     }
 
-    /// The space above a floating island, in logical units.
+    /// Away from the top edge of the screen.
+    pub fn detached(&self) -> bool {
+        self.manual() && self.spot.1 > 0.0
+    }
+
+    pub fn floating(&self) -> bool {
+        self.answer(Choice::Shape) == 1 || self.detached()
+    }
+
+    /// The space above the island in its window, in logical units.
     pub fn top(&self) -> f32 {
-        if self.floating() { 6.0 } else { 0.0 }
+        match (self.detached(), self.floating()) {
+            // Room for the shadow.
+            (true, _) => SHADOW,
+            (_, true) => 6.0,
+            _ => 0.0,
+        }
     }
 
     /// Where the middle of the island is, as a share of the screen's width.
     pub fn place(&self) -> f32 {
-        [0.25, 0.5, 0.75][self.answer(Choice::Place)]
+        let fixed = [0.25, 0.5, 0.75].get(self.answer(Choice::Place));
+        *fixed.unwrap_or(&self.spot.0)
     }
 
     pub fn music_pill(&self) -> bool {
@@ -189,7 +216,8 @@ impl Look {
 
     pub fn encode(&self) -> String {
         let answers = CHOICES.map(|c| c.answers()[self.answer(c)]);
-        format!("{}, {}", self.style.name(), answers.join(", "))
+        let (x, y) = self.spot;
+        format!("{}, {}, {x}, {y}", self.style.name(), answers.join(", "))
     }
 
     /// Reads what `encode` wrote. What it does not know keeps its default.
@@ -200,10 +228,14 @@ impl Look {
         if let Some(style) = STYLES.into_iter().find(|s| Some(s.name()) == style) {
             look.style = style;
         }
-        for (choice, answer) in CHOICES.into_iter().zip(parts) {
+        for (choice, answer) in CHOICES.into_iter().zip(&mut parts) {
             if let Some(i) = choice.answers().iter().position(|a| *a == answer) {
                 look.choose(choice, i);
             }
+        }
+        let mut share = || parts.next()?.parse().ok().filter(|v| (0.0..=1.0).contains(v));
+        if let (Some(x), Some(y)) = (share(), share()) {
+            look.spot = (x, y);
         }
         look
     }
@@ -223,6 +255,15 @@ mod tests {
         look.choose(Choice::Alerts, 1);
         look.choose(Choice::Music, 9);
         assert_eq!(Look::decode(&look.encode()), look);
+        // The versions before it did not save a spot.
+        assert_eq!(Look::decode("Plum, Notch, Right, Show, Icon"), look);
+        look.choose(Choice::Place, MANUAL);
+        assert_eq!((look.spot, look.detached()), ((0.75, 0.0), false));
+        look.spot = (0.123, 0.456);
+        assert_eq!(Look::decode(&look.encode()), look);
+        assert!(look.detached() && look.floating() && look.place() == 0.123);
+        look.choose(Choice::Place, 2);
+        assert!(!look.floating());
         assert!(!look.cards() && look.music_pill() && look.place() == 0.75);
     }
 

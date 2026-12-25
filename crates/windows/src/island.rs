@@ -1,19 +1,21 @@
 //! The island's window: input, timers, animation and the right-click menu.
 
 use crate::calendar::{self, now, utc_offset_minutes};
+use crate::screens::{self, Screen};
 use crate::settings::Settings;
 use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
 use crate::{claude, clipboard, drag, glass, thumbs};
-use island_core::canvas::Image;
+use island_core::canvas::{Image, Rect};
 use island_core::claude::Event;
 use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
 use island_core::state::{Action, Effect, Page, Shape, State};
 use island_core::view::{
-    ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, margin, size, targets,
+    ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, margin, reach, size, tab_bar,
+    targets, wave_spot,
 };
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
@@ -28,7 +30,6 @@ use windows::Win32::System::Power::{
     GetSystemPowerStatus, RegisterPowerSettingNotification, SYSTEM_POWER_STATUS,
 };
 use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -106,12 +107,13 @@ struct Motion {
 
 impl Motion {
     fn moving(&self) -> bool {
-        let still = self.width.settled(0.05)
-            && self.height.settled(0.05)
-            && self.travel.settled(0.002)
-            && self.tab.settled(0.005)
-            && self.glow.settled(0.01)
-            && self.sink.settled(0.01);
+        let still = self.tab.settled(0.005) && self.glow.settled(0.01) && self.sink.settled(0.01);
+        !still || self.reshaping()
+    }
+
+    /// The outline or the whole content is changing, not only a highlight.
+    fn reshaping(&self) -> bool {
+        let still = self.width.settled(0.05) && self.height.settled(0.05) && self.travel.settled(0.002);
         !still || self.transition.is_some()
     }
 
@@ -165,6 +167,8 @@ struct Island {
     animate: bool,
     /// Frames are being drawn one after the other.
     running: bool,
+    /// More changed than the part a highlight touches.
+    dirty: bool,
     /// Where the cover was drawn last.
     art: Option<ArtSpot>,
     scale: f32,
@@ -181,6 +185,12 @@ struct Island {
     /// Shelf files whose picture was asked for. Not every file has one.
     pictured: Vec<String>,
     picture: Option<String>,
+    /// From left to right, never empty.
+    screens: Vec<Screen>,
+    /// The name of the chosen one. It may not be connected right now.
+    screen: Option<String>,
+    /// The person holds the island itself: where that began, and whether it has moved.
+    dragging: Option<(POINT, bool)>,
     /// The screen is being copied for the glass.
     glazing: bool,
     /// A newer version that was found.
@@ -301,8 +311,12 @@ fn start(updated: bool) -> Result<()> {
             },
             animate: animations_on(),
             running: false,
+            dirty: true,
             art: None,
-            scale: GetDpiForWindow(hwnd) as f32 / 96.0,
+            scale: 1.0,
+            screens: screens::all(),
+            screen: settings.screen,
+            dragging: None,
             pointer: None,
             pressed: None,
             sinking: None,
@@ -327,6 +341,7 @@ fn start(updated: bool) -> Result<()> {
         }
         app_bar(hwnd, true);
         with(|i| {
+            i.find_screens();
             i.load_backdrop();
             if updated {
                 i.state.updated(update::CURRENT, now());
@@ -444,8 +459,13 @@ impl Island {
     fn pointer_inside(&self) -> bool {
         let (w, h) = size(self.shape);
         // The top edge of the screen counts as inside.
+        let edge = if self.state.look.detached() {
+            0.0
+        } else {
+            self.state.look.top() + 1.0
+        };
         self.pointer_position()
-            .is_some_and(|(x, y)| x >= 0.0 && x < w && y > -self.state.look.top() - 1.0 && y < h)
+            .is_some_and(|(x, y)| x >= 0.0 && x < w && y > -edge && y < h)
     }
 
     fn action_at(&self, (x, y): (f32, f32)) -> Option<Action> {
@@ -471,7 +491,8 @@ impl Island {
         if matches!(shape, Shape::Open { body: Some(b), .. } if b.page == Page::Shelf) {
             self.load_pictures();
         }
-        if self.state.look.style.is_glass() && shape != Shape::Rest && !self.fullscreen {
+        if self.state.look.style.is_glass() && !matches!(shape, Shape::Rest | Shape::Grip) && !self.fullscreen
+        {
             self.timer(TIMER_GLASS, GLASS_MS);
         } else {
             self.stop_timer(TIMER_GLASS);
@@ -490,11 +511,76 @@ impl Island {
         self.refresh();
     }
 
-    /// Where the middle of the island is on the screen.
-    fn middle(&self) -> i32 {
-        // SAFETY: plain call.
-        let screen = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        (screen as f32 * self.state.look.place()) as i32
+    /// The screen the island is on.
+    fn screen(&self) -> &Screen {
+        &self.screens[self.state.screen.min(self.screens.len() - 1)]
+    }
+
+    /// Looks up the screens again and goes to the chosen one, or to the main one
+    /// while that is not connected.
+    fn find_screens(&mut self) {
+        self.screens = screens::all();
+        let shape = |s: &Screen| s.width() as f32 / s.height().max(1) as f32;
+        self.state.screens = self.screens.iter().map(shape).collect();
+        let named = self
+            .screens
+            .iter()
+            .position(|s| Some(&s.name) == self.screen.as_ref());
+        let main = self.screens.iter().position(|s| s.main);
+        self.state.screen = named.or(main).unwrap_or(0);
+        self.follow_screen();
+    }
+
+    /// Takes over the scaling of the screen the island is on now.
+    fn follow_screen(&mut self) {
+        let scale = self.screen().scale;
+        if scale != self.scale {
+            self.scale = scale;
+            self.lines.clear();
+            // At another scale the pictures need another size.
+            self.pictured.clear();
+            self.motion.finish();
+        }
+        self.dirty = true;
+    }
+
+    /// Where an island of this size goes: its middle, and the top of its window.
+    fn position(&self, (w, h): (f32, f32)) -> (i32, i32) {
+        let (look, screen, scale) = (&self.state.look, self.screen(), self.scale);
+        let area = &screen.area;
+        // An island near the side or the bottom moves inward as it grows.
+        let room = ((w / 2.0 + 10.0) * scale).min(screen.width() as f32 / 2.0);
+        let x = (screen.width() as f32 * look.place()).clamp(room, screen.width() as f32 - room);
+        let mut y = 0.0;
+        if look.detached() {
+            let lowest = (screen.height() as f32 - (h + 10.0) * scale).max(0.0);
+            y = (screen.height() as f32 * look.spot.1).min(lowest) - look.top() * scale;
+        }
+        (area.left + x as i32, area.top + y as i32)
+    }
+
+    /// Moves the island to the pointer. Close to the top edge it attaches itself.
+    fn drag_to(&mut self, p: POINT) {
+        let under = self.screens.iter().position(|s| s.contains(p));
+        if let Some(i) = under.filter(|i| *i != self.state.screen) {
+            self.state.screen = i;
+            self.screen = Some(self.screens[i].name.clone());
+            self.follow_screen();
+        }
+        let screen = self.screen();
+        let x = (p.x - screen.area.left) as f32 / screen.width() as f32;
+        // Held by its middle.
+        let y = (p.y - screen.area.top) as f32 - 11.0 * self.scale;
+        let y = if y < 14.0 * self.scale {
+            0.0
+        } else {
+            y / screen.height() as f32
+        };
+        self.state.look.spot = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        self.update();
+        if self.state.look.style.is_glass() {
+            self.load_backdrop();
+        }
     }
 
     /// Gets what the chosen style is filled with, if that is more than a colour.
@@ -506,9 +592,10 @@ impl Island {
             }
             self.glazing = true;
             let (w, h) = (BACKDROP.0 * self.scale, BACKDROP.1 * self.scale);
+            let (x, y) = self.position(size(self.shape));
             let area = glass::Area {
-                x: self.middle() - (w / 2.0) as i32,
-                y: 0,
+                x: x - (w / 2.0) as i32,
+                y,
                 w: w as i32,
                 h: h as i32,
             };
@@ -525,8 +612,9 @@ impl Island {
         // Most of the time nothing behind the island has moved.
         if self.state.backdrop.as_ref().is_none_or(|old| old.px != image.px) {
             self.state.backdrop = Some(image);
+            self.dirty = true;
             if !self.running {
-                self.paint();
+                self.paint(None);
             }
         }
     }
@@ -610,15 +698,17 @@ impl Island {
             self.motion.glow = Spring::between(glow, 1.0);
         }
         self.pointer = pointer;
+        self.dirty = true;
     }
 
     /// Draws now if everything stands still, or keeps the frames coming.
     fn refresh(&mut self) {
+        self.dirty = true;
         if !self.animate {
             self.motion.finish();
         }
         if !self.motion.moving() {
-            return self.paint();
+            return self.paint(None);
         }
         if !self.running {
             self.running = true;
@@ -629,35 +719,48 @@ impl Island {
     }
 
     fn next_frame(&mut self) {
+        // Asked before moving on too, because the last frame of a change is a whole one.
+        let mut whole = self.motion.reshaping();
+        let tab = !self.motion.tab.settled(0.005);
         self.motion.step();
+        whole |= self.motion.reshaping();
         if !self.motion.moving() {
             self.running = false;
             self.stop_timer(TIMER_ANIMATE);
         }
-        self.paint();
+        self.paint(if whole { None } else { self.touched(tab) });
     }
 
-    fn paint(&mut self) {
+    /// The part that changes while only highlights move.
+    fn touched(&self, tab: bool) -> Option<Rect> {
+        let lit = [self.pointer, self.sinking].into_iter().flatten();
+        let parts = lit.filter_map(|a| reach(self.shape, a));
+        let parts = parts.chain(tab_bar(self.shape).filter(|_| tab));
+        parts.reduce(|a, b| a.join(b))
+    }
+
+    /// Draws the island, or only a part of it if nothing else has changed.
+    fn paint(&mut self, only: Option<Rect>) {
         if self.fullscreen {
             return;
         }
-        let middle = self.middle();
+        let (middle, y) = self.position((self.motion.width.value, self.motion.height.value));
+        let screen = self.screen().width();
         let m = &mut self.motion;
         let (side, below) = margin(self.shape);
         let top = self.state.look.top();
-        let (w, h) = if m.moving() {
+        let (w, h) = if m.reshaping() {
             (m.room.0 + m.room.2 * 2.0, m.room.1 + m.room.2 + top)
         } else {
             (m.width.value + side * 2.0, m.height.value + below + top)
         };
         // The bitmap is only ever as large as the current shape needs.
-        // SAFETY: plain call.
-        let screen = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut w = (w * self.scale).ceil() as i32;
         w += (w ^ screen) & 1; // An exact middle keeps the edges sharp.
         let h = (h * self.scale).ceil() as i32;
         if self.surface.as_ref().is_none_or(|s| (s.w, s.h) != (w, h)) {
             self.surface = Surface::new(w, h).ok();
+            self.dirty = true;
         }
         let Some(surface) = &mut self.surface else { return };
         let frame = Frame {
@@ -672,15 +775,25 @@ impl Island {
             tab: m.tab.value,
             travel: m.travel.value,
             lively: self.animate,
+            only: only.filter(|_| !self.dirty),
         };
+        let mut canvas = surface.canvas();
         self.art = draw(
             &self.state,
             &frame,
             m.transition.as_mut(),
             &mut self.lines,
-            &mut surface.canvas(),
+            &mut canvas,
         );
-        let _ = surface.present(self.hwnd, middle - w / 2);
+        let [left, top, right, bottom] = canvas.limits().map(|v| v as i32);
+        let changed = frame.only.map(|_| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        });
+        self.dirty = false;
+        let _ = surface.present(self.hwnd, POINT { x: middle - w / 2, y }, changed);
     }
 
     fn set_hovered(&mut self, hovered: bool) {
@@ -697,6 +810,23 @@ impl Island {
     }
 
     fn mouse_move(&mut self, p: POINT, left_down: bool) -> Option<Later> {
+        if let Some((from, moved)) = self.dragging.filter(|_| left_down) {
+            let mut at = p;
+            // SAFETY: fills in a local.
+            unsafe {
+                let _ = GetCursorPos(&mut at);
+            }
+            if !moved && (at.x - from.x).abs().max((at.y - from.y).abs()) < 5 {
+                return None;
+            }
+            if !moved {
+                // Small while it is carried, so that its place is easy to see.
+                self.dragging = Some((from, true));
+                self.set_hovered(false);
+            }
+            self.drag_to(at);
+            return None;
+        }
         if !self.state.hovered && !self.hover_pending && !self.busy {
             self.hover_pending = true;
             self.timer(TIMER_HOVER, HOVER_DELAY_MS);
@@ -723,12 +853,21 @@ impl Island {
 
     fn press(&mut self, p: POINT) {
         self.pressed = self.action_at(self.to_logical(p)).map(|a| (a, p));
+        if self.pressed.is_none() && self.state.look.manual() {
+            let mut at = POINT::default();
+            // SAFETY: fills in a local.
+            let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+            self.dragging = known.then_some((at, false));
+        }
         self.sinking = self.pressed.map(|p| p.0);
         self.motion.sink = Spring::between(0.0, 1.0);
         self.refresh();
     }
 
     fn click(&mut self, p: POINT) -> Option<Later> {
+        if let Some((_, true)) = self.dragging.take() {
+            return self.save();
+        }
         // Even a quick tap goes all the way down before it springs back.
         self.motion.sink = Spring::between(1.0, 0.0);
         self.refresh();
@@ -738,7 +877,11 @@ impl Island {
         }
         let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
-        if style != self.state.look.style || matches!(pressed, Action::Choose(..)) {
+        if let Action::Screen(_) = pressed {
+            self.screen = Some(self.screen().name.clone());
+            self.follow_screen();
+        }
+        if style != self.state.look.style || matches!(pressed, Action::Choose(..) | Action::Screen(_)) {
             self.load_backdrop();
         }
         self.update();
@@ -762,6 +905,7 @@ impl Island {
             calendar: self.calendar.clone(),
             look: self.state.look,
             picture: self.picture.clone(),
+            screen: self.screen.clone(),
         };
         let error = settings.save().err()?;
         Some(Later::Message(format!(
@@ -773,7 +917,7 @@ impl Island {
         match id {
             // The message loop does this better, unless another loop is running.
             TIMER_ANIMATE if self.running && self.motion.last.elapsed().as_millis() > 25 => self.next_frame(),
-            TIMER_WAVE if !self.running => self.paint(),
+            TIMER_WAVE if !self.motion.reshaping() => self.paint(wave_spot(self.shape)),
             TIMER_CHANGE => self.update(),
             TIMER_GLASS => self.load_backdrop(),
             TIMER_CLIPBOARD => {
@@ -785,7 +929,7 @@ impl Island {
                 calendar::refresh(Notify::new(self.hwnd), false);
             }
             TIMER_UPDATE => update::look(Notify::new(self.hwnd), false),
-            TIMER_HOVER if self.busy => {}
+            TIMER_HOVER if self.busy || self.dragging.is_some() => {}
             TIMER_HOVER => {
                 let inside = self.pointer_inside();
                 if inside && self.hover_pending {
@@ -1199,11 +1343,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             None
         }
         WM_LBUTTONUP => {
+            // Before the capture ends, because that ends a drag too.
+            let later = with(|i| i.click(point(lp))).flatten();
             // SAFETY: undoes the capture above.
             unsafe {
                 let _ = ReleaseCapture();
             }
-            with(|i| i.click(point(lp))).flatten()
+            later
         }
         WM_RBUTTONUP => Some(Later::Menu),
         WM_MOUSEWHEEL => {
@@ -1244,13 +1390,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             });
             None
         }
+        WM_CAPTURECHANGED => {
+            with(|i| i.dragging = None);
+            None
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with(|i| {
-                // SAFETY: our own window.
-                i.scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
-                i.lines.clear();
-                // At another scale the pictures need another size.
-                i.pictured.clear();
+                i.find_screens();
                 i.update();
             });
             None
