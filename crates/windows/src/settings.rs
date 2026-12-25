@@ -16,8 +16,8 @@ pub struct Settings {
     pub look: Look,
     /// The picture behind the island, for the style that shows one.
     pub picture: Option<String>,
-    /// The name of the screen the island is on, if not the main one.
-    pub screen: Option<String>,
+    /// The names of the screens with an island, if not only the main one.
+    pub screens: Vec<String>,
 }
 
 fn path() -> Option<PathBuf> {
@@ -47,13 +47,18 @@ impl Settings {
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
         let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        let shelf = v["shelf"].as_array().into_iter().flatten();
+        let strings = |v: &Value| -> Vec<String> {
+            let all = v.as_array().into_iter().flatten();
+            all.filter_map(|p| p.as_str().map(String::from)).collect()
+        };
+        // Up to 0.4 there was only one.
+        let one = v["screen"].as_str().map(String::from);
         Self {
-            shelf: shelf.filter_map(|p| p.as_str().map(String::from)).collect(),
+            shelf: strings(&v["shelf"]),
             calendar: v["calendar"].as_str().and_then(decrypt),
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
-            screen: v["screen"].as_str().map(String::from),
+            screens: strings(&v["screens"]).into_iter().chain(one).collect(),
         }
     }
 
@@ -65,7 +70,7 @@ impl Settings {
             "calendar": calendar,
             "look": self.look.encode(),
             "picture": self.picture,
-            "screen": self.screen,
+            "screens": self.screens,
         });
         write_file(&path, &format!("{v:#}\n"))
     }

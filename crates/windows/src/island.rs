@@ -12,12 +12,13 @@ use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
-use island_core::state::{Action, Effect, Page, Shape, State};
+use island_core::state::{Action, Effect, Page, Shape, State, Updates};
 use island_core::view::{
     ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
     tab_bar, targets, wave_spot,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
@@ -39,6 +40,8 @@ pub const CLASS: PCWSTR = w!("NotchIslandWindow");
 const TITLE: PCWSTR = w!("Jazeera Notch");
 
 const WM_APPBAR: u32 = WM_APP + 2;
+/// The window's screen is no longer chosen.
+const WM_RETIRE: u32 = WM_APP + 3;
 
 const TIMER_ANIMATE: usize = 1;
 const TIMER_HOVER: usize = 2;
@@ -158,17 +161,20 @@ impl Motion {
     }
 }
 
-struct Island {
+/// The island on one screen: its window and how that looks right now.
+struct Pane {
     hwnd: HWND,
-    state: State,
-    calendar: Option<String>,
-    system: Sender<Request>,
+    /// The number of its screen.
+    screen: usize,
+    /// The pointer is on this one.
+    hovered: bool,
+    /// Files are being dragged over this one.
+    filing: bool,
+    backdrop: Option<Rc<Image>>,
     lines: Lines<Gdi>,
     surface: Option<Surface>,
     shape: Shape,
     motion: Motion,
-    /// The person has not turned animation off in Windows.
-    animate: bool,
     /// Frames are being drawn one after the other.
     running: bool,
     /// More changed than the part a highlight touches.
@@ -182,21 +188,76 @@ struct Island {
     /// The part that is drawn sinking in or coming back up.
     sinking: Option<Action>,
     hover_pending: bool,
+    fullscreen: bool,
+    /// The screen is being copied for the glass.
+    glazing: bool,
+}
+
+impl Pane {
+    fn new(hwnd: HWND, screen: usize) -> Self {
+        Self {
+            hwnd,
+            screen,
+            hovered: false,
+            filing: false,
+            backdrop: None,
+            lines: Lines::new(Gdi),
+            surface: None,
+            shape: Shape::Rest,
+            motion: Motion {
+                width: Spring::at(size(Shape::Rest).0),
+                height: Spring::at(size(Shape::Rest).1),
+                travel: Spring::at(1.0),
+                tab: Spring::at(0.0),
+                glow: Spring::at(0.0),
+                sink: Spring::at(0.0),
+                feel: CLOSING,
+                transition: None,
+                room: (0.0, 0.0, 0.0),
+                last: Instant::now(),
+            },
+            running: false,
+            dirty: true,
+            art: None,
+            scale: 1.0,
+            pointer: None,
+            pressed: None,
+            sinking: None,
+            hover_pending: false,
+            fullscreen: false,
+            glazing: false,
+        }
+    }
+}
+
+struct Island {
+    /// The first window. It gets every event that is not about one screen, and
+    /// lives as long as the program.
+    root: HWND,
+    /// What is on show everywhere. Its parts that differ from screen to screen are
+    /// those of `pane`.
+    state: State,
+    /// The one being worked on.
+    pane: Pane,
+    /// Those on other screens.
+    others: Vec<Pane>,
+    calendar: Option<String>,
+    system: Sender<Request>,
+    /// The person has not turned animation off in Windows.
+    animate: bool,
     /// A menu, message or drag of our own is open, so the pointer may wander.
     busy: bool,
-    fullscreen: bool,
     clipboard_tries: u32,
-    /// Shelf files whose picture was asked for. Not every file has one.
-    pictured: Vec<String>,
+    /// Shelf files whose picture was asked for, and for which scale. Not every file
+    /// has one.
+    pictured: (Vec<String>, f32),
     picture: Option<String>,
     /// From left to right, never empty.
     screens: Vec<Screen>,
-    /// The name of the chosen one. It may not be connected right now.
-    screen: Option<String>,
+    /// The names of the chosen ones. They may not be connected right now.
+    chosen: Vec<String>,
     /// The person holds the island itself: where that began, and whether it has moved.
     dragging: Option<(POINT, bool)>,
-    /// The screen is being copied for the glass.
-    glazing: bool,
     /// A newer version that was found.
     offer: Option<Offer>,
     /// A new version is being downloaded.
@@ -222,11 +283,22 @@ enum Later {
 
 thread_local! {
     static ISLAND: RefCell<Option<Island>> = const { RefCell::new(None) };
+    /// The first window's handle, also while the island is in use.
+    static ROOT: Cell<isize> = const { Cell::new(0) };
+}
+
+fn root() -> HWND {
+    HWND(ROOT.get() as *mut _)
 }
 
 /// Runs `f` on the island. Returns `None` if it does not exist or is in use.
 fn with<T>(f: impl FnOnce(&mut Island) -> T) -> Option<T> {
     ISLAND.with(|i| i.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// The same for what happens to one window.
+fn at<T>(hwnd: HWND, f: impl FnOnce(&mut Island) -> T) -> Option<T> {
+    with(|i| i.turn_to(hwnd).then(|| f(i))).flatten()
 }
 
 pub fn find_island() -> Option<HWND> {
@@ -275,7 +347,96 @@ fn start(updated: bool) -> Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = make_window()?;
+        ROOT.set(hwnd.0 as isize);
+
+        let settings = Settings::load();
+        let notify = Notify::new(hwnd);
+        let mut state = State::default();
+        state.utc_offset_minutes = utc_offset_minutes();
+        state.shelf = settings.shelf;
+        state.look = settings.look;
+        state.has_picture = settings.picture.is_some();
+        let island = Island {
+            root: hwnd,
+            state,
+            pane: Pane::new(hwnd, 0),
+            others: Vec::new(),
+            calendar: settings.calendar,
+            system: system::start(notify),
+            animate: animations_on(),
+            screens: screens::all(),
+            chosen: settings.screens,
+            dragging: None,
+            busy: false,
+            clipboard_tries: 0,
+            pictured: (Vec::new(), 0.0),
+            picture: settings.picture,
+            offer: None,
+            updating: false,
+            restart: false,
+            hooks: Vec::new(),
+        };
+        let has_calendar = island.calendar.is_some();
+        ISLAND.set(Some(island));
+
+        AddClipboardFormatListener(hwnd)?;
+        for setting in [GUID_BATTERY_PERCENTAGE_REMAINING, GUID_ACDC_POWER_SOURCE] {
+            let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &setting, DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+        app_bar(hwnd, true);
+        with(|i| {
+            i.find_screens();
+            if updated {
+                i.state.updated(update::CURRENT, now());
+            }
+            i.update();
+        });
+        if has_calendar {
+            calendar::refresh(notify, false);
+            SetTimer(Some(hwnd), TIMER_CALENDAR, CALENDAR_MS, None);
+        }
+        claude::refresh();
+        update::look(notify, false);
+        SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
+
+        let mut msg = MSG::default();
+        loop {
+            // Input first, then one frame, in step with the screen.
+            if with(|i| i.panes().any(|p| p.running)) == Some(true) {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        return Ok(());
+                    }
+                    DispatchMessageW(&msg);
+                }
+                // Returns when the screen has shown the previous frame.
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                with(|i| {
+                    i.each(|i| {
+                        if i.pane.running {
+                            i.next_frame();
+                        }
+                    })
+                });
+            } else if GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                DispatchMessageW(&msg);
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A window for one more screen.
+fn make_window() -> Result<HWND> {
+    let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    // SAFETY: plain calls. The class is registered first.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let hwnd = CreateWindowExW(
             style,
             CLASS,
@@ -290,106 +451,9 @@ fn start(updated: bool) -> Result<()> {
             Some(instance),
             None,
         )?;
-
-        let settings = Settings::load();
-        let notify = Notify::new(hwnd);
-        let mut state = State::default();
-        state.utc_offset_minutes = utc_offset_minutes();
-        state.shelf = settings.shelf;
-        state.look = settings.look;
-        state.has_picture = settings.picture.is_some();
-        let island = Island {
-            hwnd,
-            state,
-            calendar: settings.calendar,
-            system: system::start(notify),
-            lines: Lines::new(Gdi),
-            surface: None,
-            shape: Shape::Rest,
-            motion: Motion {
-                width: Spring::at(size(Shape::Rest).0),
-                height: Spring::at(size(Shape::Rest).1),
-                travel: Spring::at(1.0),
-                tab: Spring::at(0.0),
-                glow: Spring::at(0.0),
-                sink: Spring::at(0.0),
-                feel: CLOSING,
-                transition: None,
-                room: (0.0, 0.0, 0.0),
-                last: Instant::now(),
-            },
-            animate: animations_on(),
-            running: false,
-            dirty: true,
-            art: None,
-            scale: 1.0,
-            screens: screens::all(),
-            screen: settings.screen,
-            dragging: None,
-            pointer: None,
-            pressed: None,
-            sinking: None,
-            hover_pending: false,
-            busy: false,
-            fullscreen: false,
-            clipboard_tries: 0,
-            pictured: Vec::new(),
-            picture: settings.picture,
-            glazing: false,
-            offer: None,
-            updating: false,
-            restart: false,
-            hooks: Vec::new(),
-        };
-        let has_calendar = island.calendar.is_some();
-        ISLAND.set(Some(island));
-
-        RegisterDragDrop(hwnd, &IDropTarget::from(drag::Target))?;
-        AddClipboardFormatListener(hwnd)?;
-        for setting in [GUID_BATTERY_PERCENTAGE_REMAINING, GUID_ACDC_POWER_SOURCE] {
-            let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &setting, DEVICE_NOTIFY_WINDOW_HANDLE);
-        }
-        app_bar(hwnd, true);
-        with(|i| {
-            i.find_screens();
-            i.load_backdrop();
-            if updated {
-                i.state.updated(update::CURRENT, now());
-            }
-            i.update();
-        });
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if has_calendar {
-            calendar::refresh(notify, false);
-            SetTimer(Some(hwnd), TIMER_CALENDAR, CALENDAR_MS, None);
-        }
-        claude::refresh();
-        update::look(notify, false);
-        SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
-
-        let mut msg = MSG::default();
-        loop {
-            // Input first, then one frame, in step with the screen.
-            if with(|i| i.running) == Some(true) {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    if msg.message == WM_QUIT {
-                        return Ok(());
-                    }
-                    DispatchMessageW(&msg);
-                }
-                // Returns when the screen has shown the previous frame.
-                if DwmFlush().is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                }
-                with(Island::next_frame);
-            } else if GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                DispatchMessageW(&msg);
-            } else {
-                break;
-            }
-        }
+        RegisterDragDrop(hwnd, &IDropTarget::from(drag::Target(hwnd.0 as isize)))?;
+        Ok(hwnd)
     }
-    Ok(())
 }
 
 /// Registers as an app bar without reserving space. That is how Windows tells a
@@ -434,15 +498,58 @@ fn confirm(hwnd: HWND, text: &str) -> bool {
 }
 
 impl Island {
+    fn panes(&self) -> impl Iterator<Item = &Pane> {
+        std::iter::once(&self.pane).chain(&self.others)
+    }
+
+    /// Takes up the pane of this window. Returns whether there is one.
+    fn turn_to(&mut self, hwnd: HWND) -> bool {
+        if self.pane.hwnd == hwnd {
+            return true;
+        }
+        let Some(n) = self.others.iter().position(|p| p.hwnd == hwnd) else {
+            return false;
+        };
+        self.pane.hovered = self.state.hovered;
+        self.pane.filing = self.state.dragging;
+        self.pane.backdrop = self.state.backdrop.take();
+        std::mem::swap(&mut self.pane, &mut self.others[n]);
+        self.state.hovered = self.pane.hovered;
+        self.state.dragging = self.pane.filing;
+        self.state.backdrop = self.pane.backdrop.take();
+        true
+    }
+
+    /// Does something for every pane and returns to the one it was working on.
+    fn each(&mut self, mut f: impl FnMut(&mut Self)) {
+        let first = self.pane.hwnd;
+        let rest: Vec<HWND> = self.others.iter().map(|p| p.hwnd).collect();
+        f(self);
+        for hwnd in rest {
+            if self.turn_to(hwnd) {
+                f(self);
+            }
+        }
+        self.turn_to(first);
+    }
+
     fn timer(&self, id: usize, ms: u32) {
         // SAFETY: a timer on our own window.
-        unsafe { SetTimer(Some(self.hwnd), id, ms, None) };
+        unsafe { SetTimer(Some(self.timed(id)), id, ms, None) };
+    }
+
+    /// The window that has this timer.
+    fn timed(&self, id: usize) -> HWND {
+        match id {
+            TIMER_CALENDAR | TIMER_CLIPBOARD | TIMER_UPDATE | TIMER_HOOKS => self.root,
+            _ => self.pane.hwnd,
+        }
     }
 
     fn stop_timer(&self, id: usize) {
         // SAFETY: as above. Stopping a timer that is not running does nothing.
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), id);
+            let _ = KillTimer(Some(self.timed(id)), id);
         }
     }
 
@@ -452,7 +559,7 @@ impl Island {
         // SAFETY: both calls fill in a local.
         unsafe {
             GetCursorPos(&mut p).ok()?;
-            if !ScreenToClient(self.hwnd, &mut p).as_bool() {
+            if !ScreenToClient(self.pane.hwnd, &mut p).as_bool() {
                 return None;
             }
         }
@@ -460,15 +567,15 @@ impl Island {
     }
 
     fn to_logical(&self, p: POINT) -> (f32, f32) {
-        let width = self.surface.as_ref().map_or(0, |s| s.w) as f32 / self.scale;
+        let width = self.pane.surface.as_ref().map_or(0, |s| s.w) as f32 / self.pane.scale;
         (
-            p.x as f32 / self.scale - (width - size(self.shape).0) / 2.0,
-            p.y as f32 / self.scale - self.state.look.top(),
+            p.x as f32 / self.pane.scale - (width - size(self.pane.shape).0) / 2.0,
+            p.y as f32 / self.pane.scale - self.state.look.top(),
         )
     }
 
     fn pointer_inside(&self) -> bool {
-        let (w, h) = size(self.shape);
+        let (w, h) = size(self.pane.shape);
         // The top edge of the screen counts as inside.
         let edge = if self.state.look.detached() {
             0.0
@@ -480,7 +587,7 @@ impl Island {
     }
 
     fn action_at(&self, (x, y): (f32, f32)) -> Option<Action> {
-        targets(self.shape)
+        targets(self.pane.shape)
             .into_iter()
             .find(|(r, _)| r.contains(x, y))
             .map(|(_, a)| a)
@@ -488,23 +595,45 @@ impl Island {
 
     /// Brings the window in line with the state. Call it after every change.
     fn update(&mut self) {
-        let now = now();
-        self.state.tick(now);
+        self.state.tick(now());
         self.release_hooks();
-        lay_out(&mut self.state, &mut self.lines);
+        self.state.links.calendar = self.calendar.is_some();
+        self.state.links.updates = match &self.offer {
+            _ if self.updating => Updates::Installing,
+            Some(offer) => Updates::Found(offer.version.clone()),
+            None => Updates::None,
+        };
+        self.each(Self::update_pane);
+    }
+
+    /// Looks up which assistants are connected, for the settings to show.
+    fn find_connections(&mut self) {
+        let look = |agent| {
+            let files = claude::settings_files(agent);
+            (!files.is_empty()).then(|| claude::connected(&files))
+        };
+        self.state.links.claude = look(Agent::Claude) == Some(true);
+        self.state.links.codex = look(Agent::Codex);
+    }
+
+    fn update_pane(&mut self) {
+        let now = now();
+        lay_out(&mut self.state, &mut self.pane.lines);
         let shape = self.state.shape(now);
-        if shape != self.shape {
+        if shape != self.pane.shape {
             self.change_shape(shape);
             self.set_pointer(self.pointer_position().and_then(|p| self.action_at(p)));
         }
-        self.motion.tab.target = PAGES.iter().position(|p| *p == self.state.page).unwrap_or(0) as f32;
+        self.pane.motion.tab.target = PAGES.iter().position(|p| *p == self.state.page).unwrap_or(0) as f32;
         if !matches!(shape, Shape::Open { body: Some(_), .. }) {
-            self.motion.tab.finish();
+            self.pane.motion.tab.finish();
         }
         if matches!(shape, Shape::Open { body: Some(b), .. } if b.page == Page::Shelf) {
             self.load_pictures();
         }
-        if self.state.look.style.is_glass() && !matches!(shape, Shape::Rest | Shape::Grip) && !self.fullscreen
+        if self.state.look.style.is_glass()
+            && !matches!(shape, Shape::Rest | Shape::Grip)
+            && !self.pane.fullscreen
         {
             self.timer(TIMER_GLASS, GLASS_MS);
         } else {
@@ -516,7 +645,7 @@ impl Island {
             None => self.stop_timer(TIMER_CHANGE),
         }
         let playing = self.state.track.as_ref().is_some_and(|t| t.playing);
-        if playing && self.animate && !self.fullscreen && has_wave(shape) {
+        if playing && self.animate && !self.pane.fullscreen && has_wave(shape) {
             self.timer(TIMER_WAVE, WAVE_MS);
         } else {
             self.stop_timer(TIMER_WAVE);
@@ -552,42 +681,108 @@ impl Island {
         }
     }
 
-    /// The screen the island is on.
+    /// The screen of the pane being worked on.
     fn screen(&self) -> &Screen {
-        &self.screens[self.state.screen.min(self.screens.len() - 1)]
+        &self.screens[self.pane.screen.min(self.screens.len() - 1)]
     }
 
-    /// Looks up the screens again and goes to the chosen one, or to the main one
-    /// while that is not connected.
+    /// Looks up the screens again and goes to the chosen ones, or to the main one
+    /// while none of them is connected.
     fn find_screens(&mut self) {
         self.screens = screens::all();
         let shape = |s: &Screen| s.width() as f32 / s.height().max(1) as f32;
         self.state.screens = self.screens.iter().map(shape).collect();
-        let named = self
-            .screens
-            .iter()
-            .position(|s| Some(&s.name) == self.screen.as_ref());
-        let main = self.screens.iter().position(|s| s.main);
-        self.state.screen = named.or(main).unwrap_or(0);
-        self.follow_screen();
+        let named = |s: &Screen| self.chosen.contains(&s.name);
+        let any = self.screens.iter().any(named);
+        let main = self.screens.iter().position(|s| s.main).unwrap_or(0);
+        let chosen = |(i, s)| if any { named(s) } else { i == main };
+        self.state.chosen = self.screens.iter().enumerate().map(chosen).collect();
+        self.settle();
+    }
+
+    /// Remembers which screens are chosen. Those that are not connected stay so.
+    fn keep_screens(&mut self) {
+        let here = |name: &String| self.screens.iter().any(|s| s.name == *name);
+        let mut names: Vec<String> = self.chosen.iter().filter(|n| !here(n)).cloned().collect();
+        let chosen = self.screens.iter().zip(&self.state.chosen).filter(|s| *s.1);
+        names.extend(chosen.map(|s| s.0.name.clone()));
+        self.chosen = names;
+    }
+
+    /// Gives every chosen screen its pane, and takes away the others.
+    fn settle(&mut self) {
+        let worked_on = self.pane.hwnd;
+        self.turn_to(self.root);
+        let mut free: Vec<usize> = (0..self.screens.len())
+            .filter(|i| self.state.chosen[*i])
+            .collect();
+        // Whoever is in the right place already stays there. The first window always stays.
+        let stays = |p: &Pane, free: &mut Vec<usize>| {
+            let place = free.iter().position(|i| *i == p.screen);
+            place.map(|n| free.remove(n)).is_some()
+        };
+        let root_stays = stays(&self.pane, &mut free);
+        let mut left = Vec::new();
+        for pane in std::mem::take(&mut self.others) {
+            if stays(&pane, &mut free) {
+                self.others.push(pane);
+            } else {
+                left.push(pane.hwnd);
+            }
+        }
+        if !root_stays {
+            // Its screen went away. If no other screen is free, it takes over the place
+            // of a window that can go.
+            self.pane.screen = free.pop().unwrap_or_else(|| {
+                let pane = self.others.pop().expect("one screen is always chosen");
+                left.push(pane.hwnd);
+                pane.screen
+            });
+        }
+        for screen in free {
+            if let Ok(hwnd) = make_window() {
+                self.others.push(Pane::new(hwnd, screen));
+            }
+        }
+        for hwnd in left {
+            // Not at once, because this may be an event of that very window.
+            // SAFETY: our own window.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_RETIRE, WPARAM(0), LPARAM(0));
+            }
+        }
+        self.each(|i| {
+            i.follow_screen();
+            i.load_backdrop();
+            // SAFETY: our own window.
+            unsafe {
+                let _ = ShowWindow(
+                    i.pane.hwnd,
+                    if i.pane.fullscreen {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+            }
+        });
+        self.turn_to(worked_on);
     }
 
     /// Takes over the scaling of the screen the island is on now.
     fn follow_screen(&mut self) {
         let scale = self.screen().scale;
-        if scale != self.scale {
-            self.scale = scale;
-            self.lines.clear();
-            // At another scale the pictures need another size.
-            self.pictured.clear();
-            self.motion.finish();
+        if scale != self.pane.scale {
+            self.pane.scale = scale;
+            self.pane.lines.clear();
+            self.pane.motion.finish();
         }
-        self.dirty = true;
+        self.pane.dirty = true;
     }
 
     /// Where an island of this size goes: its middle, and the top of its window.
     fn position(&self, (w, h): (f32, f32)) -> (i32, i32) {
-        let (look, screen, scale) = (&self.state.look, self.screen(), self.scale);
+        let (look, screen, scale) = (&self.state.look, self.screen(), self.pane.scale);
         let area = &screen.area;
         // An island near the side or the bottom moves inward as it grows.
         let room = ((w / 2.0 + 10.0) * scale).min(screen.width() as f32 / 2.0);
@@ -603,16 +798,18 @@ impl Island {
     /// Moves the island to the pointer. Close to the top edge it attaches itself.
     fn drag_to(&mut self, p: POINT) {
         let under = self.screens.iter().position(|s| s.contains(p));
-        if let Some(i) = under.filter(|i| *i != self.state.screen) {
-            self.state.screen = i;
-            self.screen = Some(self.screens[i].name.clone());
+        // A screen with an island of its own does not need this one.
+        if let Some(i) = under.filter(|i| !self.state.chosen[*i]) {
+            self.state.chosen.swap(i, self.pane.screen);
+            self.pane.screen = i;
+            self.keep_screens();
             self.follow_screen();
         }
         let screen = self.screen();
         let x = (p.x - screen.area.left) as f32 / screen.width() as f32;
         // Held by its middle.
-        let y = (p.y - screen.area.top) as f32 - 11.0 * self.scale;
-        let y = if y < 14.0 * self.scale {
+        let y = (p.y - screen.area.top) as f32 - 11.0 * self.pane.scale;
+        let y = if y < 14.0 * self.pane.scale {
             0.0
         } else {
             y / screen.height() as f32
@@ -628,33 +825,42 @@ impl Island {
     fn load_backdrop(&mut self) {
         let style = self.state.look.style;
         if style.is_glass() {
-            if self.glazing || self.fullscreen {
+            if self.pane.glazing || self.pane.fullscreen {
                 return;
             }
-            self.glazing = true;
-            let (w, h) = (BACKDROP.0 * self.scale, BACKDROP.1 * self.scale);
-            let (x, y) = self.position(size(self.shape));
+            self.pane.glazing = true;
+            let (w, h) = (BACKDROP.0 * self.pane.scale, BACKDROP.1 * self.pane.scale);
+            let (x, y) = self.position(size(self.pane.shape));
             let area = glass::Area {
                 x: x - (w / 2.0) as i32,
                 y,
                 w: w as i32,
                 h: h as i32,
             };
-            glass::look(Notify::new(self.hwnd), self.hwnd, area, style, self.scale);
+            glass::look(
+                Notify::new(self.pane.hwnd),
+                self.pane.hwnd,
+                area,
+                style,
+                self.pane.scale,
+            );
         } else if let (Style::Picture, Some(path)) = (style, &self.picture) {
             let side = (PICTURE_SIDE, PICTURE_SIDE);
-            thumbs::load(Notify::new(self.hwnd), vec![path.clone()], side, |_, image| {
-                UiEvent::Picture(image)
-            });
+            thumbs::load(
+                Notify::new(self.pane.hwnd),
+                vec![path.clone()],
+                side,
+                |_, image| UiEvent::Picture(image),
+            );
         }
     }
 
     fn set_backdrop(&mut self, image: Image) {
         // Most of the time nothing behind the island has moved.
         if self.state.backdrop.as_ref().is_none_or(|old| old.px != image.px) {
-            self.state.backdrop = Some(image);
-            self.dirty = true;
-            if !self.running {
+            self.state.backdrop = Some(image.into());
+            self.pane.dirty = true;
+            if !self.pane.running {
                 self.paint(None);
             }
         }
@@ -663,14 +869,19 @@ impl Island {
     /// Asks for the pictures that are missing. Only while the shelf is on show, so
     /// that a shelf nobody looks at costs nothing.
     fn load_pictures(&mut self) {
-        self.pictured.retain(|p| self.state.shelf.contains(p));
-        let missing = |p: &&String| !self.pictured.contains(p);
+        if self.pictured.1 != self.pane.scale {
+            // At another scale the pictures need another size.
+            self.pictured = (Vec::new(), self.pane.scale);
+        }
+        let asked = &mut self.pictured.0;
+        asked.retain(|p| self.state.shelf.contains(p));
+        let missing = |p: &&String| !asked.contains(p);
         let paths: Vec<String> = self.state.shelf.iter().filter(missing).cloned().collect();
         if !paths.is_empty() {
-            self.pictured.extend(paths.iter().cloned());
-            let side = |v: f32| (v * self.scale).round() as u32;
+            asked.extend(paths.iter().cloned());
+            let side = |v: f32| (v * self.pane.scale).round() as u32;
             thumbs::load(
-                Notify::new(self.hwnd),
+                Notify::new(self.pane.hwnd),
                 paths,
                 (side(THUMB.0), side(THUMB.1)),
                 |path, image| UiEvent::Thumb { path, image },
@@ -680,12 +891,12 @@ impl Island {
 
     /// Starts moving toward a new shape from wherever the island is now.
     fn change_shape(&mut self, shape: Shape) {
-        let (from, to) = (self.shape, size(shape));
-        let now = (self.motion.width.value, self.motion.height.value);
-        self.shape = shape;
+        let (from, to) = (self.pane.shape, size(shape));
+        let now = (self.pane.motion.width.value, self.pane.motion.height.value);
+        self.pane.shape = shape;
         // The text of the old shape is not needed again soon.
-        self.lines.clear();
-        let m = &mut self.motion;
+        self.pane.lines.clear();
+        let m = &mut self.pane.motion;
         // A new turn on the way may still have the old shadow to show.
         let edge = if m.moving() { m.room.2 } else { 0.0 };
         (m.width.target, m.height.target) = to;
@@ -694,7 +905,7 @@ impl Island {
         // A little more for the overshoot.
         let edge = edge.max(a.0).max(b.0).max(a.1).max(b.1);
         m.room = (now.0.max(to.0) * 1.03, now.1.max(to.1) * 1.04, edge);
-        if let Some(surface) = self.surface.as_mut().filter(|_| self.animate) {
+        if let Some(surface) = self.pane.surface.as_mut().filter(|_| self.animate) {
             let canvas = surface.canvas();
             // Without the see-through edge, which would look like a frame inside.
             let px = canvas
@@ -711,16 +922,16 @@ impl Island {
                 old,
                 from,
                 shape,
-                self.art,
+                self.pane.art,
                 self.state.look.top(),
-                self.scale,
+                self.pane.scale,
             ));
             m.travel = Spring::between(0.0, 1.0);
         }
     }
 
     fn set_pointer(&mut self, pointer: Option<Action>) {
-        if pointer == self.pointer {
+        if pointer == self.pane.pointer {
             return;
         }
         if pointer.is_some() {
@@ -731,29 +942,29 @@ impl Island {
                     Some(Action::ShelfOpen(_) | Action::ClipCopy(_) | Action::ShelfRemove(_))
                 )
             };
-            let glow = if row(pointer) && row(self.pointer) {
+            let glow = if row(pointer) && row(self.pane.pointer) {
                 1.0
             } else {
                 0.0
             };
-            self.motion.glow = Spring::between(glow, 1.0);
+            self.pane.motion.glow = Spring::between(glow, 1.0);
         }
-        self.pointer = pointer;
-        self.dirty = true;
+        self.pane.pointer = pointer;
+        self.pane.dirty = true;
     }
 
     /// Draws now if everything stands still, or keeps the frames coming.
     fn refresh(&mut self) {
-        self.dirty = true;
+        self.pane.dirty = true;
         if !self.animate {
-            self.motion.finish();
+            self.pane.motion.finish();
         }
-        if !self.motion.moving() {
+        if !self.pane.motion.moving() {
             return self.paint(None);
         }
-        if !self.running {
-            self.running = true;
-            self.motion.last = Instant::now();
+        if !self.pane.running {
+            self.pane.running = true;
+            self.pane.motion.last = Instant::now();
             self.timer(TIMER_ANIMATE, FALLBACK_MS);
             self.next_frame();
         }
@@ -761,12 +972,12 @@ impl Island {
 
     fn next_frame(&mut self) {
         // Asked before moving on too, because the last frame of a change is a whole one.
-        let mut whole = self.motion.reshaping();
-        let tab = !self.motion.tab.settled(0.005);
-        self.motion.step();
-        whole |= self.motion.reshaping();
-        if !self.motion.moving() {
-            self.running = false;
+        let mut whole = self.pane.motion.reshaping();
+        let tab = !self.pane.motion.tab.settled(0.005);
+        self.pane.motion.step();
+        whole |= self.pane.motion.reshaping();
+        if !self.pane.motion.moving() {
+            self.pane.running = false;
             self.stop_timer(TIMER_ANIMATE);
         }
         self.paint(if whole { None } else { self.touched(tab) });
@@ -774,21 +985,21 @@ impl Island {
 
     /// The part that changes while only highlights move.
     fn touched(&self, tab: bool) -> Option<Rect> {
-        let lit = [self.pointer, self.sinking].into_iter().flatten();
-        let parts = lit.filter_map(|a| reach(self.shape, a));
-        let parts = parts.chain(tab_bar(self.shape).filter(|_| tab));
+        let lit = [self.pane.pointer, self.pane.sinking].into_iter().flatten();
+        let parts = lit.filter_map(|a| reach(self.pane.shape, a));
+        let parts = parts.chain(tab_bar(self.pane.shape).filter(|_| tab));
         parts.reduce(|a, b| a.join(b))
     }
 
     /// Draws the island, or only a part of it if nothing else has changed.
     fn paint(&mut self, only: Option<Rect>) {
-        if self.fullscreen {
+        if self.pane.fullscreen {
             return;
         }
-        let (middle, y) = self.position((self.motion.width.value, self.motion.height.value));
+        let (middle, y) = self.position((self.pane.motion.width.value, self.pane.motion.height.value));
         let screen = self.screen().width();
-        let m = &mut self.motion;
-        let (side, below) = margin(self.shape);
+        let m = &mut self.pane.motion;
+        let (side, below) = margin(self.pane.shape);
         let top = self.state.look.top();
         let (w, h) = if m.reshaping() {
             (m.room.0 + m.room.2 * 2.0, m.room.1 + m.room.2 + top)
@@ -796,34 +1007,36 @@ impl Island {
             (m.width.value + side * 2.0, m.height.value + below + top)
         };
         // The bitmap is only ever as large as the current shape needs.
-        let mut w = (w * self.scale).ceil() as i32;
+        let mut w = (w * self.pane.scale).ceil() as i32;
         w += (w ^ screen) & 1; // An exact middle keeps the edges sharp.
-        let h = (h * self.scale).ceil() as i32;
-        if self.surface.as_ref().is_none_or(|s| (s.w, s.h) != (w, h)) {
-            self.surface = Surface::new(w, h).ok();
-            self.dirty = true;
+        let h = (h * self.pane.scale).ceil() as i32;
+        if self.pane.surface.as_ref().is_none_or(|s| (s.w, s.h) != (w, h)) {
+            self.pane.surface = Surface::new(w, h).ok();
+            self.pane.dirty = true;
         }
-        let Some(surface) = &mut self.surface else { return };
+        let Some(surface) = &mut self.pane.surface else {
+            return;
+        };
         let frame = Frame {
-            shape: self.shape,
+            shape: self.pane.shape,
             size: (m.width.value.max(1.0), m.height.value.max(1.0)),
-            scale: self.scale,
+            scale: self.pane.scale,
             now: now(),
-            pointer: self.pointer,
+            pointer: self.pane.pointer,
             glow: m.glow.value,
-            pressed: self.sinking,
+            pressed: self.pane.sinking,
             sink: m.sink.value,
             tab: m.tab.value,
             travel: m.travel.value,
             lively: self.animate,
-            only: only.filter(|_| !self.dirty),
+            only: only.filter(|_| !self.pane.dirty),
         };
         let mut canvas = surface.canvas();
-        self.art = draw(
+        self.pane.art = draw(
             &self.state,
             &frame,
             m.transition.as_mut(),
-            &mut self.lines,
+            &mut self.pane.lines,
             &mut canvas,
         );
         let [left, top, right, bottom] = canvas.limits().map(|v| v as i32);
@@ -833,19 +1046,19 @@ impl Island {
             right,
             bottom,
         });
-        self.dirty = false;
-        let _ = surface.present(self.hwnd, POINT { x: middle - w / 2, y }, changed);
+        self.pane.dirty = false;
+        let _ = surface.present(self.pane.hwnd, POINT { x: middle - w / 2, y }, changed);
     }
 
     fn set_hovered(&mut self, hovered: bool) {
-        self.hover_pending = false;
+        self.pane.hover_pending = false;
         self.state.hovered = hovered;
         if hovered {
             self.timer(TIMER_HOVER, HOVER_CHECK_MS);
         } else {
             self.stop_timer(TIMER_HOVER);
-            self.pointer = None;
-            self.pressed = None;
+            self.pane.pointer = None;
+            self.pane.pressed = None;
         }
         self.update();
     }
@@ -868,24 +1081,24 @@ impl Island {
             self.drag_to(at);
             return None;
         }
-        if !self.state.hovered && !self.hover_pending && !self.busy {
-            self.hover_pending = true;
+        if !self.state.hovered && !self.pane.hover_pending && !self.busy {
+            self.pane.hover_pending = true;
             self.timer(TIMER_HOVER, HOVER_DELAY_MS);
             // Just in time for when it opens.
             if self.state.look.style.is_glass() {
                 self.load_backdrop();
             }
         }
-        if let (Some((Action::ShelfOpen(row), from)), true) = (self.pressed, left_down) {
+        if let (Some((Action::ShelfOpen(row), from)), true) = (self.pane.pressed, left_down) {
             // SAFETY: plain calls.
             let (dx, dy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
             if (p.x - from.x).abs() > dx || (p.y - from.y).abs() > dy {
-                self.pressed = None;
+                self.pane.pressed = None;
                 return self.state.file(row).cloned().map(Later::DragOut);
             }
         }
         let action = self.action_at(self.to_logical(p));
-        if action != self.pointer {
+        if action != self.pane.pointer {
             self.set_pointer(action);
             self.refresh();
         }
@@ -893,15 +1106,15 @@ impl Island {
     }
 
     fn press(&mut self, p: POINT) {
-        self.pressed = self.action_at(self.to_logical(p)).map(|a| (a, p));
-        if self.pressed.is_none() && self.state.look.manual() {
+        self.pane.pressed = self.action_at(self.to_logical(p)).map(|a| (a, p));
+        if self.pane.pressed.is_none() && self.state.look.manual() {
             let mut at = POINT::default();
             // SAFETY: fills in a local.
             let known = unsafe { GetCursorPos(&mut at) }.is_ok();
             self.dragging = known.then_some((at, false));
         }
-        self.sinking = self.pressed.map(|p| p.0);
-        self.motion.sink = Spring::between(0.0, 1.0);
+        self.pane.sinking = self.pane.pressed.map(|p| p.0);
+        self.pane.motion.sink = Spring::between(0.0, 1.0);
         self.refresh();
     }
 
@@ -910,9 +1123,9 @@ impl Island {
             return self.save();
         }
         // Even a quick tap goes all the way down before it springs back.
-        self.motion.sink = Spring::between(1.0, 0.0);
+        self.pane.motion.sink = Spring::between(1.0, 0.0);
         self.refresh();
-        let (pressed, _) = self.pressed.take()?;
+        let (pressed, _) = self.pane.pressed.take()?;
         if self.action_at(self.to_logical(p)) != Some(pressed) {
             return None;
         }
@@ -922,12 +1135,20 @@ impl Island {
             // It gets the answer, so it must not be sent away.
             self.hooks.retain(|h| h != hook);
         }
-        if let Action::Screen(_) = pressed {
-            self.screen = Some(self.screen().name.clone());
-            self.follow_screen();
+        if let Action::Show(Page::Settings) | Action::Tab(_) = pressed {
+            self.find_connections();
         }
-        if style != self.state.look.style || matches!(pressed, Action::Choose(..) | Action::Screen(_)) {
-            self.load_backdrop();
+        if let Action::Screen(_) = pressed {
+            self.keep_screens();
+            self.settle();
+        }
+        if style != self.state.look.style || matches!(pressed, Action::Choose(..)) {
+            self.each(|i| {
+                if i.state.look.style != style {
+                    i.state.backdrop = None;
+                }
+                i.load_backdrop();
+            });
         }
         self.update();
         match effect? {
@@ -950,7 +1171,7 @@ impl Island {
             calendar: self.calendar.clone(),
             look: self.state.look,
             picture: self.picture.clone(),
-            screen: self.screen.clone(),
+            screens: self.chosen.clone(),
         };
         let error = settings.save().err()?;
         Some(Later::Message(format!(
@@ -961,8 +1182,10 @@ impl Island {
     fn timer_fired(&mut self, id: usize) -> Option<Later> {
         match id {
             // The message loop does this better, unless another loop is running.
-            TIMER_ANIMATE if self.running && self.motion.last.elapsed().as_millis() > 25 => self.next_frame(),
-            TIMER_WAVE if !self.motion.reshaping() => self.paint(wave_spot(self.shape)),
+            TIMER_ANIMATE if self.pane.running && self.pane.motion.last.elapsed().as_millis() > 25 => {
+                self.next_frame()
+            }
+            TIMER_WAVE if !self.pane.motion.reshaping() => self.paint(wave_spot(self.pane.shape)),
             TIMER_CHANGE => self.update(),
             TIMER_GLASS => self.load_backdrop(),
             TIMER_HOOKS => self.check_hooks(),
@@ -972,13 +1195,13 @@ impl Island {
             }
             TIMER_CALENDAR => {
                 self.state.utc_offset_minutes = utc_offset_minutes();
-                calendar::refresh(Notify::new(self.hwnd), false);
+                calendar::refresh(Notify::new(self.root), false);
             }
-            TIMER_UPDATE => update::look(Notify::new(self.hwnd), false),
+            TIMER_UPDATE => update::look(Notify::new(self.root), false),
             TIMER_HOVER if self.busy || self.dragging.is_some() => {}
             TIMER_HOVER => {
                 let inside = self.pointer_inside();
-                if inside && self.hover_pending {
+                if inside && self.pane.hover_pending {
                     self.set_hovered(true);
                 } else if !inside {
                     self.set_hovered(false);
@@ -991,7 +1214,7 @@ impl Island {
 
     fn read_clipboard(&mut self) {
         let is_calendar = |text: &str| self.calendar.is_some() && calendar::clean_link(text) == self.calendar;
-        match clipboard::read(self.hwnd, false) {
+        match clipboard::read(self.pane.hwnd, false) {
             Ok(Some(text)) if !is_calendar(&text) => {
                 self.state.add_clip(text);
                 self.update();
@@ -1023,7 +1246,7 @@ impl Island {
             UiEvent::Track(track) => self.state.track = track,
             UiEvent::Thumb { path, image } => self.state.set_thumb(path, image),
             UiEvent::Glass(image) => {
-                self.glazing = false;
+                self.pane.glazing = false;
                 // The person may have chosen something else meanwhile.
                 if let Some(image) = image.filter(|_| self.state.look.style.is_glass()) {
                     self.set_backdrop(image);
@@ -1033,7 +1256,7 @@ impl Island {
             UiEvent::PictureChosen(path) => {
                 self.picture = Some(path);
                 self.state.has_picture = true;
-                self.load_backdrop();
+                self.each(Self::load_backdrop);
                 return self.save();
             }
             UiEvent::Picture(mut image) => {
@@ -1124,27 +1347,49 @@ impl Island {
         }
         let failed = self.save();
         if failed.is_none() && self.calendar.is_some() {
-            calendar::refresh(Notify::new(self.hwnd), true);
+            calendar::refresh(Notify::new(self.root), true);
         }
         self.update();
         failed
     }
 
+    /// Another window has gone full screen, or no longer is.
     fn set_fullscreen(&mut self, fullscreen: bool) {
-        self.fullscreen = fullscreen;
+        let covered = fullscreen.then(covered_area).flatten();
+        self.each(|i| {
+            // Without knowing where, it is safer to be gone everywhere.
+            let here = covered.is_none_or(|a| a == i.screen().area);
+            i.pane.fullscreen = fullscreen && here;
+            // SAFETY: our own window.
+            unsafe {
+                let _ = ShowWindow(
+                    i.pane.hwnd,
+                    if i.pane.fullscreen {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+            }
+        });
         self.update();
-        // SAFETY: our own window.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, if fullscreen { SW_HIDE } else { SW_SHOWNOACTIVATE });
-        }
     }
+}
+
+/// The screen that the window in front covers completely.
+fn covered_area() -> Option<RECT> {
+    let mut r = RECT::default();
+    // SAFETY: fills in a local.
+    unsafe { GetWindowRect(GetForegroundWindow(), &mut r).ok()? };
+    let covers = |a: &RECT| r.left <= a.left && r.top <= a.top && r.right >= a.right && r.bottom >= a.bottom;
+    screens::all().into_iter().map(|s| s.area).find(covers)
 }
 
 // What the drop target needs. It runs on the window's thread.
 
 /// Returns whether the island accepts the drag.
-pub fn drag_over(inside: bool) -> bool {
-    with(|i| {
+pub fn drag_over(hwnd: HWND, inside: bool) -> bool {
+    at(hwnd, |i| {
         // A file from the shelf is already here.
         let accept = inside && !i.busy;
         i.state.dragging = accept;
@@ -1157,17 +1402,17 @@ pub fn drag_over(inside: bool) -> bool {
     .unwrap_or(false)
 }
 
-pub fn is_dragging() -> bool {
-    with(|i| i.state.dragging).unwrap_or(false)
+pub fn is_dragging(hwnd: HWND) -> bool {
+    at(hwnd, |i| i.state.dragging).unwrap_or(false)
 }
 
-pub fn dropped(paths: Vec<String>) {
-    let later = with(|i| {
+pub fn dropped(hwnd: HWND, paths: Vec<String>) {
+    let later = at(hwnd, |i| {
         i.state.add_files(paths);
         i.set_hovered(true);
         i.save()
     });
-    if let Some((hwnd, later)) = with(|i| i.hwnd).zip(later.flatten()) {
+    if let Some(later) = later.flatten() {
         run_later(hwnd, later);
     }
 }
@@ -1176,6 +1421,11 @@ fn run_later(hwnd: HWND, later: Later) {
     with(|i| i.busy = true);
     let mut next = None;
     match later {
+        Later::Do(Effect::Connect(agent)) => {
+            let files = claude::settings_files(agent);
+            next = connect(hwnd, agent, &files, !claude::connected(&files));
+        }
+        Later::Do(Effect::Calendar) => next = switch_calendar(hwnd),
         Later::Do(effect) => do_effect(hwnd, effect),
         Later::DragOut(path) => {
             // SAFETY: gives the mouse back before the drag takes it.
@@ -1192,7 +1442,7 @@ fn run_later(hwnd: HWND, later: Later) {
         Later::Offer => offer_update(hwnd),
         // SAFETY: our own window. The message loop ends, and `run` starts the new version.
         Later::Restart => unsafe {
-            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(root());
         },
     }
     with(|i| i.busy = false);
@@ -1212,7 +1462,7 @@ fn offer_update(hwnd: HWND) {
     );
     // The answer can take a while, so look again before starting.
     if confirm(hwnd, &question) && with(|i| !std::mem::replace(&mut i.updating, true)) == Some(true) {
-        update::fetch(Notify::new(hwnd));
+        update::fetch(Notify::new(root()));
     }
 }
 
@@ -1247,13 +1497,15 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             }
         }
         Effect::Update => offer_update(hwnd),
+        Effect::CheckUpdate => update::look(Notify::new(root()), true),
         Effect::PickPicture => {
             if let Some(Later::Message(text)) = with(|i| i.save()).flatten() {
                 message(Some(hwnd), &text);
             }
-            thumbs::choose_picture(Notify::new(hwnd));
+            thumbs::choose_picture(Notify::new(root()));
         }
-        // Handled where the click was.
+        // Handled before it gets here.
+        Effect::Connect(_) | Effect::Calendar => {}
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save => {}
     }
 }
@@ -1333,18 +1585,7 @@ fn menu(hwnd: HWND) -> Option<Later> {
     match chosen {
         MENU_CLAUDE => connect(hwnd, Agent::Claude, &claude_files, !with_claude),
         MENU_CODEX => connect(hwnd, Agent::Codex, &codex_files, !with_codex),
-        MENU_CALENDAR => {
-            let link = clipboard::read(hwnd, true).ok().flatten();
-            let Some(link) = link.as_deref().and_then(calendar::clean_link) else {
-                return Some(Later::Message(
-                    "Copy your calendar's private iCal link first, then choose this again.\n\n\
-                     Google Calendar: Settings, your calendar, \"Secret address in iCal format\".\n\
-                     Outlook: Settings, Shared calendars, Publish a calendar, the ICS link."
-                        .into(),
-                ));
-            };
-            with(|i| i.set_calendar(Some(link))).flatten()
-        }
+        MENU_CALENDAR => use_calendar(hwnd),
         MENU_CALENDAR_OFF => with(|i| i.set_calendar(None)).flatten(),
         MENU_CLEAR => {
             with(|i| {
@@ -1355,18 +1596,40 @@ fn menu(hwnd: HWND) -> Option<Later> {
         }
         MENU_UPDATE if offered.is_some() => Some(Later::Offer),
         MENU_UPDATE => {
-            update::look(Notify::new(hwnd), true);
+            update::look(Notify::new(root()), true);
             None
         }
         MENU_QUIT => {
             // SAFETY: our own window.
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                let _ = DestroyWindow(root());
             }
             None
         }
         _ => None,
     }
+}
+
+/// Uses the calendar link that was copied.
+fn use_calendar(hwnd: HWND) -> Option<Later> {
+    let link = clipboard::read(hwnd, true).ok().flatten();
+    let Some(link) = link.as_deref().and_then(calendar::clean_link) else {
+        return Some(Later::Message(
+            "Copy your calendar's private iCal link first, then choose this again.\n\n\
+             Google Calendar: Settings, your calendar, \"Secret address in iCal format\".\n\
+             Outlook: Settings, Shared calendars, Publish a calendar, the ICS link."
+                .into(),
+        ));
+    };
+    with(|i| i.set_calendar(Some(link))).flatten()
+}
+
+fn switch_calendar(hwnd: HWND) -> Option<Later> {
+    if !with(|i| i.calendar.is_some())? {
+        return use_calendar(hwnd);
+    }
+    let sure = confirm(hwnd, "Remove your calendar from the island?");
+    sure.then(|| with(|i| i.set_calendar(None)).flatten()).flatten()
 }
 
 fn connect(hwnd: HWND, agent: Agent, files: &[std::path::PathBuf], add: bool) -> Option<Later> {
@@ -1398,6 +1661,10 @@ fn connect(hwnd: HWND, agent: Agent, files: &[std::path::PathBuf], add: bool) ->
                 .map(|e| format!("\n{}: {e}", f.display()))
         })
         .collect();
+    with(|i| {
+        i.find_connections();
+        i.update();
+    });
     let text = match (errors.is_empty(), add) {
         (false, _) => format!("These files were left as they were:\n{errors}"),
         (true, true) => format!("{name} is connected."),
@@ -1416,10 +1683,10 @@ fn point(l: LPARAM) -> POINT {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let mut handled = LRESULT(0);
     let later = match msg {
-        WM_TIMER => with(|i| i.timer_fired(wp.0)).flatten(),
-        WM_MOUSEMOVE => with(|i| i.mouse_move(point(lp), wp.0 & 1 != 0)).flatten(),
+        WM_TIMER => at(hwnd, |i| i.timer_fired(wp.0)).flatten(),
+        WM_MOUSEMOVE => at(hwnd, |i| i.mouse_move(point(lp), wp.0 & 1 != 0)).flatten(),
         WM_LBUTTONDOWN => {
-            with(|i| {
+            at(hwnd, |i| {
                 let p = point(lp);
                 i.press(p);
             });
@@ -1429,7 +1696,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONUP => {
             // Before the capture ends, because that ends a drag too.
-            let later = with(|i| i.click(point(lp))).flatten();
+            let later = at(hwnd, |i| i.click(point(lp))).flatten();
             // SAFETY: undoes the capture above.
             unsafe {
                 let _ = ReleaseCapture();
@@ -1438,7 +1705,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_RBUTTONUP => Some(Later::Menu),
         WM_MOUSEWHEEL => {
-            with(|i| {
+            at(hwnd, |i| {
                 let notches = ((wp.0 >> 16) as i16).signum() as i32;
                 i.state.scroll_by(-notches);
                 i.update();
@@ -1450,7 +1717,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             None
         }
         WM_CLIPBOARDUPDATE => {
-            with(|i| {
+            at(hwnd, |i| {
                 i.clipboard_tries = 0;
                 i.read_clipboard();
             });
@@ -1458,43 +1725,43 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_POWERBROADCAST => {
             handled = LRESULT(1);
-            with(Island::read_power);
+            at(hwnd, Island::read_power);
             None
         }
         WM_TIMECHANGE => {
-            with(|i| {
+            at(hwnd, |i| {
                 i.state.utc_offset_minutes = utc_offset_minutes();
                 i.update();
             });
             None
         }
         WM_SETTINGCHANGE => {
-            with(|i| {
+            at(hwnd, |i| {
                 i.animate = animations_on();
                 i.update();
             });
             None
         }
         WM_CAPTURECHANGED => {
-            with(|i| i.dragging = None);
+            at(hwnd, |i| i.dragging = None);
             None
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
-            with(|i| {
+            at(hwnd, |i| {
                 i.find_screens();
                 i.update();
             });
             None
         }
         WM_APPBAR if wp.0 as u32 == ABN_FULLSCREENAPP => {
-            with(|i| i.set_fullscreen(lp.0 != 0));
+            at(hwnd, |i| i.set_fullscreen(lp.0 != 0));
             None
         }
         WM_COPYDATA => {
             // SAFETY: this is such a message.
             let text = unsafe { claude::received(lp) };
             if let Some(event) = text.as_deref().and_then(Event::decode) {
-                let shown = with(|i| {
+                let shown = at(hwnd, |i| {
                     // SAFETY: plain call.
                     let front = unsafe { GetForegroundWindow() }.0 as usize as u64;
                     let in_view = event.window != 0 && event.window == front;
@@ -1508,9 +1775,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_UI_EVENT => {
             // SAFETY: `Notify::send` made this box and gave it away.
             let event = unsafe { Box::from_raw(lp.0 as *mut UiEvent) };
-            with(|i| i.ui_event(*event)).flatten()
+            at(hwnd, |i| i.ui_event(*event)).flatten()
         }
-        WM_DESTROY => {
+        WM_RETIRE => {
+            // SAFETY: undoes what `make_window` did.
+            unsafe {
+                let _ = RevokeDragDrop(hwnd);
+                let _ = DestroyWindow(hwnd);
+            }
+            None
+        }
+        WM_DESTROY if hwnd == root() => {
             // SAFETY: undoes what `start` registered.
             unsafe {
                 let _ = RevokeDragDrop(hwnd);

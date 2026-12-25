@@ -4,8 +4,9 @@
 use crate::ask::{Answer, Ask, Question};
 use crate::calendar::Meeting;
 use crate::canvas::Image;
-use crate::claude::{Event, Kind};
+use crate::claude::{Agent, Event, Kind};
 use crate::look::{Choice, Look, Style};
+use std::rc::Rc;
 
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
@@ -181,6 +182,35 @@ pub enum Page {
     Settings,
 }
 
+/// A part of the settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Look,
+    Place,
+    Claude,
+    App,
+}
+
+/// What the settings say about things outside the island.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Links {
+    pub claude: bool,
+    /// Nothing if Codex is not on this computer.
+    pub codex: Option<bool>,
+    pub calendar: bool,
+    pub updates: Updates,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Updates {
+    #[default]
+    None,
+    /// The newer version that was found.
+    Found(String),
+    Installing,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Previous,
@@ -203,6 +233,12 @@ pub enum Action {
     Choose(Choice, usize),
     /// Counted from the left.
     Screen(usize),
+    Tab(Tab),
+    /// Connect or disconnect.
+    Connect(Agent),
+    Calendar,
+    ForgetClips,
+    CheckUpdate,
     /// Answers to a permission request.
     Allow,
     Always,
@@ -236,6 +272,10 @@ pub enum Effect {
     Save,
     PickPicture,
     Update,
+    CheckUpdate,
+    Connect(Agent),
+    /// Use the copied link, or forget the one in use.
+    Calendar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -250,6 +290,10 @@ pub struct Body {
     pub adjust: bool,
     /// Screens to choose from, or 0 when there is only one.
     pub screens: usize,
+    /// The part of the settings on show.
+    pub tab: Tab,
+    /// Codex is on this computer.
+    pub codex: bool,
 }
 
 /// The alert at the top of the open island.
@@ -349,11 +393,11 @@ impl Focus {
 pub struct State {
     pub look: Look,
     /// What the island is filled with, toned already: what is behind glass, or a picture.
-    pub backdrop: Option<Image>,
+    pub backdrop: Option<Rc<Image>>,
     /// The width of each screen for a height of 1, from left to right.
     pub screens: Vec<f32>,
-    /// The one the island is on.
-    pub screen: usize,
+    /// Which of them have an island. At least one does.
+    pub chosen: Vec<bool>,
     /// The person has chosen a picture before.
     pub has_picture: bool,
     pub track: Option<Track>,
@@ -362,6 +406,8 @@ pub struct State {
     pub accent: Option<u32>,
     pub alerts: Vec<Alert>,
     pub page: Page,
+    pub tab: Tab,
+    pub links: Links,
     /// The pointer is on the island.
     pub hovered: bool,
     /// Files are being dragged over the island.
@@ -469,6 +515,8 @@ impl State {
                     2.. if self.page == Page::Settings => self.screens.len().min(SCREEN_COUNT),
                     _ => 0,
                 },
+                tab: self.tab,
+                codex: self.links.codex.is_some(),
             });
             return Shape::Open { alert, body };
         }
@@ -793,6 +841,17 @@ impl State {
             }
             Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
             Action::Show(page) => self.show(page),
+            Action::Tab(tab) => self.tab = tab,
+            Action::Connect(agent) => return Some(Effect::Connect(agent)),
+            Action::Calendar => return Some(Effect::Calendar),
+            Action::ForgetClips => self.clear_clips(),
+            Action::CheckUpdate => {
+                return match self.links.updates {
+                    Updates::None => Some(Effect::CheckUpdate),
+                    Updates::Found(_) => Some(Effect::Update),
+                    Updates::Installing => None,
+                };
+            }
             Action::ShelfOpen(tile) => return self.file(tile).cloned().map(Effect::OpenFile),
             Action::ShelfRemove(tile) => {
                 let index = self.first_item() + tile;
@@ -826,7 +885,12 @@ impl State {
                 return Some(Effect::Save);
             }
             Action::Screen(i) => {
-                self.screen = i.min(self.screens.len().saturating_sub(1));
+                let others = (0..self.chosen.len()).any(|n| n != i && self.chosen[n]);
+                let chosen = self.chosen.get_mut(i)?;
+                if *chosen && !others {
+                    return None;
+                }
+                *chosen = !*chosen;
                 return Some(Effect::Save);
             }
             Action::FocusToggle => self.focus.toggle(now),
@@ -917,7 +981,8 @@ impl State {
         let front = self
             .alert()
             .and_then(|a| Some((a.session()?.reply, a.reply.as_ref()?.step)));
-        let (hook, step) = front.unwrap_or_default();
+        // A short notice in front does not make the card behind it new.
+        let Some((hook, step)) = front else { return };
         if (hook, step) != (self.facing.0, self.facing.1) {
             self.facing = (hook, step, now);
         }
@@ -1164,6 +1229,20 @@ mod tests {
         };
         assert_eq!(answer, Answer::Picked(vec![vec![1], vec![0]]));
         assert!(s.alerts.is_empty());
+    }
+
+    #[test]
+    fn one_screen_always_keeps_its_island() {
+        let mut s = State {
+            chosen: vec![true, false],
+            ..Default::default()
+        };
+        assert_eq!(s.act(Action::Screen(0), 0), None, "the last one stays");
+        assert_eq!(s.act(Action::Screen(1), 0), Some(Effect::Save));
+        assert_eq!(s.chosen, [true, true]);
+        s.act(Action::Screen(0), 0);
+        assert_eq!(s.chosen, [false, true]);
+        assert_eq!(s.act(Action::Screen(5), 0), None);
     }
 
     #[test]

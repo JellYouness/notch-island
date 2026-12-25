@@ -17,7 +17,14 @@ const FILES: FORMATETC = FORMATETC {
 };
 
 #[implement(IDropTarget)]
-pub struct Target;
+pub struct Target(pub isize);
+
+impl Target {
+    /// The window it belongs to.
+    fn window(&self) -> HWND {
+        HWND(self.0 as *mut _)
+    }
+}
 
 /// Asks for a copy, because a "move" would make the source delete its file.
 /// The shelf only remembers where the file is.
@@ -59,7 +66,7 @@ impl IDropTarget_Impl for Target_Impl {
         unsafe {
             // "No" is S_FALSE, which also counts as success, so compare exactly.
             let has_files = data.as_ref().is_some_and(|d| d.QueryGetData(&FILES) == S_OK);
-            let accept = has_files && island::drag_over(true);
+            let accept = has_files && island::drag_over(self.window(), true);
             *out = if accept { effect(*out) } else { DROPEFFECT_NONE };
         }
         Ok(())
@@ -68,7 +75,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
         // SAFETY: as above.
         unsafe {
-            *out = if island::is_dragging() {
+            *out = if island::is_dragging(self.window()) {
                 effect(*out)
             } else {
                 DROPEFFECT_NONE
@@ -78,7 +85,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        island::drag_over(false);
+        island::drag_over(self.window(), false);
         Ok(())
     }
 
@@ -89,12 +96,12 @@ impl IDropTarget_Impl for Target_Impl {
         _: &POINTL,
         out: *mut DROPEFFECT,
     ) -> Result<()> {
-        let accept = island::is_dragging();
-        island::drag_over(false);
+        let accept = island::is_dragging(self.window());
+        island::drag_over(self.window(), false);
         // SAFETY: as above.
         unsafe { *out = if accept { effect(*out) } else { DROPEFFECT_NONE } };
         if let (true, Some(data)) = (accept, data.as_ref()) {
-            island::dropped(paths(data)?);
+            island::dropped(self.window(), paths(data)?);
         }
         Ok(())
     }

@@ -124,7 +124,7 @@ impl Choice {
     pub fn label(self) -> &'static str {
         match self {
             Choice::Shape => "Shape",
-            Choice::Place => "Place",
+            Choice::Place => "Position",
             Choice::Music => "Music pill",
             Choice::Alerts => "Alerts",
         }
