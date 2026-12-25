@@ -332,9 +332,6 @@ fn profiles() -> Vec<Profile> {
         (Agent::Claude, "Work", ".claude-work-be5f86", true),
         (Agent::Claude, "Goodprint", "goodprint\\.claude", false),
         (Agent::Claude, "Personal", ".claude-personal", false),
-        (Agent::Claude, "School", ".claude-school", false),
-        (Agent::Claude, "Test", ".claude-test", false),
-        (Agent::Claude, "Old", ".claude-old", false),
         (Agent::Codex, "Default", ".codex", false),
     ]
     .map(|(agent, name, folder, connected)| Profile {
@@ -362,7 +359,7 @@ fn scenes() -> [Scene; 35] {
             open(s, Page::Settings);
             s.act(Action::Tab(Tab::Claude), NOW);
             s.act(Action::Assistant(Some(Agent::Claude)), NOW);
-            Some(Action::Connect(2))
+            Some(Action::Connect(1))
         },
         |s| {
             s.links.profiles = profiles();
