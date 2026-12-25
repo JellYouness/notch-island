@@ -1,6 +1,6 @@
 {
-  "version": "0.3.0",
-  "file": "notch-island-0.3.0.exe",
-  "sha256": "f0efd2fa498e36b274fa9c010e4b98e5d850b5853bf3660e0afbf2802b0e4b4b",
-  "notes": "Glass and colours in settings, file previews on the shelf, and much smaller pills."
+  "version": "0.4.0",
+  "file": "notch-island-0.4.0.exe",
+  "sha256": "b0ddee0bc06ab0f36e366a15dea7594ec5d8eda7692539b07b686bbdbdd68c9f",
+  "notes": "Drag the island anywhere, choose its screen, and no more shifting text in settings."
 }
