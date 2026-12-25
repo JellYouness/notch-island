@@ -9,13 +9,13 @@ use crate::text::Gdi;
 use crate::update::{self, Offer};
 use crate::{claude, clipboard, drag, glass, thumbs};
 use island_core::canvas::{Image, Rect};
-use island_core::claude::Event;
+use island_core::claude::{Agent, Event};
 use island_core::look::Style;
 use island_core::motion::{Feel, Spring};
 use island_core::state::{Action, Effect, Page, Shape, State};
 use island_core::view::{
-    ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, margin, reach, size, tab_bar,
-    targets, wave_spot,
+    ArtSpot, BACKDROP, Frame, Lines, PAGES, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
+    tab_bar, targets, wave_spot,
 };
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
@@ -23,7 +23,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::DataExchange::{AddClipboardFormatListener, COPYDATASTRUCT};
+use windows::Win32::System::DataExchange::AddClipboardFormatListener;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::Power::{
@@ -36,7 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
 pub const CLASS: PCWSTR = w!("NotchIslandWindow");
-const TITLE: PCWSTR = w!("Notch Island");
+const TITLE: PCWSTR = w!("Jazeera Notch");
 
 const WM_APPBAR: u32 = WM_APP + 2;
 
@@ -48,6 +48,7 @@ const TIMER_CLIPBOARD: usize = 5;
 const TIMER_WAVE: usize = 6;
 const TIMER_UPDATE: usize = 7;
 const TIMER_GLASS: usize = 8;
+const TIMER_HOOKS: usize = 9;
 
 /// Opening has a little life in it. Closing just gets out of the way.
 const OPENING: Feel = Feel {
@@ -78,6 +79,8 @@ const HOVER_CHECK_MS: u32 = 120;
 const CALENDAR_MS: u32 = 10 * 60 * 1000;
 /// How often glass follows what is behind it, while there is any on show.
 const GLASS_MS: u32 = 1000;
+/// How soon a question leaves the island after it was answered elsewhere.
+const HOOKS_MS: u32 = 700;
 /// Large enough for the longest side of a backdrop at 200% scaling.
 const PICTURE_SIDE: u32 = 800;
 const UPDATE_MS: u32 = 24 * 60 * 60 * 1000;
@@ -88,6 +91,7 @@ const MENU_CALENDAR_OFF: usize = 3;
 const MENU_CLEAR: usize = 4;
 const MENU_QUIT: usize = 5;
 const MENU_UPDATE: usize = 6;
+const MENU_CODEX: usize = 7;
 
 /// Everything that moves. Values are logical units, or 0 to 1.
 struct Motion {
@@ -199,6 +203,8 @@ struct Island {
     updating: bool,
     /// The window is closing to make way for the new version.
     restart: bool,
+    /// The hooks that wait for an answer.
+    hooks: Vec<u64>,
 }
 
 /// Work that runs its own message loop or calls into other programs, and so must
@@ -234,7 +240,10 @@ pub fn run(updated: bool) {
         return;
     }
     if let Err(e) = start(updated) {
-        message(None, &format!("The island could not start.\n\n{}", e.message()));
+        message(
+            None,
+            &format!("Jazeera Notch could not start.\n\n{}", e.message()),
+        );
     }
     if with(|i| i.restart) == Some(true) {
         let start = |program| {
@@ -245,7 +254,7 @@ pub fn run(updated: bool) {
         if std::env::current_exe().and_then(start).is_err() {
             message(
                 None,
-                "The new version is installed. Start the island again to use it.",
+                "The new version is installed. Start Jazeera Notch again to use it.",
             );
         }
     }
@@ -330,6 +339,7 @@ fn start(updated: bool) -> Result<()> {
             offer: None,
             updating: false,
             restart: false,
+            hooks: Vec::new(),
         };
         let has_calendar = island.calendar.is_some();
         ISLAND.set(Some(island));
@@ -353,6 +363,7 @@ fn start(updated: bool) -> Result<()> {
             calendar::refresh(notify, false);
             SetTimer(Some(hwnd), TIMER_CALENDAR, CALENDAR_MS, None);
         }
+        claude::refresh();
         update::look(notify, false);
         SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
 
@@ -479,6 +490,8 @@ impl Island {
     fn update(&mut self) {
         let now = now();
         self.state.tick(now);
+        self.release_hooks();
+        lay_out(&mut self.state, &mut self.lines);
         let shape = self.state.shape(now);
         if shape != self.shape {
             self.change_shape(shape);
@@ -509,6 +522,34 @@ impl Island {
             self.stop_timer(TIMER_WAVE);
         }
         self.refresh();
+    }
+
+    /// Lets go of the hooks whose question is no longer on the island.
+    fn release_hooks(&mut self) {
+        let now: Vec<u64> = self.state.hooks().collect();
+        for hook in self.hooks.iter().filter(|h| !now.contains(h)) {
+            // SAFETY: a stale handle makes this call fail, nothing more.
+            unsafe {
+                let _ = PostMessageW(Some(window(*hook)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        if now.is_empty() {
+            self.stop_timer(TIMER_HOOKS);
+        } else if self.hooks.is_empty() {
+            self.timer(TIMER_HOOKS, HOOKS_MS);
+        }
+        self.hooks = now;
+    }
+
+    /// Notices questions that were answered elsewhere, because their hook has ended.
+    fn check_hooks(&mut self) {
+        // SAFETY: plain call.
+        let gone = |h: &&u64| !unsafe { IsWindow(Some(window(**h))) }.as_bool();
+        let gone: Vec<u64> = self.hooks.iter().filter(gone).copied().collect();
+        if !gone.is_empty() {
+            gone.into_iter().for_each(|h| self.state.hook_gone(h));
+            self.update();
+        }
     }
 
     /// The screen the island is on.
@@ -877,6 +918,10 @@ impl Island {
         }
         let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
+        if let Some(Effect::Answer { hook, .. }) = &effect {
+            // It gets the answer, so it must not be sent away.
+            self.hooks.retain(|h| h != hook);
+        }
         if let Action::Screen(_) = pressed {
             self.screen = Some(self.screen().name.clone());
             self.follow_screen();
@@ -920,6 +965,7 @@ impl Island {
             TIMER_WAVE if !self.motion.reshaping() => self.paint(wave_spot(self.shape)),
             TIMER_CHANGE => self.update(),
             TIMER_GLASS => self.load_backdrop(),
+            TIMER_HOOKS => self.check_hooks(),
             TIMER_CLIPBOARD => {
                 self.stop_timer(TIMER_CLIPBOARD);
                 self.read_clipboard();
@@ -1160,8 +1206,8 @@ fn offer_update(hwnd: HWND) {
         return;
     };
     let question = format!(
-        "Install version {}?\n\n{}\n\nThe island restarts by itself. Your shelf, calendar and Claude Code \
-         connection stay. Clipboard history and a running focus timer start over.",
+        "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Your shelf, calendar and \
+         connections stay. Clipboard history and a running focus timer start over.",
         offer.version, offer.notes
     );
     // The answer can take a while, so look again before starting.
@@ -1183,14 +1229,21 @@ fn do_effect(hwnd: HWND, effect: Effect) {
                 message(Some(hwnd), &format!("This file is no longer there:\n{target}"));
             }
         }
-        Effect::ShowWindow(target) => {
-            let target = HWND(target as usize as *mut _);
-            // SAFETY: a stale handle makes these calls fail, nothing more.
-            unsafe {
-                if IsIconic(target).as_bool() {
-                    let _ = ShowWindow(target, SW_RESTORE);
+        Effect::ShowWindow(target) => bring_up(window(target)),
+        Effect::Answer {
+            hook,
+            answer,
+            window: session,
+        } => {
+            // For example because the session runs as administrator.
+            if !claude::send(window(hook), &answer.encode()) {
+                if session != 0 {
+                    bring_up(window(session));
                 }
-                let _ = SetForegroundWindow(target);
+                message(
+                    Some(hwnd),
+                    "Your answer did not arrive. Please answer in the session's own window.",
+                );
             }
         }
         Effect::Update => offer_update(hwnd),
@@ -1202,6 +1255,20 @@ fn do_effect(hwnd: HWND, effect: Effect) {
         }
         // Handled where the click was.
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save => {}
+    }
+}
+
+fn window(handle: u64) -> HWND {
+    HWND(handle as usize as *mut _)
+}
+
+fn bring_up(target: HWND) {
+    // SAFETY: a stale handle makes these calls fail, nothing more.
+    unsafe {
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(target);
     }
 }
 
@@ -1220,8 +1287,9 @@ fn open(hwnd: HWND, target: &str) {
 }
 
 fn menu(hwnd: HWND) -> Option<Later> {
-    let files = claude::settings_files();
-    let connected = claude::connected(&files);
+    let claude_files = claude::settings_files(Agent::Claude);
+    let codex_files = claude::settings_files(Agent::Codex);
+    let (with_claude, with_codex) = (claude::connected(&claude_files), claude::connected(&codex_files));
     let (has_calendar, updating) = with(|i| (i.calendar.is_some(), i.updating))?;
     let offered = with(|i| i.offer.as_ref().map(|o| o.version.clone())).flatten();
     let update_text = HSTRING::from(match &offered {
@@ -1235,10 +1303,15 @@ fn menu(hwnd: HWND) -> Option<Later> {
         let add = |id: usize, text: PCWSTR| {
             let _ = AppendMenuW(menu, MF_STRING, id, text);
         };
-        if connected {
+        if with_claude {
             add(MENU_CLAUDE, w!("Disconnect Claude Code"));
         } else {
             add(MENU_CLAUDE, w!("Connect Claude Code..."));
+        }
+        if with_codex {
+            add(MENU_CODEX, w!("Disconnect Codex"));
+        } else if !codex_files.is_empty() {
+            add(MENU_CODEX, w!("Connect Codex..."));
         }
         add(MENU_CALENDAR, w!("Use the calendar link I copied"));
         if has_calendar {
@@ -1248,7 +1321,7 @@ fn menu(hwnd: HWND) -> Option<Later> {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let state = if updating { MF_GRAYED } else { MF_ENABLED };
         let _ = AppendMenuW(menu, MF_STRING | state, MENU_UPDATE, &update_text);
-        add(MENU_QUIT, w!("Quit"));
+        add(MENU_QUIT, w!("Quit Jazeera Notch"));
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
         // Without this the menu would not close when clicking elsewhere.
@@ -1258,7 +1331,8 @@ fn menu(hwnd: HWND) -> Option<Later> {
         chosen.0 as usize
     };
     match chosen {
-        MENU_CLAUDE => connect_claude(hwnd, &files, !connected),
+        MENU_CLAUDE => connect(hwnd, Agent::Claude, &claude_files, !with_claude),
+        MENU_CODEX => connect(hwnd, Agent::Codex, &codex_files, !with_codex),
         MENU_CALENDAR => {
             let link = clipboard::read(hwnd, true).ok().flatten();
             let Some(link) = link.as_deref().and_then(calendar::clean_link) else {
@@ -1295,12 +1369,23 @@ fn menu(hwnd: HWND) -> Option<Later> {
     }
 }
 
-fn connect_claude(hwnd: HWND, files: &[std::path::PathBuf], add: bool) -> Option<Later> {
+fn connect(hwnd: HWND, agent: Agent, files: &[std::path::PathBuf], add: bool) -> Option<Later> {
     let list: String = files.iter().map(|f| format!("\n{}", f.display())).collect();
+    let (name, after) = match agent {
+        Agent::Claude => (
+            "Claude Code",
+            "Claude's own prompt still appears too. Sessions that are already open may need a restart.",
+        ),
+        Agent::Codex => (
+            "Codex",
+            "Codex asks once whether you trust the new hooks, the next time it starts. When you are looking at \
+             Codex, it asks there as before.",
+        ),
+    };
     let question = format!(
-        "This adds the island to Claude Code's hooks, so it can tell you when Claude needs you. \
-         It changes these files and keeps a copy of each one:\n{list}\n\n\
-         Sessions that are already open may need a restart."
+        "This adds Jazeera Notch to the hooks of {name}. You can then allow or deny what it wants to do and \
+         answer its questions from the island. It changes these files and keeps a copy of each one:\n{list}\n\n\
+         {after}"
     );
     if add && !confirm(hwnd, &question) {
         return None;
@@ -1308,15 +1393,15 @@ fn connect_claude(hwnd: HWND, files: &[std::path::PathBuf], add: bool) -> Option
     let errors: String = files
         .iter()
         .filter_map(|f| {
-            claude::change(f, add)
+            claude::change(f, agent, add)
                 .err()
                 .map(|e| format!("\n{}: {e}", f.display()))
         })
         .collect();
     let text = match (errors.is_empty(), add) {
         (false, _) => format!("These files were left as they were:\n{errors}"),
-        (true, true) => "Claude Code is connected.".into(),
-        (true, false) => "Claude Code is disconnected.".into(),
+        (true, true) => format!("{name} is connected."),
+        (true, false) => format!("{name} is disconnected."),
     };
     Some(Later::Message(text))
 }
@@ -1406,27 +1491,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             None
         }
         WM_COPYDATA => {
-            // SAFETY: Windows copied the sender's data into our process for the
-            // length of this message. It is checked before it is used.
-            let text = unsafe {
-                let data = &*(lp.0 as *const COPYDATASTRUCT);
-                (data.dwData == claude::COPY_ID && !data.lpData.is_null() && data.cbData < 64 * 1024).then(
-                    || {
-                        let bytes =
-                            std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
-                        String::from_utf8_lossy(bytes).into_owned()
-                    },
-                )
-            };
+            // SAFETY: this is such a message.
+            let text = unsafe { claude::received(lp) };
             if let Some(event) = text.as_deref().and_then(Event::decode) {
-                with(|i| {
+                let shown = with(|i| {
                     // SAFETY: plain call.
                     let front = unsafe { GetForegroundWindow() }.0 as usize as u64;
                     let in_view = event.window != 0 && event.window == front;
                     i.state.claude(event, now(), in_view);
                     i.update();
                 });
-                handled = LRESULT(1);
+                handled = LRESULT(shown.is_some() as isize);
             }
             None
         }

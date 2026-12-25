@@ -137,7 +137,7 @@ pub fn pick() -> i32 {
         lpstrFilter: w!("Pictures\0*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.heic;*.avif\0"),
         lpstrFile: PWSTR(path.as_mut_ptr()),
         nMaxFile: path.len() as u32,
-        lpstrTitle: w!("Choose a picture for the island"),
+        lpstrTitle: w!("Choose a picture for Jazeera Notch"),
         Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
         ..Default::default()
     };

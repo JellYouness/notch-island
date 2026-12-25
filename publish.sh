@@ -5,9 +5,9 @@ set -eu
 cd "$(dirname "$0")"
 to=$1
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
-file="notch-island-$version.exe"
-rm -f "$to"/notch-island-*.exe
-cp target/x86_64-pc-windows-gnu/release/notch-island.exe "$to/$file"
+file="jazeera-notch-$version.exe"
+rm -f "$to"/notch-island-*.exe "$to"/jazeera-notch-*.exe
+cp target/x86_64-pc-windows-gnu/release/jazeera-notch.exe "$to/$file"
 VERSION=$version FILE=$file NOTES=$2 SHA=$(sha256sum "$to/$file" | cut -d' ' -f1) python3 - > "$to/latest.json" <<'PY'
 import json, os
 e = os.environ

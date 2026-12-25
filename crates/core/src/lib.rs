@@ -3,6 +3,7 @@
 //! calendar feed says. A platform crate supplies the window, the text
 //! rasteriser and the system events.
 
+pub mod ask;
 pub mod calendar;
 pub mod canvas;
 pub mod claude;

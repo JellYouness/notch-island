@@ -1,6 +1,7 @@
 //! What the island knows, and which of its shapes that calls for.
 //! Every time is Unix time in milliseconds and is passed in.
 
+use crate::ask::{Answer, Ask, Question};
 use crate::calendar::Meeting;
 use crate::canvas::Image;
 use crate::claude::{Event, Kind};
@@ -10,7 +11,12 @@ const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 /// How long a new alert stays open before it shrinks to a reminder.
 const OPEN_FOR: u64 = 6 * SECOND;
-/// The same for a session whose window is already in front. Several sessions can
+/// Longer for one that can be answered right here, since it has to be read.
+const ANSWER_FOR: u64 = 15 * SECOND;
+/// A card that has only just appeared under the pointer takes no answer yet, so
+/// that a click meant for something else cannot allow anything.
+const SETTLE: u64 = 500;
+/// How long an alert stays open for a session whose window is already in front. Several sessions can
 /// share one window, so it still opens.
 const GLANCE_FOR: u64 = 3 * SECOND;
 /// How long before a meeting the island opens.
@@ -98,6 +104,19 @@ pub struct Alert {
     pub tone: Tone,
     /// Removed on its own at this time.
     pub expires: Option<u64>,
+    /// How far an answer from here has come, if one is possible.
+    pub reply: Option<Reply>,
+}
+
+/// An answer in the making.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    /// The question on show.
+    pub step: usize,
+    /// What is chosen in each question.
+    pub picked: Vec<Vec<usize>>,
+    /// The text on show, broken into lines. Empty until it is laid out.
+    pub lines: Vec<String>,
 }
 
 impl Alert {
@@ -106,8 +125,41 @@ impl Alert {
     fn priority(&self) -> u8 {
         match &self.source {
             Source::Claude(e) if e.kind == Kind::Finished => 0,
-            Source::Claude(_) => 1,
-            _ => 2,
+            Source::Claude(_) if self.reply.is_none() => 1,
+            Source::Claude(_) => 2,
+            _ => 3,
+        }
+    }
+
+    /// What can be answered here.
+    pub fn ask(&self) -> Option<(&Ask, &Reply)> {
+        self.session()?.ask.as_ref().zip(self.reply.as_ref())
+    }
+
+    /// The question on show, unless this asks for a permission.
+    pub fn question(&self) -> Option<&Question> {
+        match self.ask()? {
+            (Ask::Questions(all), reply) => all.get(reply.step),
+            _ => None,
+        }
+    }
+
+    fn card(&self) -> Card {
+        match self.ask() {
+            None => Card::Plain,
+            Some((Ask::Permit { always, .. }, reply)) => Card::Permit {
+                lines: reply.lines.len(),
+                always: always.is_some(),
+            },
+            Some((Ask::Questions(all), reply)) => {
+                let question = &all[reply.step];
+                Card::Question {
+                    lines: reply.lines.len(),
+                    options: question.options.len(),
+                    multi: question.multi,
+                    back: reply.step > 0,
+                }
+            }
         }
     }
 
@@ -151,6 +203,16 @@ pub enum Action {
     Choose(Choice, usize),
     /// Counted from the left.
     Screen(usize),
+    /// Answers to a permission request.
+    Allow,
+    Always,
+    Deny,
+    /// An option of the question on show.
+    Pick(usize),
+    /// Done with a question that takes several options.
+    Continue,
+    /// To the question before.
+    Back,
 }
 
 /// Things only the platform can do.
@@ -160,6 +222,13 @@ pub enum Effect {
     PlayPause,
     Next,
     ShowWindow(u64),
+    /// Tell the waiting hook the answer.
+    Answer {
+        hook: u64,
+        answer: Answer,
+        /// The session's window, in case the hook cannot be reached.
+        window: u64,
+    },
     OpenUrl(String),
     OpenFile(String),
     Copy(String),
@@ -183,6 +252,22 @@ pub struct Body {
     pub screens: usize,
 }
 
+/// The alert at the top of the open island.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Card {
+    Plain,
+    Permit {
+        lines: usize,
+        always: bool,
+    },
+    Question {
+        lines: usize,
+        options: usize,
+        multi: bool,
+        back: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Shape {
     /// A thin handle on the edge of the screen.
@@ -198,7 +283,7 @@ pub enum Shape {
     /// Small news, such as the battery's charge after plugging in.
     Notice,
     Open {
-        alert: bool,
+        alert: Option<Card>,
         body: Option<Body>,
     },
 }
@@ -295,12 +380,48 @@ pub struct State {
     announced: Vec<(u64, String)>,
     scroll: usize,
     open_until: u64,
+    /// The hook whose card is in front, its question, and since when.
+    facing: (u64, usize, u64),
+    /// Sessions whose card was put away unanswered. Their own reminder that they
+    /// still wait is not news.
+    set_aside: Vec<String>,
 }
 
 impl State {
     /// The alert on show.
     pub fn alert(&self) -> Option<&Alert> {
-        self.alerts.last()
+        self.front().map(|i| &self.alerts[i])
+    }
+
+    fn front(&self) -> Option<usize> {
+        // While somebody may be answering, nothing gets in the way of that.
+        let asks = self.alerts.iter().rposition(|a| a.reply.is_some());
+        asks.filter(|_| self.hovered).or(self.alerts.len().checked_sub(1))
+    }
+
+    /// The text to break into lines for the card in front, if that is still to do.
+    pub fn unread(&mut self) -> Option<(String, bool, &mut Vec<String>)> {
+        let front = self.front()?;
+        let alert = &mut self.alerts[front];
+        let (text, question) = match (alert.question(), alert.ask()?) {
+            (Some(q), _) => (q.text.clone(), true),
+            (None, (Ask::Permit { text, .. }, _)) => (text.clone(), false),
+            _ => return None,
+        };
+        let lines = &mut alert.reply.as_mut()?.lines;
+        lines.is_empty().then_some((text, question, lines))
+    }
+
+    /// The hooks that wait for an answer.
+    pub fn hooks(&self) -> impl Iterator<Item = u64> {
+        let asking = self.alerts.iter().filter(|a| a.reply.is_some());
+        asking.filter_map(|a| a.session().map(|e| e.reply))
+    }
+
+    /// The hook is gone, because the question was answered elsewhere.
+    pub fn hook_gone(&mut self, hook: u64) {
+        self.alerts
+            .retain(|a| a.reply.is_none() || a.session().is_none_or(|e| e.reply != hook));
     }
 
     /// How many Claude sessions are waiting for somebody.
@@ -324,8 +445,14 @@ impl State {
     }
 
     pub fn shape(&self, now: u64) -> Shape {
-        let alert = !self.alerts.is_empty();
+        let alert = self.alert().map(Alert::card);
+        let asks = alert.is_some_and(|c| c != Card::Plain);
+        if self.hovered && asks && !self.dragging {
+            // The card needs the room, and the full attention.
+            return Shape::Open { alert, body: None };
+        }
         if self.hovered || self.dragging {
+            let alert = alert.map(|_| Card::Plain);
             let items = match self.page {
                 Page::Shelf => self.shelf.len().min(SHELF_ROWS * SHELF_COLUMNS),
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
@@ -376,7 +503,11 @@ impl State {
     }
 
     fn push(&mut self, alert: Alert, now: u64, open_for: u64) {
-        self.alerts.push(alert);
+        // Of several requests the first stays in front, or it would change while
+        // somebody reads it.
+        let at = self.alerts.iter().position(|a| a.reply.is_some());
+        let at = at.filter(|_| alert.reply.is_some()).unwrap_or(self.alerts.len());
+        self.alerts.insert(at, alert);
         self.alerts.sort_by_key(Alert::priority);
         self.open_until = self.open_until.max(now + open_for);
     }
@@ -389,8 +520,14 @@ impl State {
             a.session()
                 .is_some_and(|e| matches!(e.kind, Kind::Permission { .. }))
         };
-        let (mut title, mut tone, mut fallback) = ("Claude needs you", Tone::Ask, "Waiting for your answer");
+        let name = event.agent.name();
+        let (mut title, mut tone, mut fallback) = ("needs you", Tone::Ask, "Waiting for your answer");
         let mut expires = None;
+        if event.kind != Kind::Waiting {
+            self.set_aside.retain(|s| *s != event.session);
+        } else if self.set_aside.contains(&event.session) {
+            return;
+        }
         match &event.kind {
             Kind::ToolRan { tool, key } => {
                 let over = |e: &Event| match &e.kind {
@@ -408,7 +545,7 @@ impl State {
             }
             Kind::Finished => {
                 self.alerts.retain(|a| !same(a));
-                (title, tone, fallback) = ("Claude finished", Tone::Good, "Ready for your next message");
+                (title, tone, fallback) = ("finished", Tone::Good, "Ready for your next message");
                 expires = Some(now + OPEN_FOR);
             }
             Kind::Waiting => {
@@ -419,14 +556,33 @@ impl State {
                 self.alerts.retain(|a| !same(a));
             }
             Kind::Permission { .. } => {
-                let repeated = |a: &Alert| a.session().is_some_and(|e| e.kind == event.kind);
+                // Two that wait for an answer each get their own.
+                let repeated = |a: &Alert| {
+                    a.session()
+                        .is_some_and(|e| e.kind == event.kind && (e.reply == 0 || event.reply == 0))
+                };
                 self.alerts.retain(|a| !same(a) || (asks(a) && !repeated(a)));
             }
         }
+        let reply = event.ask.as_ref().filter(|_| event.reply != 0).map(|ask| Reply {
+            picked: match ask {
+                Ask::Questions(all) => vec![Vec::new(); all.len()],
+                Ask::Permit { .. } => Vec::new(),
+            },
+            ..Default::default()
+        });
+        if reply.is_some() {
+            title = "asks";
+        }
+        let open_for = match (in_view, &reply) {
+            (true, _) => GLANCE_FOR,
+            (_, Some(_)) => ANSWER_FOR,
+            _ => OPEN_FOR,
+        };
         let alert = Alert {
             title: match event.project.as_str() {
-                "" => title.into(),
-                project => format!("{title} · {project}"),
+                "" => format!("{name} {title}"),
+                project => format!("{name} {title} · {project}"),
             },
             detail: if event.detail.is_empty() {
                 fallback.into()
@@ -435,9 +591,10 @@ impl State {
             },
             tone,
             expires,
+            reply,
             source: Source::Claude(event),
         };
-        self.push(alert, now, if in_view { GLANCE_FOR } else { OPEN_FOR });
+        self.push(alert, now, open_for);
     }
 
     fn notice(&mut self, source: Source, title: String, detail: &str, tone: Tone, now: u64, lasts: u64) {
@@ -449,6 +606,7 @@ impl State {
             detail: detail.into(),
             tone,
             expires: Some(now + lasts),
+            reply: None,
         };
         self.push(alert, now, lasts.min(OPEN_FOR));
     }
@@ -518,7 +676,7 @@ impl State {
     }
 
     pub fn updated(&mut self, version: &str, now: u64) {
-        let title = "Island updated".into();
+        let title = "Jazeera Notch updated".into();
         self.notice(Source::Update, title, version, Tone::Good, now, 6 * SECOND);
     }
 
@@ -611,10 +769,20 @@ impl State {
             Action::PlayPause => return Some(Effect::PlayPause),
             Action::Next => return Some(Effect::Next),
             Action::DismissAlert => {
-                self.alerts.pop();
+                self.put_away();
+            }
+            Action::Allow
+            | Action::Always
+            | Action::Deny
+            | Action::Pick(_)
+            | Action::Continue
+            | Action::Back => {
+                let effect = self.answer(action, now);
+                self.face(now);
+                return effect;
             }
             Action::OpenAlert => {
-                let Alert { source, tone, .. } = self.alerts.pop()?;
+                let Alert { source, tone, .. } = self.put_away()?;
                 match source {
                     Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
                     Source::Meeting(link) => return link.map(Effect::OpenUrl),
@@ -676,6 +844,85 @@ impl State {
         None
     }
 
+    /// Takes the alert in front off the island.
+    fn put_away(&mut self) -> Option<Alert> {
+        let alert = self.alerts.remove(self.front()?);
+        if let Some(e) = alert.session().filter(|_| alert.reply.is_some()) {
+            self.set_aside.push(e.session.clone());
+        }
+        Some(alert)
+    }
+
+    /// Moves the card in front along, and hands the answer over once it is complete.
+    fn answer(&mut self, action: Action, now: u64) -> Option<Effect> {
+        self.face(now);
+        if now < self.facing.2 + SETTLE {
+            return None;
+        }
+        let front = self.front()?;
+        let alert = &mut self.alerts[front];
+        let question = alert.question().map(|q| (q.options.len(), q.multi));
+        let reply = alert.reply.as_mut()?;
+        let answer = match (action, question) {
+            (Action::Allow, None) => Answer::Allow,
+            (Action::Always, None) => Answer::Always,
+            (Action::Deny, None) => Answer::Deny,
+            (Action::Pick(i), Some((options, multi))) if i < options => {
+                let picked = &mut reply.picked[reply.step];
+                if multi {
+                    match picked.iter().position(|p| *p == i) {
+                        Some(at) => {
+                            picked.remove(at);
+                        }
+                        None => picked.push(i),
+                    }
+                    picked.sort_unstable();
+                    return None;
+                }
+                *picked = vec![i];
+                self.next_question(front)?
+            }
+            (Action::Continue, Some(_)) if !reply.picked[reply.step].is_empty() => {
+                self.next_question(front)?
+            }
+            (Action::Back, Some(_)) => {
+                reply.step = reply.step.saturating_sub(1);
+                reply.lines.clear();
+                return None;
+            }
+            _ => return None,
+        };
+        let alert = self.alerts.remove(front);
+        let event = alert.session()?;
+        Some(Effect::Answer {
+            hook: event.reply,
+            answer,
+            window: event.window,
+        })
+    }
+
+    /// Goes to the next question. After the last one, returns the whole answer.
+    fn next_question(&mut self, front: usize) -> Option<Answer> {
+        let reply = self.alerts[front].reply.as_mut()?;
+        if reply.step + 1 == reply.picked.len() {
+            return Some(Answer::Picked(std::mem::take(&mut reply.picked)));
+        }
+        reply.step += 1;
+        reply.lines.clear();
+        None
+    }
+
+    /// Notices when another card or question has come to the front.
+    fn face(&mut self, now: u64) {
+        let front = self
+            .alert()
+            .and_then(|a| Some((a.session()?.reply, a.reply.as_ref()?.step)));
+        let (hook, step) = front.unwrap_or_default();
+        if (hook, step) != (self.facing.0, self.facing.1) {
+            self.facing = (hook, step, now);
+        }
+    }
+
     /// Applies everything that is due. Call it before drawing.
     pub fn tick(&mut self, now: u64) {
         if matches!(self.focus.run, Run::Running { ends } if ends <= now) {
@@ -706,6 +953,7 @@ impl State {
             );
         }
         self.alerts.retain(|a| a.expires.is_none_or(|t| now < t));
+        self.face(now);
     }
 
     /// When the island next changes by itself. Nothing polls, so this has to
@@ -811,6 +1059,7 @@ mod tests {
             detail: String::new(),
             kind,
             window: 7,
+            ..Default::default()
         }
     }
 
@@ -829,9 +1078,108 @@ mod tests {
     }
 
     const ALERT_ONLY: Shape = Shape::Open {
-        alert: true,
+        alert: Some(Card::Plain),
         body: None,
     };
+
+    fn asking(hook: u64, ask: Ask) -> Event {
+        Event {
+            reply: hook,
+            ask: Some(ask),
+            ..event("a", permission(1))
+        }
+    }
+
+    fn permit() -> Ask {
+        Ask::Permit {
+            about: "List files".into(),
+            text: "ls".into(),
+            always: None,
+        }
+    }
+
+    #[test]
+    fn a_permission_is_answered_from_the_card() {
+        let mut s = State::default();
+        s.claude(asking(5, permit()), 0, false);
+        s.claude(asking(6, permit()), 0, false);
+        s.tick(0);
+        assert_eq!(s.hooks().count(), 2, "the same request twice needs two answers");
+        assert_eq!(s.act(Action::Allow, SETTLE - 1), None, "too soon to be meant");
+        s.device_connected("Buds", None, 100);
+        assert_eq!(s.shape(200), Shape::Notice);
+        s.hovered = true;
+        assert!(matches!(
+            s.shape(200),
+            Shape::Open {
+                alert: Some(Card::Permit { .. }),
+                body: None
+            }
+        ));
+        s.tick(200);
+        let answer = |hook, answer| {
+            Some(Effect::Answer {
+                hook,
+                answer,
+                window: 7,
+            })
+        };
+        assert_eq!(s.act(Action::Allow, 1_000), answer(5, Answer::Allow));
+        s.tick(1_000);
+        assert_eq!(
+            s.act(Action::Deny, 1_100),
+            None,
+            "the next card has just appeared"
+        );
+        assert_eq!(s.act(Action::Deny, 1_600), answer(6, Answer::Deny));
+        assert_eq!(s.hooks().count(), 0);
+    }
+
+    #[test]
+    fn questions_come_one_after_the_other() {
+        let question = |multi| Question {
+            text: "Which?".into(),
+            options: vec![("A".into(), String::new()), ("B".into(), String::new())],
+            multi,
+        };
+        let mut s = State::default();
+        s.claude(
+            asking(5, Ask::Questions(vec![question(false), question(true)])),
+            0,
+            false,
+        );
+        s.tick(0);
+        assert_eq!(s.act(Action::Pick(7), 1_000), None);
+        assert_eq!(s.act(Action::Pick(0), 1_000), None);
+        s.tick(1_000);
+        assert_eq!(s.act(Action::Pick(0), 1_050), None, "a double click is one click");
+        assert_eq!(s.act(Action::Continue, 2_000), None, "nothing is chosen yet");
+        s.act(Action::Back, 2_000);
+        s.act(Action::Pick(1), 3_000);
+        for (i, t) in [(1, 4_000), (0, 4_100), (1, 4_200)] {
+            assert_eq!(s.act(Action::Pick(i), t), None);
+        }
+        let Some(Effect::Answer { answer, .. }) = s.act(Action::Continue, 5_000) else {
+            panic!("no answer");
+        };
+        assert_eq!(answer, Answer::Picked(vec![vec![1], vec![0]]));
+        assert!(s.alerts.is_empty());
+    }
+
+    #[test]
+    fn a_card_put_away_stays_away() {
+        let mut s = State::default();
+        s.claude(asking(5, permit()), 0, false);
+        s.act(Action::DismissAlert, 1);
+        s.claude(event("a", Kind::Waiting), 6_000, false);
+        assert!(s.alerts.is_empty(), "the session's own reminder is not news");
+        s.claude(event("a", ran(1)), 7_000, false);
+        s.claude(event("a", Kind::Waiting), 90_000, false);
+        assert_eq!(s.alerts.len(), 1);
+        s.claude(asking(5, permit()), 91_000, false);
+        s.hook_gone(5);
+        assert!(s.alerts.is_empty(), "it was answered in the terminal");
+    }
 
     #[test]
     fn a_request_opens_then_shrinks_then_clears_when_the_tool_runs() {

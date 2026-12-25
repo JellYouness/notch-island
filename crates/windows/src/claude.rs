@@ -1,45 +1,228 @@
-//! The Claude Code side: the short-lived hook process, and adding the hooks to
-//! Claude Code's settings when the person asks for it.
+//! The side of Claude Code and Codex: the hook process, which lives until its
+//! question is answered, and adding the hooks to their settings when the person
+//! asks for it.
 
 use crate::island::find_island;
 use crate::settings::write_file;
-use island_core::claude::{Kind, connect, disconnect, is_connected, parse_hook};
+use island_core::ask::{Answer, decision};
+use island_core::claude::{
+    Agent, CODEX_ARG, Kind, connect, connected_program, disconnect, is_connected, is_outdated, parse_hook,
+};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
-use std::path::PathBuf;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::BOOL;
+use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 /// Marks our own WM_COPYDATA messages.
 pub const COPY_ID: usize = 0x4e49_0001;
+/// The window in which a hook waits for the island's answer.
+const REPLY_CLASS: PCWSTR = w!("JazeeraNotchReply");
+/// How long Codex waits when it is not known which window it is in. It shows its
+/// own question only after that.
+const BLIND_WAIT: Duration = Duration::from_secs(45);
 
-/// Runs inside Claude Code: passes the event on and prints nothing, so it can
-/// never change what Claude does.
-pub fn run_hook() {
+thread_local! {
+    static REPLY: RefCell<Option<End>> = const { RefCell::new(None) };
+}
+
+/// How waiting for an answer ends.
+enum End {
+    Answered(Answer),
+    /// Nobody will answer: the question was put away or settled elsewhere, or the
+    /// island or the assistant is gone.
+    Released,
+    /// The assistant has to ask by itself now.
+    Over,
+}
+
+/// Runs inside Claude Code or Codex: passes the event on, and if it is a question,
+/// waits for the answer. Without one it prints nothing, which leaves the question
+/// to the assistant's own prompt.
+pub fn run_hook(agent: Option<&str>) {
+    let agent = match agent {
+        Some(CODEX_ARG) => Agent::Codex,
+        _ => Agent::Claude,
+    };
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
     let Some(island) = find_island() else { return };
-    let Some(mut event) = parse_hook(&String::from_utf8_lossy(&input)) else {
+    let Ok(input) = serde_json::from_slice(&input) else {
         return;
     };
+    let Some(mut event) = parse_hook(&input, agent) else {
+        return;
+    };
+    let processes = Processes::list();
     if !matches!(event.kind, Kind::ToolRan { .. } | Kind::Cleared) {
-        event.window = session_window(&event.project).map_or(0, |w| w.0 as usize as u64);
+        event.window = processes
+            .window(&event.project)
+            .map_or(0, |w| w.0 as usize as u64);
     }
-    let text = event.encode();
+    let session = HWND(event.window as usize as *mut _);
+    // Codex hides its own question until the hook is done, so it must be done at
+    // once when somebody is there to see it.
+    let looking = || agent == Agent::Codex && event.window != 0 && front() == session;
+    if event.ask.is_some() && !looking() {
+        event.reply = reply_window().map_or(0, |w| w.0 as usize as u64);
+    }
+    if send(island, &event.encode()) && event.reply != 0 {
+        let blind = agent == Agent::Codex && event.window == 0;
+        let deadline = blind.then(|| Instant::now() + BLIND_WAIT);
+        let over = || looking() || deadline.is_some_and(|d| Instant::now() > d);
+        match wait(island, processes.parent(), over) {
+            End::Answered(answer) => {
+                if let Some(text) = decision(&input, &answer) {
+                    let _ = writeln!(std::io::stdout(), "{text}");
+                }
+            }
+            // Its own question is in a window that was not found, so say so.
+            End::Over if !looking() => {
+                event.reply = 0;
+                send(island, &event.encode());
+            }
+            End::Over | End::Released => {}
+        }
+    }
+}
+
+fn front() -> HWND {
+    // SAFETY: plain call.
+    unsafe { GetForegroundWindow() }
+}
+
+/// Sends text to one of our windows, in whichever process. Returns whether it was taken.
+pub fn send(to: HWND, text: &str) -> bool {
     let data = COPYDATASTRUCT {
         dwData: COPY_ID,
         cbData: text.len() as u32,
         lpData: text.as_ptr().cast_mut().cast(),
     };
+    let mut taken = 0;
     // SAFETY: `data` and `text` live until the call returns.
     unsafe {
         let data = LPARAM(&raw const data as isize);
-        SendMessageTimeoutW(island, WM_COPYDATA, WPARAM(0), data, SMTO_ABORTIFHUNG, 500, None);
+        let sent = SendMessageTimeoutW(
+            to,
+            WM_COPYDATA,
+            WPARAM(0),
+            data,
+            SMTO_ABORTIFHUNG,
+            500,
+            Some(&mut taken),
+        );
+        sent.0 != 0 && taken == 1
     }
 }
+
+/// The text that came with a WM_COPYDATA message, if it is one of ours.
+///
+/// # Safety
+/// `lp` must be that of a WM_COPYDATA message that is being handled.
+pub unsafe fn received(lp: LPARAM) -> Option<String> {
+    // SAFETY: Windows copied the sender's data into our process for the length of
+    // this message. It is checked before it is used.
+    unsafe {
+        let data = &*(lp.0 as *const COPYDATASTRUCT);
+        if data.dwData != COPY_ID || data.lpData.is_null() || data.cbData >= 64 * 1024 {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// A window nobody sees, only for receiving the answer.
+fn reply_window() -> Option<HWND> {
+    // SAFETY: the usual setup of a window on this thread.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(reply_proc),
+            hInstance: instance,
+            lpszClassName: REPLY_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let (style, parent) = (Default::default(), Some(HWND_MESSAGE));
+        let none = Default::default();
+        CreateWindowExW(
+            style,
+            REPLY_CLASS,
+            None,
+            none,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()
+    }
+}
+
+unsafe extern "system" fn reply_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COPYDATA => {
+            // SAFETY: this is such a message.
+            let answer = unsafe { received(lp) }.as_deref().and_then(Answer::decode);
+            let taken = answer.is_some();
+            if let Some(answer) = answer {
+                REPLY.set(Some(End::Answered(answer)));
+            }
+            LRESULT(taken as isize)
+        }
+        // The island put the question away.
+        WM_CLOSE => {
+            REPLY.with_borrow_mut(|r| {
+                r.get_or_insert(End::Released);
+            });
+            LRESULT(0)
+        }
+        // SAFETY: everything else is Windows' business.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn wait(island: HWND, parent: Option<HANDLE>, over: impl Fn() -> bool) -> End {
+    let handles: Vec<HANDLE> = parent.into_iter().collect();
+    loop {
+        if let Some(reply) = REPLY.take() {
+            return reply;
+        }
+        // SAFETY: the usual message loop. The handle stays open until the process ends.
+        unsafe {
+            if over() {
+                return End::Over;
+            }
+            if !IsWindow(Some(island)).as_bool() {
+                return End::Released;
+            }
+            let woken = MsgWaitForMultipleObjects(Some(&handles), false, 400, QS_ALLINPUT);
+            if !handles.is_empty() && woken == WAIT_OBJECT_0 {
+                return End::Released;
+            }
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+/// Every process with its parent and name.
+struct Processes(HashMap<u32, (u32, String)>);
 
 struct Windows {
     /// Process, window and title of every ordinary window, front to back.
@@ -47,7 +230,7 @@ struct Windows {
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
-    // SAFETY: `list` is the `Windows` passed by `session_window`, which waits for us.
+    // SAFETY: `list` is the `Windows` passed by `Processes::window`, which waits for us.
     unsafe {
         let list = &mut *(list.0 as *mut Windows);
         let mut title = [0u16; 256];
@@ -62,49 +245,82 @@ unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
     true.into()
 }
 
-/// The terminal or editor window this process was started from, found by walking
-/// up through the parent processes.
-fn session_window(project: &str) -> Option<HWND> {
-    let mut parents = HashMap::new();
-    let mut list = Windows { found: Vec::new() };
-    // SAFETY: the snapshot is closed after use and the callback only runs during the call.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
-        while more {
-            let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
-            let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-            parents.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
-            more = Process32NextW(snapshot, &mut entry).is_ok();
+impl Processes {
+    fn list() -> Self {
+        let mut all = HashMap::new();
+        // SAFETY: the snapshot is closed after use.
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return Self(all);
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+            while more {
+                let end = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                all.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                more = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
         }
-        let _ = CloseHandle(snapshot);
-        let _ = EnumWindows(Some(collect), LPARAM(&raw mut list as isize));
+        Self(all)
     }
-    let mut process = std::process::id();
-    for _ in 0..32 {
-        let (parent, name) = parents.get(&process)?;
-        // Everything started from the desktop descends from Explorer.
-        if name == "explorer.exe" {
-            return None;
-        }
-        let mine: Vec<_> = list.found.iter().filter(|w| w.0 == process).collect();
-        // An editor has one process for many windows, so prefer the project's own.
-        let named = mine.iter().find(|w| !project.is_empty() && w.2.contains(project));
-        if let Some(w) = named.or(mine.first()) {
-            return Some(w.1);
-        }
-        process = *parent;
+
+    /// Whoever started this process. When that ends, nobody wants the answer.
+    fn parent(&self) -> Option<HANDLE> {
+        let (parent, _) = self.0.get(&std::process::id())?;
+        // SAFETY: plain call. The handle is needed until this process ends.
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, *parent).ok() }
     }
-    None
+
+    /// The terminal or editor window this process was started from, found by walking
+    /// up through the parent processes.
+    fn window(&self, project: &str) -> Option<HWND> {
+        let mut list = Windows { found: Vec::new() };
+        // SAFETY: the callback only runs during the call.
+        unsafe {
+            let _ = EnumWindows(Some(collect), LPARAM(&raw mut list as isize));
+        }
+        let mut process = std::process::id();
+        for _ in 0..32 {
+            let (parent, name) = self.0.get(&process)?;
+            // Everything started from the desktop descends from Explorer.
+            if name == "explorer.exe" {
+                return None;
+            }
+            let mine: Vec<_> = list.found.iter().filter(|w| w.0 == process).collect();
+            // An editor has one process for many windows, so prefer the project's own.
+            let named = mine.iter().find(|w| !project.is_empty() && w.2.contains(project));
+            if let Some(w) = named.or(mine.first()) {
+                return Some(w.1);
+            }
+            process = *parent;
+        }
+        None
+    }
+}
+
+/// The settings files on this PC that can hold an assistant's hooks.
+pub fn settings_files(agent: Agent) -> Vec<PathBuf> {
+    match agent {
+        Agent::Claude => claude_files(),
+        Agent::Codex => codex_file().into_iter().collect(),
+    }
+}
+
+/// Codex's hooks, if Codex has been used here.
+fn codex_file() -> Option<PathBuf> {
+    let home = || Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex"));
+    let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(home)?;
+    folder.is_dir().then(|| folder.join("hooks.json"))
 }
 
 /// Claude Code's settings files on this PC: the usual one, the one named by
 /// CLAUDE_CONFIG_DIR, and any extra profile folders beside the usual one.
-pub fn settings_files() -> Vec<PathBuf> {
+fn claude_files() -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .into_iter()
@@ -130,8 +346,51 @@ pub fn connected(files: &[PathBuf]) -> bool {
         .any(|f| std::fs::read_to_string(f).is_ok_and(|s| is_connected(&s)))
 }
 
+/// This program as a hook has to name it.
+fn program(agent: Agent) -> Result<String, String> {
+    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let plain = |p: &str| !p.contains([' ', '&', '(', ')', '^', '%', '\'']);
+    let full = path.to_string_lossy().into_owned();
+    if agent == Agent::Claude || plain(&full) {
+        return Ok(full);
+    }
+    // Codex hands the line to a shell, where a path without spaces is the only one
+    // that needs no quotes. Windows has a second, short name for most folders.
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let mut short = [0; 512];
+    // SAFETY: the strings live until the call returns.
+    let length = unsafe { GetShortPathNameW(&HSTRING::from(folder), Some(&mut short)) } as usize;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let short = format!("{}\\{name}", String::from_utf16_lossy(&short[..length.min(512)]));
+    if length > 0 && plain(&short) {
+        Ok(short)
+    } else {
+        Ok(format!("\"{full}\""))
+    }
+}
+
+/// Brings hooks up to date that an earlier version of this program wrote, or one
+/// that has been moved here since.
+pub fn refresh() {
+    for agent in [Agent::Claude, Agent::Codex] {
+        let Ok(program) = program(agent) else { continue };
+        for file in settings_files(agent) {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let Some(before) = connected_program(&text) else {
+                continue;
+            };
+            let ours = before == program.trim_matches('"') || !Path::new(&before).exists();
+            if ours && is_outdated(&text, agent, &program) {
+                let _ = change(&file, agent, true);
+            }
+        }
+    }
+}
+
 /// Adds or removes our hooks in one file, keeping a copy of the original beside it.
-pub fn change(file: &PathBuf, add: bool) -> Result<(), String> {
+pub fn change(file: &Path, agent: Agent, add: bool) -> Result<(), String> {
     let before = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && add => String::new(),
@@ -143,13 +402,12 @@ pub fn change(file: &PathBuf, add: bool) -> Result<(), String> {
         return Ok(());
     }
     let after = if add {
-        let program = std::env::current_exe().map_err(|e| e.to_string())?;
-        connect(&before, &program.to_string_lossy())?
+        connect(&before, agent, &program(agent)?)?
     } else {
         disconnect(&before)?
     };
     if !ours && !before.is_empty() {
-        let backup = file.with_extension("json.before-notch-island");
+        let backup = file.with_extension("json.before-jazeera-notch");
         std::fs::write(backup, &before).map_err(|e| e.to_string())?;
     }
     write_file(file, &after).map_err(|e| e.to_string())
