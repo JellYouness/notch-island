@@ -44,6 +44,8 @@ const UPDATE: f64 = 24.0 * 60.0 * 60.0;
 const CLIPBOARD: f64 = 0.7;
 /// How long to go on listening to the player after the last sound.
 const QUIET: f64 = 20.0;
+/// How long after the last use memory goes back to the system.
+const TIDY: f64 = 3.0;
 /// Large enough for the longest side of a backdrop on a sharp screen.
 const PICTURE_SIDE: u32 = 1020;
 
@@ -62,6 +64,8 @@ enum Alarm {
     Clipboard,
     Update,
     Quiet,
+    /// Nobody is using the island any more.
+    Tidy,
     /// For the window with this key.
     Hover(usize),
     Wave(usize),
@@ -222,6 +226,7 @@ pub fn run(updated: bool) {
         }
         i.update();
         i.alarm(Alarm::Update, UPDATE);
+        i.alarm(Alarm::Tidy, TIDY);
         claude::refresh(&i.profiles);
     });
     update::look(false);
@@ -264,6 +269,15 @@ fn observe() {
             },
         );
     }
+}
+
+/// The system's allocator keeps what was freed, in case it is needed again soon.
+fn give_back_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a plain call. No zone stands for all of them, and no goal for all there is.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
 }
 
 fn time_changed() {
@@ -924,6 +938,7 @@ impl Island {
             place.pane.point(None);
             place.pane.pressed = None;
             self.no_alarm(check);
+            self.alarm(Alarm::Tidy, TIDY);
         }
         self.update();
     }
@@ -1077,6 +1092,7 @@ impl Island {
                     self.read_clipboard();
                 }
             }
+            Alarm::Tidy => give_back_memory(),
             Alarm::Quiet => {
                 if self.sound.as_ref().is_some_and(sound::Watch::playing) {
                     self.alarm(what, QUIET);
@@ -1714,9 +1730,18 @@ pub fn menu(view: &View) {
             menu.addItem(&item);
         }
     }
+    let mut place = NSEvent::mouseLocation();
+    if let Some(screen) = view.window().and_then(|w| w.screen()) {
+        // Below the menu bar, or its first lines would be cut off.
+        let room = screen.visibleFrame();
+        place.y = place.y.min(room.origin.y + room.size.height - 4.0);
+    }
     // Returns when the menu has closed.
-    menu.popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
-    with(|i| i.busy = false);
+    menu.popUpMenuPositioningItem_atLocation_inView(None, place, None);
+    with(|i| {
+        i.busy = false;
+        i.alarm(Alarm::Tidy, TIDY);
+    });
 }
 
 pub fn picked(view: &View, item: isize) {

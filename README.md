@@ -62,6 +62,23 @@ as Windows' own "Animation effects" setting allows.
 
 The island hides while another window is full screen.
 
+## On a Mac
+
+macOS 14 or newer, Apple silicon and Intel. `Jazeera Notch.app` works as above, with these differences:
+
+- On a MacBook with a camera notch the closed island is the notch, and it opens out of it. On other screens it is a thin
+  handle at the top.
+- Glass is the system's own, so nothing is copied from the screen.
+- What is playing comes from a small helper that runs only while there is sound. Since macOS 15.4 only programs signed by
+  Apple may read it, so the helper is a library inside the system's own `perl`.
+- **Keys** for Claude's cards are Control and Option with the letter or digit on the button.
+- The volume shows on the island in addition to the system's own pop-up. The brightness does not show.
+- macOS does not let a program read the notifications of others, so that feature is not there.
+- Calendar links are in a settings file that only your account can open:
+  `~/Library/Application Support/Jazeera Notch/settings.json`.
+- The first time, macOS asks you to allow the app under System Settings, Privacy & Security, unless it was signed with a paid
+  Apple Developer account.
+
 ## Publish an update
 
 Installed copies read `latest.json` from the `updates` branch, which holds only that file and the newest program.
@@ -70,12 +87,18 @@ Installed copies read `latest.json` from the `updates` branch, which holds only 
 2. With a checkout of the `updates` branch in some folder: `./publish.sh <folder> "What is new"`.
 3. Commit and push that folder.
 
+Macs read `latest-mac.json` on the same branch. Build on a Mac with `crates/mac/bundle.sh`, or take the zip that the Mac
+workflow made, then `crates/mac/publish.sh <folder> <zip> "What is new"`. The website offers the Mac download as soon as
+that file is there.
+
 ## Build
 
     cargo build --release --target x86_64-pc-windows-gnu   # from Linux, with mingw-w64
     cargo build --release                                  # on Windows
+    crates/mac/bundle.sh                                   # on a Mac, makes the app and its zip
     cargo test -p island-core
     cargo run -p island-core --example preview -- regular.ttf bold.ttf preview.ppm   # every view in one picture
 
 `crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
-`crates/windows` holds the window and system events. A Mac app would be a third crate on the same core.
+`crates/windows` and `crates/mac` hold the window and system events. `crates/mac-music` is the Mac's music helper.
+The Mac workflow starts the app on a Mac at GitHub, uses it with a pretend mouse, and prints the pictures into its log.
