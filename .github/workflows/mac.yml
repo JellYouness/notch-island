@@ -2,6 +2,9 @@ name: Mac
 on:
   push:
     branches: [mac]
+concurrency:
+  group: mac
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -18,6 +21,7 @@ jobs:
           key: mac-${{ hashFiles('Cargo.lock') }}
       - run: crates/mac/bundle.sh
       - run: swiftc -O crates/mac/test/hand.swift -o /tmp/hand
+      - run: swiftc -O crates/mac/test/player.swift -o /tmp/player
       - run: crates/mac/test/try.sh
         timeout-minutes: 5
         env:
