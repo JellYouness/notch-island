@@ -6,7 +6,7 @@ start plain "{\"look\":\"Dark glass\",\"shelf\":[$files],\"notes\":[{\"text\":\"
 memory "just started"; sleep 2.5; memory "tidied"; detail | sed -n 5,16p
 $hand "$C" "move 300 500" "shot 1-closed" "move $M 1" "wait 1" "shot 2-open" "copy Hello from the clipboard" "wait 1.2"
 memory "open"
-$hand "$C" "$(tab 1)" click "wait 0.7" "shot 3-calendar" "$(tab 2)" click "wait 1.5" "shot 4-shelf" "$(tab 3)" click "wait 0.7" "shot 5-clipboard"
+$hand "$C" "$(tab 1)" click "wait 0.7" "shot 3-calendar" "$(tab 2)" click "wait 1.5" "shot 4-shelf" "$(tab 3)" click "wait 0.7" "shot 5-clipboard" "wait 5" "$(tab 2)" click "wait 0.7" "shot 5b-shelf-later"
 memory "calendar, shelf, clipboard"
 $hand "$C" "$(tab 4)" click "wait 0.7" "shot 6-notes" "move $M 100" click "wait 0.4" "type Call the bank" "wait 0.3" "shot 7-writing" front "key 36" "wait 0.4" "shot 8-written" "key 53" "wait 0.2" "type z"
 memory "notes"
