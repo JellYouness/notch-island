@@ -22,10 +22,12 @@ jobs:
       - run: crates/mac/bundle.sh
       - run: swiftc -O crates/mac/test/hand.swift -o /tmp/hand
       - run: swiftc -O crates/mac/test/player.swift -o /tmp/player
-      - run: crates/mac/test/try.sh
+      # "[try first]" in a commit message tries only that part.
+      - run: crates/mac/test/try.sh $(echo "$MESSAGE" | sed -n 's/.*\[try \([a-z ]*\)\].*/\1/p')
         timeout-minutes: 5
         env:
           SHOTS: /tmp/shots
+          MESSAGE: ${{ github.event.head_commit.message }}
       - run: ls -d ~/Library/Logs/DiagnosticReports/jazeera* 2>/dev/null && cp ~/Library/Logs/DiagnosticReports/jazeera* /tmp/shots/ || true
         if: always()
       # Pictures as text, for whoever can only read the log.

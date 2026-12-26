@@ -22,4 +22,4 @@ W=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); const f=$.NSScreen.mainSc
 echo "screen $W"
 M=$(( ${W%% *} / 2 ))
 C="crop $((M-360)) 0 720 400"
-for steps in ${@:-steps steps2}; do source crates/mac/test/$steps.sh; done
+for steps in ${@:-pages moving first update}; do source crates/mac/test/$steps.sh; done
