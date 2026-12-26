@@ -22,7 +22,7 @@ use island_core::state::{Action, Effect, KEYS, Level, Page, Profile, Shape, Stat
 use island_core::view::{BACKDROP, Notch, THUMB, fit, has_wave, lay_out};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::*;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::*;
@@ -307,6 +307,14 @@ fn alert(text: &str, accept: &str, cancel: Option<&str>) -> bool {
     if let Some(cancel) = cancel {
         alert.addButtonWithTitle(&NSString::from_str(cancel));
     }
+    // The system may not have looked at an app that was just unpacked.
+    let icon = update::bundle().map(|app| app.join("Contents/Resources/icon.icns"));
+    let icon = icon.and_then(|path| {
+        let path = NSString::from_str(&path.to_string_lossy());
+        NSImage::initWithContentsOfFile(NSImage::alloc(), &path)
+    });
+    // SAFETY: a picture or nothing.
+    unsafe { alert.setIcon(icon.as_deref()) };
     // Nobody could click on it below the windows of the app in front.
     alert.window().setLevel(NSModalPanelWindowLevel);
     NSApplication::sharedApplication(mtm).activate();
