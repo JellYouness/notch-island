@@ -1,7 +1,7 @@
 //! The parts of the island that can be turned off. One that is off does no work
 //! and keeps nothing in memory.
 
-use crate::platform::{NOTIFICATIONS, READS_NOTIFICATIONS};
+use crate::platform::{LEVELS, NOTIFICATIONS, READS_NOTIFICATIONS};
 
 /// A part of the island.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,7 +69,7 @@ impl Feature {
             Feature::Notifications => NOTIFICATIONS,
             Feature::Assistants => "Claude and Codex",
             Feature::Shortcuts => "Keys to answer Claude",
-            Feature::Levels => "Volume and brightness",
+            Feature::Levels => LEVELS,
             Feature::Privacy => "Microphone and camera",
             Feature::Devices => "Battery and Bluetooth",
             Feature::Meetings => "Calendar",

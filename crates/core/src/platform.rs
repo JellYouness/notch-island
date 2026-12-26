@@ -63,5 +63,13 @@ mod system {
 /// the names of `state::KEYS`, together with the keys that are held with them.
 pub use system::{DOWNLOAD, LABELS, NOTIFICATIONS, POPUPS, STARTUP};
 
+/// What the feature shows. A Mac changes its brightness by itself all day, so there it is
+/// only the volume.
+pub const LEVELS: &str = if cfg!(target_os = "macos") {
+    "Volume"
+} else {
+    "Volume and brightness"
+};
+
 /// Whether the system lets a program read the notifications of others.
 pub const READS_NOTIFICATIONS: bool = !cfg!(target_os = "macos");
