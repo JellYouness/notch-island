@@ -173,6 +173,7 @@ fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
         travel: 1.0,
         lively: true,
         only: None,
+        notch: None,
     }
 }
 

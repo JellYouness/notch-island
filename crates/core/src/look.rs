@@ -68,6 +68,16 @@ impl Style {
         }
     }
 
+    /// Glass over a window that blurs by itself: see-through, its parts multiplied by
+    /// how solid it is.
+    pub fn tint(self) -> u32 {
+        match self {
+            Style::Frosted => 0x8c2c_2c2e,
+            Style::Clear => 0x5200_0000,
+            _ => 0x9400_0000,
+        }
+    }
+
     /// Turns a copy of the screen into this kind of glass. The result is much smaller
     /// than the copy, since a blurred picture holds little detail.
     pub fn glaze(self, screen: &Image, scale: f32) -> Image {

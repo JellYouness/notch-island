@@ -450,6 +450,42 @@ pub fn size(shape: Shape) -> (f32, f32) {
     }
 }
 
+/// The width and height of a camera housing that the island grows out of, on a screen
+/// that has one. Nothing can be seen there, and it is always black.
+pub type Notch = Option<(f32, f32)>;
+
+/// The size around a housing. Closed shapes show their parts on both sides of it,
+/// open ones begin below it.
+pub fn fit(shape: Shape, notch: Notch) -> (f32, f32) {
+    let (w, h) = size(shape);
+    let Some(notch) = notch else { return (w, h) };
+    let side = match shape {
+        Shape::Rest | Shape::Grip => 0.0,
+        Shape::Open { .. } => return (w.max(notch.0 + 40.0), h + notch.1),
+        Shape::Level => return (w.max(notch.0), h + notch.1),
+        Shape::MusicChip => 36.0,
+        Shape::AlertChip | Shape::Privacy { both: false } => 34.0,
+        Shape::Privacy { both: true } => 50.0,
+        Shape::MeetingChip => 70.0,
+        Shape::FocusChip => 58.0,
+        Shape::Notice => 82.0,
+    };
+    (notch.0 + side * 2.0, notch.1)
+}
+
+/// How far the parts of a shape move to the right of where they are without a housing:
+/// those on the left, and those on the right. Then how far all of them move down.
+fn moved(shape: Shape, notch: Notch) -> (f32, f32, f32) {
+    let Some((_, height)) = notch else {
+        return (0.0, 0.0, 0.0);
+    };
+    let more = fit(shape, notch).0 - size(shape).0;
+    match shape {
+        Shape::Open { .. } | Shape::Level => (more / 2.0, more / 2.0, height),
+        _ => (0.0, more, (height - size(shape).1) / 2.0),
+    }
+}
+
 /// How far the drawing reaches past the island's own size: on each side, and below.
 pub fn margin(shape: Shape) -> (f32, f32) {
     match shape {
@@ -853,6 +889,20 @@ pub fn art_spot(shape: Shape) -> Option<ArtSpot> {
     }
 }
 
+/// The same around a housing, where there is room for a larger cover.
+fn art_place(shape: Shape, notch: Notch) -> Option<ArtSpot> {
+    let (spot, radius) = art_spot(shape)?;
+    let Some((_, height)) = notch else {
+        return Some((spot, radius));
+    };
+    if shape == Shape::MusicChip {
+        let left = 9.0 - fit(shape, notch).0 / 2.0;
+        return Some((Rect::new(left, (height - 20.0) / 2.0, 20.0, 20.0), 5.0));
+    }
+    let y = spot.y + height;
+    Some((Rect { y, ..spot }, radius))
+}
+
 /// The change from one shape to the next.
 pub struct Transition {
     /// What was on screen when it began.
@@ -931,6 +981,7 @@ pub struct Frame {
     /// The only part that changed since the last frame, relative to the island's top
     /// left corner. The canvas must still hold that frame.
     pub only: Option<Rect>,
+    pub notch: Notch,
 }
 
 /// The part of the island that changes while `action` lights up or is pressed.
@@ -977,12 +1028,13 @@ pub fn draw<R: Rasterize>(
 ) -> Option<ArtSpot> {
     let top = state.look.top();
     if let Some(r) = f.only {
-        let left = canvas.w as f32 / f.scale / 2.0 - size(f.shape).0 / 2.0;
-        let r = Rect::new(r.x + left - 1.0, r.y + top - 1.0, r.w + 2.0, r.h + 2.0);
+        let (_, right, down) = moved(f.shape, f.notch);
+        let left = canvas.w as f32 / f.scale / 2.0 - fit(f.shape, f.notch).0 / 2.0 + right;
+        let r = Rect::new(r.x + left - 1.0, r.y + top + down - 1.0, r.w + 2.0, r.h + 2.0);
         canvas.limit(r.scaled(f.scale));
     }
     canvas.clear();
-    let mut spot = art_spot(f.shape);
+    let mut spot = art_place(f.shape, f.notch);
     let middle = canvas.w as f32 / f.scale / 2.0;
     if let Some(t) = transition {
         let p = t.progress;
@@ -1029,6 +1081,9 @@ pub fn draw<R: Rasterize>(
     }
 
     let (w, h) = (f.size.0 * f.scale, f.size.1 * f.scale);
+    // Beside a housing the island is a part of it. Further down it is itself.
+    let height = f.notch.map_or(f.size.1, |n| f.size.1 - n.1);
+    let below = f.notch.map_or(1.0, |_| (height / 30.0).clamp(0.0, 1.0));
     let panel = Panel {
         floating: state.look.floating(),
         body: Rect::new((canvas.w as f32 - w) / 2.0, top * f.scale, w, h),
@@ -1036,20 +1091,28 @@ pub fn draw<R: Rasterize>(
         flare: if state.look.floating() {
             0.0
         } else {
-            flare(f.size.1) * f.scale
+            // It shrinks away, so that nothing shows beside a housing.
+            let beside = f.notch.map_or(1.0, |n| ((f.size.0 - n.0) / 24.0).clamp(0.0, 1.0));
+            flare(f.size.1.min(22.0)).max(flare(f.size.1) * below) * f.scale * beside
         },
     };
     let style = state.look.style;
     let behind = Rect::new(middle - BACKDROP.0 / 2.0, 0.0, BACKDROP.0, BACKDROP.1).scaled(f.scale);
-    let ground = Ground {
-        top: style.colors().0,
-        bottom: style.colors().1,
-        image: state.backdrop.as_deref().map(|i| (i, behind)),
+    let (above, under) = if state.see_through && style.is_glass() {
+        (style.tint(), style.tint())
+    } else {
+        style.colors()
     };
-    let lift = smooth((f.size.1 - 34.0) / 36.0);
+    let ground = Ground {
+        top: above,
+        bottom: under,
+        image: state.backdrop.as_deref().map(|i| (i, behind)),
+        black: f.notch.map_or(0.0, |n| n.1 * f.scale),
+    };
+    let lift = smooth((height - 34.0) / 36.0);
     // Glass has a bright rim at every size.
     let line = if style.is_glass() { 0.24 } else { 0.13 * lift };
-    canvas.cut(panel, &ground, f.scale, lift, line);
+    canvas.cut(panel, &ground, f.scale, lift, line * below);
     spot
 }
 
@@ -1107,9 +1170,11 @@ fn content<R: Rasterize>(
         draw_art(state, canvas, f.scale, middle, spot, 1.0);
     }
     // Content keeps its final layout and the panel uncovers it.
+    let (left, right, down) = moved(f.shape, f.notch);
     let mut p = Pen {
-        x: middle - size(f.shape).0 / 2.0,
-        y: state.look.top(),
+        x: middle - fit(f.shape, f.notch).0 / 2.0 + left,
+        y: state.look.top() + down,
+        apart: right - left,
         frame: f,
         state,
         lines,
@@ -1151,6 +1216,8 @@ fn content<R: Rasterize>(
 struct Pen<'a, 'b, R> {
     x: f32,
     y: f32,
+    /// How much further to the right the right half of a closed shape is.
+    apart: f32,
     frame: &'a Frame,
     state: &'a State,
     lines: &'a mut Lines<R>,
@@ -1502,7 +1569,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
     // Closed shapes.
 
     fn music_chip(&mut self) {
-        self.wave(CHIP_WAVE);
+        let (x, middle, bars, height) = CHIP_WAVE;
+        self.wave((x + self.apart, middle, bars, height));
     }
 
     fn alert_chip(&mut self) {
@@ -1627,7 +1695,16 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         };
         let when = self.state.when(m, self.frame.now);
         self.calendar(15.0, 11.0, 0.72, BLUE);
-        self.aligned(&when, 82.0, 11.0, 11.5, Weight::Bold, BLUE, 56.0, 1.0);
+        self.aligned(
+            &when,
+            82.0 + self.apart,
+            11.0,
+            11.5,
+            Weight::Bold,
+            BLUE,
+            56.0,
+            1.0,
+        );
     }
 
     fn focus_color(&self) -> u32 {
@@ -1639,7 +1716,16 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         let left = focus.left(self.frame.now);
         let (share, color) = (left as f32 / focus.length() as f32, self.focus_color());
         self.ring(14.0, 11.0, 5.2, 2.0, share, color);
-        self.aligned(&countdown(left), 63.0, 11.0, 11.5, Weight::Bold, color, 42.0, 1.0);
+        self.aligned(
+            &countdown(left),
+            63.0 + self.apart,
+            11.0,
+            11.5,
+            Weight::Bold,
+            color,
+            42.0,
+            1.0,
+        );
     }
 
     fn ring(&mut self, x: f32, y: f32, radius: f32, width: f32, share: f32, color: u32) {
@@ -1651,7 +1737,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
     fn notice(&mut self) {
         let Some(alert) = self.state.alert() else { return };
         let (color, w) = (alert_color(alert), size(self.frame.shape).0);
-        let mut right = w - 11.0;
+        let mut right = w - 11.0 + self.apart;
         if let (Source::Power, Some((percent, plugged))) = (&alert.source, self.state.power) {
             self.battery(right - 11.0, 11.0, percent, plugged);
             right -= 28.0;
@@ -3066,6 +3152,7 @@ mod tests {
             travel: 1.0,
             lively: true,
             only: None,
+            notch: None,
         }
     }
 

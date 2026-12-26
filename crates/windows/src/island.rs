@@ -1291,6 +1291,7 @@ impl Island {
             travel: m.travel.value,
             lively: self.animate,
             only: only.filter(|_| !self.pane.dirty),
+            notch: None,
         };
         let mut canvas = surface.canvas();
         self.pane.art = draw(
