@@ -9,7 +9,8 @@ start() { # name, settings, more environment
     export JAZEERA_NOTCH_FOLDER=/tmp/island-$1
     rm -rf "$JAZEERA_NOTCH_FOLDER"; mkdir -p "$JAZEERA_NOTCH_FOLDER"
     echo "$2" > "$JAZEERA_NOTCH_FOLDER/settings.json"
-    env ${3:-A=b} "$app" 2>&1 & pid=$!
+    # As Info.plist has it when the app is opened the usual way.
+    env MallocSpaceEfficient=1 ${3:-A=b} "$app" 2>&1 & pid=$!
     sleep 2
 }
 memory() { echo "memory $1: $(footprint -p $pid 2>/dev/null | grep -m1 -i 'footprint:')  cpu $(ps -o time= -p $pid)"; }

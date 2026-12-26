@@ -2,7 +2,7 @@
 
 use crate::event::{UiEvent, send};
 use crate::sound::Address;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 
 type Object = u32;
