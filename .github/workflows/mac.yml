@@ -37,3 +37,8 @@ jobs:
         with:
           name: app
           path: target/mac/*.zip
+      # "[print app]" in a commit message, for publishing from where only the log can be read.
+      - run: |
+          shasum -a 256 target/mac/*.zip
+          echo "FILE app.zip"; base64 -b 4000 -i target/mac/*.zip; echo "FILE end"
+        if: contains(github.event.head_commit.message, '[print app]')
