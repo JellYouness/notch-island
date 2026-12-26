@@ -3,7 +3,7 @@
 // "scroll -3", "key 36", "type hello", "wait 0.5", "shot name", "crop x y w h", "front", "copy text".
 import AppKit
 
-var at = CGPoint(x: 400, y: 400)
+var at = CGEvent(source: nil)?.location ?? .zero
 var crop = CGRect(x: 0, y: 0, width: 900, height: 420)
 func post(_ kind: CGEventType, _ button: CGMouseButton = .left) {
     CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: at, mouseButton: button)?.post(tap: .cghidEventTap)
@@ -48,7 +48,9 @@ for step in CommandLine.arguments.dropFirst() {
         let r = "\(Int(crop.minX)),\(Int(crop.minY)),\(Int(crop.width)),\(Int(crop.height))"
         let t = Process.launchedProcess(launchPath: "/usr/sbin/screencapture", arguments: ["-x", "-R", r, "\(folder)/\(rest).png"])
         t.waitUntilExit()
-    case "front": print("in front:", NSWorkspace.shared.frontmostApplication?.localizedName ?? "nobody")
+    case "front":
+        let plain = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        print("in front:", NSWorkspace.shared.frontmostApplication?.localizedName ?? "nobody", plain ? "(no transparency)" : "")
     case "copy":
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(rest, forType: .string)
