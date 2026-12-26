@@ -170,9 +170,22 @@ pub fn run(updated: bool) {
     let mtm = main_thread();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    if claude::is_running() || move_to_applications() {
+    if claude::is_running() {
         return;
     }
+    // Only an app that is up can take the keyboard for a question.
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if move_to_applications() {
+            quit();
+        } else {
+            begin(updated);
+        }
+    });
+    app.run();
+}
+
+fn begin(updated: bool) {
+    let mtm = main_thread();
     let settings = Settings::load();
     let mut state = State::default();
     state.utc_offset_minutes = utc_offset_minutes();
@@ -230,7 +243,6 @@ pub fn run(updated: bool) {
         claude::refresh(&i.profiles);
     });
     update::look(false);
-    app.run();
 }
 
 /// Follows what the system announces.
@@ -317,7 +329,10 @@ fn alert(text: &str, accept: &str, cancel: Option<&str>) -> bool {
     unsafe { alert.setIcon(icon.as_deref()) };
     // Nobody could click on it below the windows of the app in front.
     alert.window().setLevel(NSModalPanelWindowLevel);
-    NSApplication::sharedApplication(mtm).activate();
+    // The polite way is refused while somebody works in another app, but this is an answer
+    // to something they just did.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     alert.runModal() == NSAlertFirstButtonReturn
 }
 
