@@ -1042,8 +1042,10 @@ impl Island {
             self.state.backdrop = None;
             self.load_backdrop();
         }
+        // An answer has to be sent before `update` lets go of its hook.
+        let later = effect.and_then(|e| self.follow_up(e));
         self.update();
-        self.follow_up(effect?)
+        later
     }
 
     /// Does what an action asks for, or says what is left to do.
