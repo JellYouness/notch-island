@@ -37,7 +37,8 @@ pub fn home() -> PathBuf {
 pub fn folder(variable: &str, usual: &str) -> PathBuf {
     let set = std::env::var_os(variable).map(PathBuf::from);
     // The standard says to ignore any other.
-    set.filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(usual))
+    set.filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(usual))
 }
 
 fn path() -> PathBuf {

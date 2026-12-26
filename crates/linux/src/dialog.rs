@@ -70,7 +70,7 @@ fn wrap(text: &str, raster: &mut Text, width: f32) -> Vec<String> {
             // A path can be longer than a line.
             for c in word.chars() {
                 line.push(c);
-                if line.len() > 24 && !line.contains(' ') && !fits(&line) {
+                if line.len() > 8 && !line.contains(' ') && !fits(&line) {
                     line.pop();
                     out.push(std::mem::replace(&mut line, c.into()));
                 }
@@ -228,6 +228,10 @@ mod tests {
         let lines = wrap(&text, &mut raster, 120.0);
         assert!(lines.len() > 5 && lines.contains(&String::new()));
         assert_eq!(lines.concat().replace(' ', ""), text.replace([' ', '\n'], ""));
-        assert!(lines.iter().all(|l| raster.width(l.trim_end(), TEXT_PX, Weight::Regular) <= 121.0));
+        assert!(
+            lines
+                .iter()
+                .all(|l| raster.width(l.trim_end(), TEXT_PX, Weight::Regular) <= 121.0)
+        );
     }
 }

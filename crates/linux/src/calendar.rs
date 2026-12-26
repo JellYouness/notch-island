@@ -22,7 +22,7 @@ fn offset_at(at: i64) -> i64 {
     // SAFETY: fills in a local, which has only numbers and a pointer in it.
     unsafe {
         let mut local: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&(at as libc::time_t), &mut local).is_null() {
+        if libc::localtime_r(&at, &mut local).is_null() {
             return 0;
         }
         local.tm_gmtoff as i64

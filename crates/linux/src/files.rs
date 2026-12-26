@@ -122,7 +122,11 @@ const QUIET: &str = "quiet";
 
 fn pack(image: &Image) -> Vec<u8> {
     let sides = [image.w as u32, image.h as u32];
-    sides.iter().chain(&image.px).flat_map(|v| v.to_le_bytes()).collect()
+    sides
+        .iter()
+        .chain(&image.px)
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
 }
 
 fn unpack(bytes: &[u8]) -> Option<Image> {
@@ -154,10 +158,12 @@ pub fn run(args: &[String]) -> i32 {
         ["wallpaper", style, ref place @ ..] => {
             let place: Vec<f32> = place.iter().filter_map(|p| p.parse().ok()).collect();
             let style = STYLES.into_iter().find(|s| s.name() == style);
-            style.zip(<[f32; 5]>::try_from(place).ok()).and_then(|(style, [x, y, w, h, shape])| {
-                let spot = Spot { x, y, w, h, shape };
-                behind(&open(&wallpaper()?, Fit::Short(1080))?, spot, style)
-            })
+            style
+                .zip(<[f32; 5]>::try_from(place).ok())
+                .and_then(|(style, [x, y, w, h, shape])| {
+                    let spot = Spot { x, y, w, h, shape };
+                    behind(&open(&wallpaper()?, Fit::Short(1080))?, spot, style)
+                })
         }
         _ => None,
     };
@@ -202,7 +208,8 @@ fn premultiplied(image: &DynamicImage) -> Image {
 
 fn decode(bytes: &[u8], fit: Fit) -> Option<Image> {
     let start = &bytes[..bytes.len().min(1024)];
-    if start.windows(4).any(|w| w == b"<svg") || start.starts_with(b"<?xml") || start.starts_with(b"\x1f\x8b") {
+    if start.windows(4).any(|w| w == b"<svg") || start.starts_with(b"<?xml") || start.starts_with(b"\x1f\x8b")
+    {
         return vector(bytes, fit);
     }
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
@@ -276,11 +283,13 @@ fn borrow(path: &Path, fit: Fit) -> Option<Image> {
 pub fn path_of(address: &str) -> Option<PathBuf> {
     let rest = address.strip_prefix("file://")?;
     // A computer's name may stand in front of the path.
-    let bytes = rest[rest.find('/')?..].as_bytes();
+    let bytes = &rest.as_bytes()[rest.find('/')?..];
     let mut out = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        let code = bytes.get(at + 1..at + 3).and_then(|h| std::str::from_utf8(h).ok());
+        let code = bytes
+            .get(at + 1..at + 3)
+            .and_then(|h| std::str::from_utf8(h).ok());
         match code.and_then(|h| u8::from_str_radix(h, 16).ok()) {
             Some(byte) if bytes[at] == b'%' => {
                 out.push(byte);
@@ -317,7 +326,10 @@ fn cover(address: &str) -> Option<Image> {
         return decode(&base64(data.split_once(";base64,")?.1)?, fit);
     }
     let web = address.starts_with("https://") || address.starts_with("http://");
-    decode(&web.then(|| web::bytes(address, 8 * 1024 * 1024).ok()).flatten()?, fit)
+    decode(
+        &web.then(|| web::bytes(address, 8 * 1024 * 1024).ok()).flatten()?,
+        fit,
+    )
 }
 
 fn base64(text: &str) -> Option<Vec<u8>> {
@@ -370,7 +382,12 @@ fn preview(path: &Path, w: u32, h: u32) -> Option<Image> {
     let own = kind.replace('/', "-");
     let general = general_icon(&kind);
     let class = kind.split('/').next().unwrap_or_default();
-    let names = [own, general, format!("{class}-x-generic"), "text-x-generic".into()];
+    let names = [
+        own,
+        general,
+        format!("{class}-x-generic"),
+        "text-x-generic".into(),
+    ];
     let file = names.iter().find_map(|n| icon_file(n, w.min(h)));
     open(&file?, fit)
 }
@@ -378,7 +395,11 @@ fn preview(path: &Path, w: u32, h: u32) -> Option<Image> {
 /// The folders for shared data, the person's own first.
 fn data_folders() -> Vec<PathBuf> {
     let shared = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
-    let shared = if shared.is_empty() { "/usr/local/share:/usr/share".into() } else { shared };
+    let shared = if shared.is_empty() {
+        "/usr/local/share:/usr/share".into()
+    } else {
+        shared
+    };
     let mut all = vec![folder("XDG_DATA_HOME", ".local/share")];
     all.extend(shared.split(':').map(PathBuf::from));
     all.push("/var/lib/flatpak/exports/share".into());
@@ -410,7 +431,10 @@ fn kind_of(path: &Path) -> String {
 fn general_icon(kind: &str) -> String {
     let list = std::fs::read_to_string("/usr/share/mime/generic-icons").unwrap_or_default();
     let mut lines = list.lines().filter_map(|l| l.split_once(':'));
-    lines.find(|l| l.0 == kind).map_or("x-office-document", |l| l.1).into()
+    lines
+        .find(|l| l.0 == kind)
+        .map_or("x-office-document", |l| l.1)
+        .into()
 }
 
 // Icons. Reference: https://specifications.freedesktop.org/icon-theme-spec/latest/
@@ -489,7 +513,10 @@ fn icon_file(icon: &str, side: u32) -> Option<PathBuf> {
 fn in_theme(index: &str, name: &str, folders: &[PathBuf], icon: &str, side: u32) -> Option<PathBuf> {
     let list = |key| ini(index, "Icon Theme", key).unwrap_or_default().split(',');
     let mut best: Option<(u32, PathBuf)> = None;
-    for part in list("Directories").chain(list("ScaledDirectories")).map(str::trim) {
+    for part in list("Directories")
+        .chain(list("ScaledDirectories"))
+        .map(str::trim)
+    {
         let number = |key| ini(index, part, key).and_then(|v| v.parse::<u32>().ok());
         let Some(size) = number("Size").filter(|_| !part.contains("symbolic")) else {
             continue;
@@ -522,7 +549,9 @@ pub fn entry(app: &str) -> Option<String> {
     if name.is_empty() || name.contains('/') {
         return None;
     }
-    let files = data_folders().into_iter().map(|f| f.join(format!("applications/{name}.desktop")));
+    let files = data_folders()
+        .into_iter()
+        .map(|f| f.join(format!("applications/{name}.desktop")));
     files.into_iter().find_map(|f| std::fs::read_to_string(f).ok())
 }
 
@@ -537,7 +566,9 @@ fn quiet() -> bool {
     if d.contains("kde") {
         return inhibited() == Some(true);
     }
-    let gnome = ["gnome", "unity", "budgie", "pantheon"].iter().any(|n| d.contains(n));
+    let gnome = ["gnome", "unity", "budgie", "pantheon"]
+        .iter()
+        .any(|n| d.contains(n));
     gnome && setting("org.gnome.desktop.notifications", "show-banners").as_deref() == Some("false")
 }
 
@@ -566,7 +597,11 @@ fn wallpaper() -> Option<PathBuf> {
             let all = std::fs::read_dir(f).ok()?.flatten().map(|e| e.path());
             all.max_by_key(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
         };
-        return if sizes.is_dir() { largest(sizes) } else { Some(path) };
+        return if sizes.is_dir() {
+            largest(sizes)
+        } else {
+            Some(path)
+        };
     }
     let (schema, key) = match d {
         d if d.contains("cinnamon") => ("org.cinnamon.desktop.background", "picture-uri"),
@@ -595,7 +630,10 @@ fn wallpaper() -> Option<PathBuf> {
 fn painted() -> Option<PathBuf> {
     let running = std::fs::read_dir("/proc").ok()?.flatten().find_map(|p| {
         let told = std::fs::read(p.path().join("cmdline")).ok()?;
-        let told: Vec<String> = told.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into()).collect();
+        let told: Vec<String> = told
+            .split(|b| *b == 0)
+            .map(|a| String::from_utf8_lossy(a).into())
+            .collect();
         if !told[0].ends_with("swaybg") {
             return None;
         }
@@ -603,7 +641,8 @@ fn painted() -> Option<PathBuf> {
         told.get(at + 1).cloned()
     });
     let kept = || {
-        let text = std::fs::read_to_string(folder("XDG_CONFIG_HOME", ".config").join("hypr/hyprpaper.conf")).ok()?;
+        let text =
+            std::fs::read_to_string(folder("XDG_CONFIG_HOME", ".config").join("hypr/hyprpaper.conf")).ok()?;
         let line = text.lines().find(|l| l.trim_start().starts_with("wallpaper"))?;
         Some(line.split_once('=')?.1.rsplit(',').next()?.trim().to_string())
     };

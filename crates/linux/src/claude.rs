@@ -2,8 +2,8 @@
 //! question is answered, the island's end of the line to it, and adding the hooks to
 //! their settings when the person asks for it.
 
-use crate::settings::{home, write_file};
 use crate::sessions::Sessions;
+use crate::settings::{home, write_file};
 use crate::update::program;
 use island_core::ask::{Answer, decision};
 use island_core::claude::{
@@ -54,7 +54,9 @@ impl Line {
         let mut stream = UnixStream::connect(socket()?).ok()?;
         stream.set_write_timeout(Some(PATIENCE)).ok()?;
         stream.set_read_timeout(Some(PATIENCE)).ok()?;
-        stream.write_all(format!("{}\n", event.encode()).as_bytes()).ok()?;
+        stream
+            .write_all(format!("{}\n", event.encode()).as_bytes())
+            .ok()?;
         let mut line = Self {
             stream,
             text: Vec::new(),
@@ -171,6 +173,7 @@ pub struct Hooks {
 }
 
 /// What came from the hooks.
+#[allow(clippy::large_enum_variant)] // There is never more than one at a time.
 pub enum News {
     /// Say with `taken` whether it was shown.
     Event(Event, u64),

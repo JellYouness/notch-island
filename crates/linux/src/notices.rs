@@ -63,7 +63,9 @@ fn desktop(m: &Message) -> Option<(Heard, String)> {
     let id = if app.is_empty() { named } else { app };
     let picture = ["image-data", "image_data", "icon_data"];
     let picture = picture.iter().find_map(|k| hints.get(k)).and_then(raw_image);
-    let path = [hint("image-path"), hint("image_path"), icon].into_iter().find(|p| !p.is_empty());
+    let path = [hint("image-path"), hint("image_path"), icon]
+        .into_iter()
+        .find(|p| !p.is_empty());
     let icon = match path {
         Some(path) => path.into(),
         None => app_icon(id),
@@ -84,9 +86,12 @@ fn gtk(m: &Message) -> Option<(Heard, String)> {
     // An icon is its kind and what that needs, here one or several names.
     let icon = v.get("icon").map(Value::list).unwrap_or_default();
     let icon = match icon {
-        [kind, name] if kind.text() == Some("themed") => {
-            name.list().first().and_then(Value::text).or(name.text()).map(String::from)
-        }
+        [kind, name] if kind.text() == Some("themed") => name
+            .list()
+            .first()
+            .and_then(Value::text)
+            .or(name.text())
+            .map(String::from),
         [kind, file] if kind.text() == Some("file") => file.text().map(String::from),
         _ => None,
     };
@@ -110,7 +115,11 @@ fn app_name(app: &str, named: &str) -> String {
     let entry = entry(app);
     let name = entry.as_deref().and_then(|e| entry_value(e, "Name"));
     let name = name.or(Some(named).filter(|n| !n.is_empty())).unwrap_or(app);
-    if name.is_empty() { "An app".into() } else { name.into() }
+    if name.is_empty() {
+        "An app".into()
+    } else {
+        name.into()
+    }
 }
 
 /// The text without its markup, which some programs use for bold words and links.
@@ -122,8 +131,13 @@ fn plain(text: &str) -> String {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         let name = rest[1..].trim_start_matches('/');
-        let name = &name[..name.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(name.len())];
-        match rest.find('>').filter(|_| MARKS.contains(&name.to_ascii_lowercase().as_str())) {
+        let name = &name[..name
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(name.len())];
+        match rest
+            .find('>')
+            .filter(|_| MARKS.contains(&name.to_ascii_lowercase().as_str()))
+        {
             Some(end) => rest = &rest[end + 1..],
             None => {
                 out.push('<');
@@ -132,7 +146,14 @@ fn plain(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    for (code, c) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&amp;", "&")] {
+    for (code, c) in [
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&apos;", "'"),
+        ("&#39;", "'"),
+        ("&amp;", "&"),
+    ] {
         out = out.replace(code, c);
     }
     out.trim().into()
@@ -144,8 +165,17 @@ fn raw_image(v: &Value) -> Option<Image> {
     let [w, h, row, _, bits, samples, Value::Bytes(data)] = v.list() else {
         return None;
     };
-    let side = |v: &Value| v.int().and_then(|v| usize::try_from(v).ok()).filter(|v| (1..=8192).contains(v));
-    let (w, h, row, samples) = (side(w)?, side(h)?, side(row).or(row.int().map(|r| r as usize))?, side(samples)?);
+    let side = |v: &Value| {
+        v.int()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| (1..=8192).contains(v))
+    };
+    let (w, h, row, samples) = (
+        side(w)?,
+        side(h)?,
+        side(row).or(row.int().map(|r| r as usize))?,
+        side(samples)?,
+    );
     if bits.int() != Some(8) || !(3..=4).contains(&samples) || row < w * samples {
         return None;
     }

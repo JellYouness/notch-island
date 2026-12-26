@@ -81,7 +81,9 @@ impl Music {
                 return false;
             };
             if m.is(PLAYER, "Seeked") {
-                let Some(track) = &mut player.track else { return false };
+                let Some(track) = &mut player.track else {
+                    return false;
+                };
                 track.position = m.arg(0).and_then(Value::int).unwrap_or(0).max(0) as u64 / 1000;
                 track.as_of = now();
                 return true;
@@ -147,7 +149,12 @@ fn track(player: &str, v: &Value) -> Option<(Track, String)> {
     // In millionths of a second.
     let time = |v: Option<&Value>| v.and_then(Value::int).unwrap_or(0).max(0) as u64 / 1000;
     let artists = data.get("xesam:artist");
-    let names: Vec<&str> = artists.map(Value::list).unwrap_or_default().iter().filter_map(Value::text).collect();
+    let names: Vec<&str> = artists
+        .map(Value::list)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Value::text)
+        .collect();
     let artist = if names.is_empty() {
         artists.and_then(Value::text).unwrap_or_default().into()
     } else {
@@ -181,12 +188,26 @@ fn track(player: &str, v: &Value) -> Option<(Track, String)> {
 fn media(player: &str, address: &str) -> Media {
     let name = player.trim_start_matches(PREFIX).to_ascii_lowercase();
     let is = |all: &[&str]| all.iter().any(|n| name.starts_with(n));
-    let ending = address.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let ending = address
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     const VIDEO: [&str; 8] = ["mp4", "mkv", "webm", "avi", "mov", "m4v", "ogv", "mpg"];
     if VIDEO.contains(&ending.as_str()) {
         return Media::Video;
     }
-    if is(&["chrom", "firefox", "brave", "opera", "vivaldi", "microsoft-edge", "epiphany", "plasma-browser", "zen"]) {
+    if is(&[
+        "chrom",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "microsoft-edge",
+        "epiphany",
+        "plasma-browser",
+        "zen",
+    ]) {
         return Media::Other;
     }
     if is(&["totem", "celluloid", "haruna", "dragonplayer", "showtime"]) {
@@ -228,7 +249,10 @@ mod tests {
         assert!(track.playing && track.can_next && !track.can_previous);
         assert_eq!((track.media, art.as_str()), (Media::Song, "file:///a.png"));
         assert!(super::track("x", &all("Stopped")).is_none());
-        assert_eq!(media("org.mpris.MediaPlayer2.firefox.instance1", ""), Media::Other);
+        assert_eq!(
+            media("org.mpris.MediaPlayer2.firefox.instance1", ""),
+            Media::Other
+        );
         assert_eq!(media("org.mpris.MediaPlayer2.vlc", "file:///a.MKV"), Media::Video);
     }
 }

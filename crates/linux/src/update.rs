@@ -47,7 +47,9 @@ fn check() -> Result<String, String> {
 pub fn program() -> Result<PathBuf, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let name = path.to_string_lossy();
-    Ok(name.strip_suffix(" (deleted)").map_or(path.clone(), PathBuf::from))
+    Ok(name
+        .strip_suffix(" (deleted)")
+        .map_or(path.clone(), PathBuf::from))
 }
 
 fn install(program: &Path) -> Result<String, String> {
