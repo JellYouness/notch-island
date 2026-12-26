@@ -14,6 +14,7 @@ start() { # name, settings, more environment
 }
 memory() { echo "memory $1: $(footprint -p $pid 2>/dev/null | grep -m1 -i 'footprint:')  cpu $(ps -o time= -p $pid)"; }
 detail() { footprint -p $pid | head -45; }
+tab() { echo "move $((M - 151 + 36 * $1)) 22"; }
 stop() { kill -0 $pid && kill $pid; wait $pid; echo "ended with $?"; }
 
 W=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); const f=$.NSScreen.mainScreen.frame.size; f.width+" "+f.height+" x"+$.NSScreen.mainScreen.backingScaleFactor')

@@ -5,6 +5,39 @@ import MediaPlayer
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+
+// "player stage": only a colourful window behind the island that says what reaches it.
+final class Stage: NSView {
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func draw(_ r: NSRect) {
+        NSGradient(colors: [.systemTeal, .systemPink, .systemYellow])!.draw(in: bounds, angle: 30)
+        for i in 0..<40 {
+            let line = "Some text behind the island, to see how much of it shows through the glass. Line \(i)."
+            line.draw(at: NSPoint(x: 60 + i * 9, y: Int(bounds.height) - 24 * i - 20), withAttributes: [.font: NSFont.systemFont(ofSize: 17)])
+        }
+    }
+    func say(_ s: String) { print("stage:", s); fflush(stdout) }
+    override func mouseDown(with e: NSEvent) { say("clicked at \(Int(e.locationInWindow.x)) \(Int(bounds.height - e.locationInWindow.y))") }
+    override func keyDown(with e: NSEvent) { say("typed \(e.characters ?? "?")") }
+}
+if CommandLine.arguments.contains("stage") {
+    app.setActivationPolicy(.regular)
+    let window = NSWindow(contentRect: NSScreen.main!.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    final class Key: NSWindow { override var canBecomeKey: Bool { true } }
+    let key = Key(contentRect: window.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    key.contentView = Stage()
+    key.makeKeyAndOrderFront(nil)
+    key.makeFirstResponder(key.contentView)
+    app.activate(ignoringOtherApps: true)
+    app.run()
+}
+// "player empty": the least that a window needs, to compare memory with.
+if CommandLine.arguments.contains("empty") {
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 80, height: 20), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.orderFrontRegardless()
+    app.run()
+}
 let engine = AVAudioEngine()
 let node = AVAudioPlayerNode()
 engine.attach(node)
