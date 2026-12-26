@@ -12,7 +12,6 @@ type GetData =
     unsafe extern "C" fn(Object, *const Address, u32, *const c_void, u32, *mut u32, *mut c_void) -> i32;
 type Listen = unsafe extern "C" fn(Object, *const Address, Listener, *mut c_void) -> i32;
 
-const LIBRARY: &CStr = c"/System/Library/Frameworks/CoreMediaIO.framework/CoreMediaIO";
 const SYSTEM: Object = 1;
 const DEVICES: Address = Address::new(b"dev#", b"glob");
 const RUNNING: Address = Address::new(b"gone", b"glob");
@@ -29,7 +28,7 @@ impl Library {
     fn load() -> Option<Self> {
         // SAFETY: the functions have had these types since macOS 10.7.
         unsafe {
-            let library = libc::dlopen(LIBRARY.as_ptr(), libc::RTLD_LAZY as c_int);
+            let library = crate::load("CoreMediaIO");
             let find = |name: &CStr| {
                 let found = libc::dlsym(library, name.as_ptr().cast::<c_char>());
                 (!library.is_null() && !found.is_null()).then_some(found)

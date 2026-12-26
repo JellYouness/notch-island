@@ -37,6 +37,16 @@ mod web;
 #[cfg(target_os = "macos")]
 mod window;
 
+/// Loads a framework that only one part needs, so that the island does without it until then. The program does not
+/// name these to the linker: their classes are looked up by name, and a missing one ends the program.
+#[cfg(target_os = "macos")]
+fn load(framework: &str) -> *mut libc::c_void {
+    let path = format!("/System/Library/Frameworks/{framework}.framework/{framework}");
+    let path = std::ffi::CString::new(path).unwrap_or_default();
+    // SAFETY: plain call. The system's own frameworks may be loaded at any time.
+    unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) }
+}
+
 /// The same program has several jobs. Hooks, calendar downloads, file pictures and updates run as separate
 /// processes that end when they are done, so that what they need never stays in the island's memory.
 #[cfg(target_os = "macos")]

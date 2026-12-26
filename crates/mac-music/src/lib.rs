@@ -107,7 +107,7 @@ pub extern "C" fn jazeera_notch_music() {
     unsafe { (remote.register)(&raw const *main) };
     let send = remote.send;
     std::thread::spawn(move || {
-        for letter in std::io::stdin().bytes() {
+        for letter in std::io::stdin().lock().bytes() {
             let command = match letter {
                 Ok(b'p') => 2,
                 Ok(b'n') => 4,
