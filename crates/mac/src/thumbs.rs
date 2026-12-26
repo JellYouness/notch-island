@@ -58,6 +58,7 @@ fn pixels(image: &CGImage) -> Option<Image> {
 }
 
 fn picture(path: &str, w: f64, h: f64) -> Option<Image> {
+    crate::load("QuickLookThumbnailing");
     let (done, wait) = channel();
     let answer = RcBlock::new(move |made: *mut QLThumbnailRepresentation, _: *mut NSError| {
         // SAFETY: the system passes a picture or nothing.
