@@ -1,0 +1,14 @@
+name: Mac
+on:
+  push:
+    branches: [mac]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers; uname -m; xcrun --show-sdk-version; rustc -V; system_profiler SPDisplaysDataType
+          screencapture -x /tmp/s.png; ls -l /tmp/s.png
