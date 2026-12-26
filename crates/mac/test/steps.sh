@@ -1,33 +1,23 @@
-start plain '{"notes":[{"text":"Buy oranges","done":false}]}'
+/tmp/player empty & pid=$!; sleep 1.5; memory "of an empty window"; kill $pid
+/tmp/player stage & stage=$!; sleep 1
+files="\"$PWD/crates/mac/icon.png\",\"$PWD/README.md\",\"/System/Applications/Calculator.app\",\"/etc/hosts\""
+start plain "{\"look\":\"Dark glass\",\"shelf\":[$files],\"notes\":[{\"text\":\"Buy oranges\",\"done\":false}]}"
 memory "just started"
-detail
-$hand "$C" "move 300 500" "wait 0.3" "shot 1-closed" "move $M 6" "wait 1" "shot 2-open" "move 300 500" "wait 1" "shot 3-closed-again" front
-memory "after opening once"
-$hand "$C" "copy Hello from the clipboard" "wait 1.2" "shot 4-copied" "move $M 6" "right" "wait 0.6" "shot 5-menu" "key 53" "wait 0.3" "move 300 500" "wait 1"
-memory "after the menu"; sleep 5; memory "5 s later"
-stop
-start notch '{}' JAZEERA_NOTCH_HOUSING=185x32
-$hand "$C" "move 300 500" "shot 6-notch-closed" "copy hi" "wait 1.1" "shot 7-notch-news" "move $M 6" "wait 1" "shot 8-notch-open" "move 300 500" "wait 1"
-memory "notch"
-stop
-# Music
-/tmp/player & player=$!
-start music '{}'
-sleep 1.5
-$hand "$C" "move 300 500" "shot 10-music-closed" "move $M 6" "wait 1" "shot 11-music-open"
-memory "music"; ps -axo pid,rss,command | grep -i "[p]erl"
-kill $player; stop
-dylib="$PWD/target/mac/Jazeera Notch.app/Contents/Frameworks/libmusic.dylib"
-lipo -archs /usr/bin/perl "$dylib"
-( sleep 3 ) | /usr/bin/perl -e "$(sed -n 's/^const LOADER: &str = "\(.*\)";/\1/p' crates/mac/src/music.rs | sed 's/\\"/"/g;s/\\\\/\\/g')" "$dylib" | head -c 300 | xxd | head -8
-# Claude
-export HOME_BEFORE=$HOME
-start claude '{}'
-ask() { echo "$1" | JAZEERA_NOTCH_FOLDER=/tmp/island-claude "$app" $hookarg 2>&1 | sed "s/^/hook said: /"; }
-hookarg=$(sed -n 's/.*HOOK_ARG: &str = "\(.*\)";/\1/p' crates/core/src/claude.rs)
-ask '{"hook_event_name":"PermissionRequest","session_id":"s1","cwd":"/tmp/shop","tool_name":"Bash","tool_input":{"command":"npm run build","description":"Build the shop"},"permission_suggestions":[]}' &
-sleep 1.2
-$hand "$C" "move 300 500" "wait 0.3" "shot 20-claude" "key 16 786432" "wait 0.6" "shot 21-claude-answered"
-wait %- 2>/dev/null
-memory "claude"
-stop
+heap -s $pid | sed -n 1,40p | cut -c1-110
+$hand "$C" "move 300 500" "shot 1-closed" "move $M 1" "wait 1" "shot 2-open" "copy Hello from the clipboard" "wait 1.2"
+memory "open"
+$hand "$C" "$(tab 1)" click "wait 0.7" "shot 3-calendar" "$(tab 2)" click "wait 1.5" "shot 4-shelf" "$(tab 3)" click "wait 0.7" "shot 5-clipboard"
+$hand "$C" "$(tab 4)" click "wait 0.7" "shot 6-notes" "move $M 80" click "wait 0.4" "type Call the bank" "wait 0.3" "shot 7-writing" front "key 36" "wait 0.4" "shot 8-written" "key 53" "wait 0.2" "type z"
+$hand "$C" "$(tab 5)" click "wait 0.7" "shot 9-focus" "$(tab 6)" click "wait 0.7" "shot 10-settings"
+$hand "$C" "move 300 500" "wait 1" "shot 11-closed" "move $M 1" "right" "wait 0.6" "shot 12-menu" "key 53" "wait 0.3" "move 300 500" "wait 1" "type y"
+echo "clicks beside the closed island:"
+$hand "move $((M-45)) 12" click "move $((M)) 12" click "move 300 500" front
+memory "after everything"; sleep 4; memory "4 s later"
+heap -s $pid | sed -n 1,30p | cut -c1-110
+stop; cat /tmp/island-plain/settings.json | tail -22
+for look in "Clear glass" "Frosted glass" "Midnight"; do
+    start look "{\"look\":\"$look\"}" JAZEERA_NOTCH_HOUSING=185x32
+    $hand "$C" "move $M 1" "wait 1" "shot 20-$(echo $look | cut -c1-5)" "move 300 500"
+    stop
+done
+kill $stage
