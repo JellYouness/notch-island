@@ -109,7 +109,15 @@ fn interface_font() -> String {
 /// family alone.
 fn family(font: &str) -> Option<String> {
     const STYLES: [&str; 9] = [
-        "thin", "light", "regular", "book", "medium", "semi-bold", "semibold", "bold", "italic",
+        "thin",
+        "light",
+        "regular",
+        "book",
+        "medium",
+        "semi-bold",
+        "semibold",
+        "bold",
+        "italic",
     ];
     let mut words: Vec<&str> = font.split_whitespace().collect();
     let size = |w: &str| w.parse::<f32>().is_ok();
@@ -184,7 +192,11 @@ impl Family {
             return 0;
         }
         if self.fonts.len() < MAX_FONTS {
-            let file = find(&format!("sans-serif:charset={:x}:weight={}:color=false", c as u32, number(weight)));
+            let file = find(&format!(
+                "sans-serif:charset={:x}:weight={}:color=false",
+                c as u32,
+                number(weight)
+            ));
             let new = file.filter(|f| self.fonts.iter().all(|known| known.file != *f));
             if let Some(font) = new.and_then(|f| Font::open(f, weight)).filter(|f| f.has(c)) {
                 self.fonts.push(font);
@@ -224,7 +236,9 @@ impl Fonts {
                     let last = parts.last_mut();
                     let font = match &last {
                         // Marks and spaces stay with what they belong to.
-                        Some(l) if invisible(c) || (family.fonts[l.0].has(c) && !c.is_ascii_alphanumeric()) => {
+                        Some(l)
+                            if invisible(c) || (family.fonts[l.0].has(c) && !c.is_ascii_alphanumeric()) =>
+                        {
                             l.0
                         }
                         _ if invisible(c) => 0,
@@ -302,7 +316,10 @@ impl Fonts {
         let scale = px / main.units_per_em() as f32;
         let ascent = (main.ascender() as f32 * scale).round();
         let descent = (-main.descender() as f32 * scale).ceil();
-        let (w, h) = (width.ceil().max(1.0) as usize, (ascent + descent).max(1.0) as usize);
+        let (w, h) = (
+            width.ceil().max(1.0) as usize,
+            (ascent + descent).max(1.0) as usize,
+        );
         let mut raster = Rasterizer::new(w, h);
         for glyph in glyphs {
             let face = &fonts[glyph.font].face;
@@ -359,8 +376,11 @@ impl OutlineBuilder for Pen<'_> {
 
     fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
         let (a, to) = (self.place(x1, y1), self.place(x, y));
-        self.raster
-            .draw_quad(point(self.last.0, self.last.1), point(a.0, a.1), point(to.0, to.1));
+        self.raster.draw_quad(
+            point(self.last.0, self.last.1),
+            point(a.0, a.1),
+            point(to.0, to.1),
+        );
         self.last = to;
     }
 

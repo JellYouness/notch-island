@@ -47,7 +47,10 @@ impl Sound {
         let work = move || {
             let _ = follow(stream, wanted, &notify);
         };
-        std::thread::Builder::new().stack_size(256 * 1024).spawn(work).ok()?;
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(work)
+            .ok()?;
         Some(Self(ours))
     }
 }
@@ -62,7 +65,8 @@ impl Line {
             return Err("a message of an impossible length".into());
         }
         message.resize(protocol::DESCRIPTOR_SIZE + length, 0);
-        self.stream.read_exact(&mut message[protocol::DESCRIPTOR_SIZE..])?;
+        self.stream
+            .read_exact(&mut message[protocol::DESCRIPTOR_SIZE..])?;
         // It begins with a letter for the type of what follows.
         let kind = &message[protocol::DESCRIPTOR_SIZE + 1..][..4];
         Ok((u32::from_be_bytes(kind.try_into()?), message))
@@ -95,7 +99,8 @@ impl Line {
     fn volume(&mut self) -> Result<(u8, bool), Failure> {
         let server: protocol::ServerInfo = self.ask(&Command::GetServerInfo)?;
         let name = server.default_sink_name;
-        let sink: protocol::SinkInfo = self.ask(&Command::GetSinkInfo(protocol::GetSinkInfo { index: None, name }))?;
+        let sink: protocol::SinkInfo =
+            self.ask(&Command::GetSinkInfo(protocol::GetSinkInfo { index: None, name }))?;
         let all = sink.cvolume.channels();
         let loudest = all.iter().map(|v| v.as_u32()).max().unwrap_or(0) as f32;
         // 0x10000 is full volume, and it can go beyond.
@@ -120,7 +125,8 @@ impl Line {
             }
             let text = |v: Option<&[u8]>| {
                 let v = v.map(|v| CStr::from_bytes_until_nul(v).map_or(v, CStr::to_bytes));
-                v.map(|v| String::from_utf8_lossy(v).into_owned()).filter(|v| !v.is_empty())
+                v.map(|v| String::from_utf8_lossy(v).into_owned())
+                    .filter(|v| !v.is_empty())
             };
             let name = text(info.props.get(protocol::Prop::ApplicationName));
             let name = name.or_else(|| text(info.props.get(protocol::Prop::ApplicationProcessBinary)));

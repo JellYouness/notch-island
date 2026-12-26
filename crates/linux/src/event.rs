@@ -13,10 +13,7 @@ pub enum Event {
     /// The cover of the song with this address.
     Art(String, Option<Image>),
     /// The picture of a file.
-    Thumb {
-        path: String,
-        image: Image,
-    },
+    Thumb { path: String, image: Image },
     /// What the island is filled with, for the screen with this name.
     Backdrop(String, Option<Image>),
     /// The picture behind the island, toned already.

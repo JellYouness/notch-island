@@ -187,7 +187,10 @@ impl X11 {
         let events = EventMask::PROPERTY_CHANGE;
         c.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(events))?;
         c.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE)?;
-        let manager = c.intern_atom(false, format!("_NET_WM_CM_S{number}").as_bytes())?.reply()?.atom;
+        let manager = c
+            .intern_atom(false, format!("_NET_WM_CM_S{number}").as_bytes())?
+            .reply()?
+            .atom;
         let changes = xfixes::SelectionEventMask::SET_SELECTION_OWNER
             | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
             | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE;
@@ -233,7 +236,9 @@ impl X11 {
     }
 
     fn set(&self, window: Window, name: Atom, kind: impl Into<Atom>, value: &[u32]) {
-        let _ = self.c.change_property32(PropMode::REPLACE, window, name, kind, value);
+        let _ = self
+            .c
+            .change_property32(PropMode::REPLACE, window, name, kind, value);
     }
 
     fn at(&self, id: Id) -> Option<usize> {
@@ -256,7 +261,9 @@ impl X11 {
     fn scale(&self) -> f32 {
         let read = || {
             let resources = AtomEnum::RESOURCE_MANAGER;
-            let text = self.c.get_property(false, self.root, resources, AtomEnum::STRING, 0, 1 << 16);
+            let text = self
+                .c
+                .get_property(false, self.root, resources, AtomEnum::STRING, 0, 1 << 16);
             let text = String::from_utf8(text.ok()?.reply().ok()?.value).ok()?;
             let line = text.lines().find_map(|l| l.strip_prefix("Xft.dpi:"))?;
             line.trim().parse::<f32>().ok()
@@ -272,7 +279,9 @@ impl X11 {
         let ours = |x: &Self, w| w == NONE || Some(w) == x.writer;
         if front != before && !ours(self, front) {
             let listen = |w, mask| {
-                let _ = self.c.change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(mask));
+                let _ = self
+                    .c
+                    .change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(mask));
             };
             // To hear when it fills the screen or stops doing so.
             listen(front, EventMask::PROPERTY_CHANGE);
@@ -284,13 +293,17 @@ impl X11 {
             self.full.push(front);
         }
         let mut full = std::mem::take(&mut self.full);
-        full.retain(|w| self.numbers(*w, self.atoms._NET_WM_STATE).contains(&self.atoms._NET_WM_STATE_FULLSCREEN));
+        full.retain(|w| {
+            self.numbers(*w, self.atoms._NET_WM_STATE)
+                .contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
+        });
         let in_front = Some(front).filter(|w| *w != NONE).and_then(|w| self.area_of(w));
         let shown = |w: &Window| {
             let state = self.c.get_window_attributes(*w).ok()?.reply().ok()?.map_state;
             let area = self.area_of(*w).filter(|_| state == MapState::VIEWABLE)?;
             // Another window on the same screen is in front of it.
-            let hidden = *w != front && in_front.is_some_and(|f| f.common(&area).w > 0 && f.common(&area).h > 0);
+            let hidden =
+                *w != front && in_front.is_some_and(|f| f.common(&area).w > 0 && f.common(&area).h > 0);
             (!hidden).then_some(area)
         };
         let covered: Vec<Area> = full.iter().filter_map(shown).collect();
@@ -384,7 +397,9 @@ impl X11 {
                     let part = (y..y + count).flat_map(|y| &px[y * w.w + left..y * w.w + right]);
                     let bytes: Vec<u8> = part.flat_map(|p| p.to_ne_bytes()).collect();
                     let (kind, x, y) = (ImageFormat::Z_PIXMAP, left as i16, y as i16);
-                    let _ = self.c.put_image(kind, w.id, w.gc, width as u16, count as u16, x, y, 0, 32, &bytes);
+                    let _ =
+                        self.c
+                            .put_image(kind, w.id, w.gc, width as u16, count as u16, x, y, 0, 32, &bytes);
                 }
             }
         }
@@ -468,8 +483,18 @@ impl X11 {
                     self.look_in_front();
                     self.raise();
                 } else if e.atom == a._NET_CLIENT_LIST_STACKING {
+                    // The last window can close without another one coming to the front.
+                    if !self.full.is_empty() {
+                        self.look_in_front();
+                    }
                     self.raise();
-                } else if [a._NET_WORKAREA, a._GTK_WORKAREAS, AtomEnum::RESOURCE_MANAGER.into()].contains(&e.atom) {
+                } else if [
+                    a._NET_WORKAREA,
+                    a._GTK_WORKAREAS,
+                    AtomEnum::RESOURCE_MANAGER.into(),
+                ]
+                .contains(&e.atom)
+                {
                     self.out.push(Input::Screens);
                 }
             }
@@ -507,7 +532,9 @@ impl X11 {
     // What is copied.
 
     fn ask(&self, selection: Atom, kind: Atom, to: Atom) {
-        let _ = self.c.convert_selection(self.helper, selection, kind, to, CURRENT_TIME);
+        let _ = self
+            .c
+            .convert_selection(self.helper, selection, kind, to, CURRENT_TIME);
     }
 
     /// Another program has put what we asked for on our helper window.
@@ -515,13 +542,25 @@ impl X11 {
         let a = self.atoms;
         let read = || {
             let property = Some(e.property).filter(|p| *p != NONE)?;
-            let answer = self.c.get_property(true, self.helper, property, AtomEnum::ANY, 0, MAX_TEXT / 4);
-            answer.ok()?.reply().ok().filter(|r| r.type_ != a.INCR && r.bytes_after == 0)
+            let answer = self
+                .c
+                .get_property(true, self.helper, property, AtomEnum::ANY, 0, MAX_TEXT / 4);
+            answer
+                .ok()?
+                .reply()
+                .ok()
+                .filter(|r| r.type_ != a.INCR && r.bytes_after == 0)
         };
         let answer = read();
-        let text = |r: &GetPropertyReply| String::from_utf8_lossy(&r.value).trim_end_matches('\0').to_string();
+        let text = |r: &GetPropertyReply| {
+            String::from_utf8_lossy(&r.value)
+                .trim_end_matches('\0')
+                .to_string()
+        };
         if e.selection == a.XdndSelection {
-            let Some((window, source)) = self.landing.take() else { return };
+            let Some((window, source)) = self.landing.take() else {
+                return;
+            };
             let files = answer.map(|r| files_in(&text(&r))).unwrap_or_default();
             let done = [window, (!files.is_empty()) as u32, a.XdndActionCopy, 0, 0];
             self.tell(source, source, a.XdndFinished, done);
@@ -530,13 +569,16 @@ impl X11 {
                 false => Input::Dropped(window, files),
             });
         } else if e.target == a.TARGETS {
-            let kinds: Vec<Atom> = answer.and_then(|r| Some(r.value32()?.collect())).unwrap_or_default();
+            let kinds: Vec<Atom> = answer
+                .and_then(|r| Some(r.value32()?.collect()))
+                .unwrap_or_default();
             // A password manager marks what nobody should remember.
             if self.watching && !kinds.contains(&a.SECRET) && kinds.contains(&a.UTF8_STRING) {
                 self.ask(a.CLIPBOARD, a.UTF8_STRING, a._JAZEERA_TEXT);
             }
         } else if let Some(answer) = answer {
-            self.out.push(Input::Clipboard(text(&answer), e.property == a._JAZEERA_PASTE));
+            self.out
+                .push(Input::Clipboard(text(&answer), e.property == a._JAZEERA_PASTE));
         }
     }
 
@@ -557,7 +599,9 @@ impl X11 {
             if e.target == a.TARGETS {
                 self.set(e.requestor, to, AtomEnum::ATOM, &kinds);
             } else {
-                let _ = self.c.change_property8(PropMode::REPLACE, e.requestor, to, e.target, text.as_bytes());
+                let _ =
+                    self.c
+                        .change_property8(PropMode::REPLACE, e.requestor, to, e.target, text.as_bytes());
             }
         }
         let answer = SelectionNotifyEvent {
@@ -604,9 +648,15 @@ impl X11 {
             // GNOME says that the drag has left right after the drop.
             self.landing = self.visit.take().map(|v| (v.0, v.1));
             let to = a._JAZEERA_FILES;
-            let _ = self.c.convert_selection(self.helper, a.XdndSelection, a.URI_LIST, to, data[2]);
+            let _ = self
+                .c
+                .convert_selection(self.helper, a.XdndSelection, a.URI_LIST, to, data[2]);
         } else if e.type_ == a.XdndStatus {
-            let Some(drag) = self.drag.as_mut().filter(|d| d.over.is_some_and(|o| o.0 == source)) else {
+            let Some(drag) = self
+                .drag
+                .as_mut()
+                .filter(|d| d.over.is_some_and(|o| o.0 == source))
+            else {
                 return;
             };
             drag.waiting = false;
@@ -628,7 +678,11 @@ impl X11 {
         loop {
             let place = self.c.translate_coordinates(self.root, window, x, y).ok()?;
             window = Some(place.reply().ok()?.child).filter(|w| *w != NONE)?;
-            let proxy = self.numbers(window, a.XdndProxy).first().copied().unwrap_or(window);
+            let proxy = self
+                .numbers(window, a.XdndProxy)
+                .first()
+                .copied()
+                .unwrap_or(window);
             if let Some(version) = self.numbers(proxy, a.XdndAware).first() {
                 return Some((window, proxy, (*version).min(5)));
             }
@@ -638,7 +692,12 @@ impl X11 {
     /// Tells the window under the pointer about the file.
     fn drag_on(&mut self) {
         let a = self.atoms;
-        let Some(place) = self.drag.as_mut().filter(|d| !d.waiting).and_then(|d| d.next.take()) else {
+        let Some(place) = self
+            .drag
+            .as_mut()
+            .filter(|d| !d.waiting)
+            .and_then(|d| d.next.take())
+        else {
             return;
         };
         // The island has this file already.
@@ -713,9 +772,16 @@ impl X11 {
             .event_mask(EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY);
         let (x, y) = ((near.x + near.w / 2) as i16, near.y as i16);
         let class = WindowClass::INPUT_OUTPUT;
-        let made = self.c.create_window(32, window, self.root, x, y, 1, 1, 0, class, self.visual, &look);
+        let made = self
+            .c
+            .create_window(32, window, self.root, x, y, 1, 1, 0, class, self.visual, &look);
         made.ok()?;
-        self.set(window, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[a._NET_WM_WINDOW_TYPE_UTILITY]);
+        self.set(
+            window,
+            a._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[a._NET_WM_WINDOW_TYPE_UTILITY],
+        );
         let state = [
             a._NET_WM_STATE_ABOVE,
             a._NET_WM_STATE_SKIP_TASKBAR,
@@ -728,8 +794,32 @@ impl X11 {
         self.set(window, a.WM_PROTOCOLS, AtomEnum::ATOM, &[a.WM_DELETE_WINDOW]);
         // Where it goes is up to us, for window managers that arrange windows: at a
         // place we chose, and never larger.
-        let hints = [1 | 4 | 16 | 32, x as u32, y as u32, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        self.set(window, AtomEnum::WM_NORMAL_HINTS.into(), AtomEnum::WM_SIZE_HINTS, &hints);
+        let hints = [
+            1 | 4 | 16 | 32,
+            x as u32,
+            y as u32,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        self.set(
+            window,
+            AtomEnum::WM_NORMAL_HINTS.into(),
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        );
         self.name(window);
         self.c.map_window(window).ok()?;
         Some(window)
@@ -742,7 +832,9 @@ impl X11 {
             (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into(), TITLE),
             (self.atoms._NET_WM_NAME, self.atoms.UTF8_STRING, TITLE),
         ] {
-            let _ = self.c.change_property8(PropMode::REPLACE, window, name, kind, value);
+            let _ = self
+                .c
+                .change_property8(PropMode::REPLACE, window, name, kind, value);
         }
     }
 
@@ -750,7 +842,11 @@ impl X11 {
     fn codes(&self) -> Vec<(usize, Keycode)> {
         let setup = self.c.setup();
         let (first, count) = (setup.min_keycode, setup.max_keycode - setup.min_keycode + 1);
-        let map = self.c.get_keyboard_mapping(first, count).ok().and_then(|m| m.reply().ok());
+        let map = self
+            .c
+            .get_keyboard_mapping(first, count)
+            .ok()
+            .and_then(|m| m.reply().ok());
         let Some(map) = map else { return Vec::new() };
         let rows = || map.keysyms.chunks(map.keysyms_per_keycode.max(1).into());
         let code = |(i, key): (usize, &island_core::state::Key)| {
@@ -770,13 +866,19 @@ impl X11 {
         let c = &self.c;
         c.composite_query_version(0, 4).ok()?.reply().ok()?;
         let formats = c.render_query_pict_formats().ok()?.reply().ok()?;
-        let visuals = || formats.screens[self.number].depths.iter().flat_map(|d| &d.visuals);
+        let visuals = || {
+            formats.screens[self.number]
+                .depths
+                .iter()
+                .flat_map(|d| &d.visuals)
+        };
         let format_of = |visual| visuals().find(|v| v.visual == visual).map(|v| v.format);
         let (w, h) = (area.w as u16, area.h as u16);
         let pixmap = PixmapWrapper::create_pixmap(c, 32, self.root, w, h).ok()?;
         let to = c.generate_id().ok()?;
         let plain = render::CreatePictureAux::new();
-        c.render_create_picture(to, pixmap.pixmap(), format_of(self.visual)?, &plain).ok()?;
+        c.render_create_picture(to, pixmap.pixmap(), format_of(self.visual)?, &plain)
+            .ok()?;
         let black = render::Color {
             red: 0,
             green: 0,
@@ -792,7 +894,8 @@ impl X11 {
         c.render_fill_rectangles(PictOp::SRC, to, black, &[all]).ok()?;
         let add = |from: Drawable, visual, op, at: (i32, i32), size: (i32, i32)| {
             let picture = c.generate_id().ok()?;
-            c.render_create_picture(picture, from, format_of(visual)?, &plain).ok()?;
+            c.render_create_picture(picture, from, format_of(visual)?, &plain)
+                .ok()?;
             let part = area.common(&Area {
                 x: at.0,
                 y: at.1,
@@ -802,7 +905,8 @@ impl X11 {
             let (from_x, from_y) = ((part.x - at.0) as i16, (part.y - at.1) as i16);
             let (to_x, to_y) = ((part.x - area.x) as i16, (part.y - area.y) as i16);
             let (w, h) = (part.w as u16, part.h as u16);
-            c.render_composite(op, picture, NONE, to, from_x, from_y, 0, 0, to_x, to_y, w, h).ok()?;
+            c.render_composite(op, picture, NONE, to, from_x, from_y, 0, 0, to_x, to_y, w, h)
+                .ok()?;
             c.render_free_picture(picture).ok()
         };
         let screen = &c.setup().roots[self.number];
@@ -813,7 +917,10 @@ impl X11 {
         let windows = c.query_tree(self.root).ok()?.reply().ok()?.children;
         let ours = |w: &Window| self.all.iter().any(|i| i.id == *w) || Some(*w) == self.writer;
         for window in windows.into_iter().filter(|w| !ours(w)) {
-            let look = (c.get_window_attributes(window).ok()?, c.get_geometry(window).ok()?);
+            let look = (
+                c.get_window_attributes(window).ok()?,
+                c.get_geometry(window).ok()?,
+            );
             let (Ok(look), Ok(size)) = (look.0.reply(), look.1.reply()) else {
                 continue;
             };
@@ -830,16 +937,30 @@ impl X11 {
                 continue;
             }
             let picture = c.generate_id().ok()?;
-            if c.composite_name_window_pixmap(window, picture).ok()?.check().is_ok() {
-                let op = if size.depth == 32 { PictOp::OVER } else { PictOp::SRC };
+            if c.composite_name_window_pixmap(window, picture)
+                .ok()?
+                .check()
+                .is_ok()
+            {
+                let op = if size.depth == 32 {
+                    PictOp::OVER
+                } else {
+                    PictOp::SRC
+                };
                 add(picture, look.visual, op, (place.x, place.y), (place.w, place.h));
                 c.free_pixmap(picture).ok()?;
             }
         }
         c.render_free_picture(to).ok()?;
-        let copy = c.get_image(ImageFormat::Z_PIXMAP, pixmap.pixmap(), 0, 0, w, h, !0).ok()?;
+        let copy = c
+            .get_image(ImageFormat::Z_PIXMAP, pixmap.pixmap(), 0, 0, w, h, !0)
+            .ok()?;
         let px = copy.reply().ok()?.data;
-        let px = px.chunks_exact(4).map(|p| u32::from_ne_bytes([p[0], p[1], p[2], p[3]]) | 0xff00_0000);
+        let px = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u32::from_ne_bytes(*p) | 0xff00_0000);
         Some(Image {
             w: area.w as usize,
             h: area.h as usize,
@@ -850,7 +971,10 @@ impl X11 {
 
 /// The files in a list of addresses.
 pub fn files_in(list: &str) -> Vec<String> {
-    let lines = list.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let lines = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
     let paths = lines.filter_map(files::path_of);
     paths.map(|p| p.to_string_lossy().into_owned()).collect()
 }
@@ -871,7 +995,11 @@ impl Display for X11 {
                 }
             }
         }
-        if self.drag.as_ref().is_some_and(|d| d.dropped.is_some_and(|t| t <= Instant::now())) {
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.dropped.is_some_and(|t| t <= Instant::now()))
+        {
             self.drag = None;
         }
         let _ = self.c.flush();
@@ -884,24 +1012,30 @@ impl Display for X11 {
 
     fn screens(&mut self) -> Vec<Screen> {
         let scale = self.scale();
-        let monitors = self.c.randr_get_monitors(self.root, true).ok().and_then(|m| m.reply().ok());
+        let monitors = self
+            .c
+            .randr_get_monitors(self.root, true)
+            .ok()
+            .and_then(|m| m.reply().ok());
         let resources = self.c.randr_get_screen_resources_current(self.root).ok();
         let resources = resources.and_then(|r| r.reply().ok());
         // The first four numbers are the first desktop's. GNOME also tells it for each
         // screen, because its bar is only on one of them.
         let areas = |name| {
             let all = self.numbers(self.root, name);
-            let area = |v: &[u32]| Area {
+            let area = |v: &[u32; 4]| Area {
                 x: v[0] as i32,
                 y: v[1] as i32,
                 w: v[2] as i32,
                 h: v[3] as i32,
             };
-            all.chunks_exact(4).map(area).collect::<Vec<_>>()
+            all.as_chunks::<4>().0.iter().map(area).collect::<Vec<_>>()
         };
         let (each, whole) = (areas(self.atoms._GTK_WORKAREAS), areas(self.atoms._NET_WORKAREA));
         let desktop = self.numbers(self.root, self.atoms._NET_CURRENT_DESKTOP);
-        let whole = whole.get(desktop.first().map_or(0, |d| *d as usize)).or(whole.first());
+        let whole = whole
+            .get(desktop.first().map_or(0, |d| *d as usize))
+            .or(whole.first());
         let hz = |output: u32| {
             let resources = resources.as_ref()?;
             let time = resources.config_timestamp;
@@ -923,9 +1057,13 @@ impl Display for X11 {
             let free = own.or(whole.map(|a| a.common(&area)));
             let name = self.c.get_atom_name(m.name).ok().and_then(|n| n.reply().ok());
             all.push(Screen {
-                name: name.map(|n| String::from_utf8_lossy(&n.name).into_owned()).unwrap_or_default(),
+                name: name
+                    .map(|n| String::from_utf8_lossy(&n.name).into_owned())
+                    .unwrap_or_default(),
                 area,
-                free: free.filter(|f| f.w > area.w / 2 && f.h > area.h / 2).unwrap_or(area),
+                free: free
+                    .filter(|f| f.w > area.w / 2 && f.h > area.h / 2)
+                    .unwrap_or(area),
                 scale,
                 unit: scale,
                 main: m.primary,
@@ -971,12 +1109,21 @@ impl Display for X11 {
             .bit_gravity(Gravity::NORTH)
             .event_mask(events);
         let class = WindowClass::INPUT_OUTPUT;
-        let made = self.c.create_window(32, id, self.root, 0, 0, 1, 1, 0, class, self.visual, &look);
+        let made = self
+            .c
+            .create_window(32, id, self.root, 0, 0, 1, 1, 0, class, self.visual, &look);
         made.ok()?.check().ok()?;
-        self.c.create_gc(gc, id, &CreateGCAux::new().graphics_exposures(0)).ok()?;
+        self.c
+            .create_gc(gc, id, &CreateGCAux::new().graphics_exposures(0))
+            .ok()?;
         let a = self.atoms;
         self.name(id);
-        self.set(id, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[a._NET_WM_WINDOW_TYPE_NOTIFICATION]);
+        self.set(
+            id,
+            a._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[a._NET_WM_WINDOW_TYPE_NOTIFICATION],
+        );
         self.set(id, a._COMPTON_SHADOW, AtomEnum::CARDINAL, &[0]);
         self.set(id, a.XdndAware, AtomEnum::ATOM, &[5]);
         self.all.push(Island {
@@ -1091,7 +1238,9 @@ impl Display for X11 {
         if area != w.area {
             w.area = area;
             let to = ConfigureWindowAux::new().x(area.x).y(area.y);
-            let _ = self.c.configure_window(id, &to.width(area.w as u32).height(area.h as u32));
+            let _ = self
+                .c
+                .configure_window(id, &to.width(area.w as u32).height(area.h as u32));
         }
         let (w, scale) = ((w.w, w.h), w.scale);
         self.put(i, changed.unwrap_or([0, 0, w.0, w.1]));
@@ -1170,13 +1319,19 @@ impl Display for X11 {
 
     fn copy(&mut self, text: &str) {
         self.copied = Some(text.into());
-        let _ = self.c.set_selection_owner(self.helper, self.atoms.CLIPBOARD, CURRENT_TIME);
+        let _ = self
+            .c
+            .set_selection_owner(self.helper, self.atoms.CLIPBOARD, CURRENT_TIME);
     }
 
     fn paste(&mut self) {
         match &self.copied {
             Some(text) => self.out.push(Input::Clipboard(text.clone(), true)),
-            None => self.ask(self.atoms.CLIPBOARD, self.atoms.UTF8_STRING, self.atoms._JAZEERA_PASTE),
+            None => self.ask(
+                self.atoms.CLIPBOARD,
+                self.atoms.UTF8_STRING,
+                self.atoms._JAZEERA_PASTE,
+            ),
         }
     }
 
@@ -1186,18 +1341,27 @@ impl Display for X11 {
             true => xfixes::SelectionEventMask::SET_SELECTION_OWNER,
             false => xfixes::SelectionEventMask::from(0u32),
         };
-        let _ = self.c.xfixes_select_selection_input(self.helper, self.atoms.CLIPBOARD, mask);
+        let _ = self
+            .c
+            .xfixes_select_selection_input(self.helper, self.atoms.CLIPBOARD, mask);
     }
 
     fn drag_out(&mut self, _: Id, path: &str) {
         let events = EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE;
         let mode = GrabMode::ASYNC;
-        let grab = self.c.grab_pointer(false, self.root, events, mode, mode, NONE, NONE, CURRENT_TIME);
-        let grabbed = grab.ok().and_then(|g| g.reply().ok()).is_some_and(|g| g.status == GrabStatus::SUCCESS);
+        let grab = self
+            .c
+            .grab_pointer(false, self.root, events, mode, mode, NONE, NONE, CURRENT_TIME);
+        let grabbed = grab
+            .ok()
+            .and_then(|g| g.reply().ok())
+            .is_some_and(|g| g.status == GrabStatus::SUCCESS);
         if !grabbed {
             return;
         }
-        let _ = self.c.set_selection_owner(self.helper, self.atoms.XdndSelection, CURRENT_TIME);
+        let _ = self
+            .c
+            .set_selection_owner(self.helper, self.atoms.XdndSelection, CURRENT_TIME);
         self.drag = Some(Drag {
             list: format!("{}\r\n", files::address_of(path)),
             over: None,

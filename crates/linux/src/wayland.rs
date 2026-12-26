@@ -42,7 +42,9 @@ use wayland_client::protocol::{
     wl_surface::WlSurface,
     wl_touch::{self, WlTouch},
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
 use wayland_protocols::ext::data_control::v1::client as ext;
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
@@ -315,7 +317,11 @@ impl Desk {
     fn follow_seat(&mut self, q: &Q) {
         let Some(seat) = &self.globals.seat else { return };
         if self.drags.is_none() {
-            self.drags = self.globals.drags.as_ref().map(|d| d.get_data_device(seat, q, ()));
+            self.drags = self
+                .globals
+                .drags
+                .as_ref()
+                .map(|d| d.get_data_device(seat, q, ()));
         }
         match &mut self.clipboard {
             Some(Clipboard::Wlr(m, d @ None)) => *d = Some(m.get_data_device(seat, q, ())),
@@ -347,7 +353,9 @@ impl Desk {
     /// The pointer is at this place of a large sheet.
     fn moved(&mut self, id: Id, global: (f32, f32)) {
         self.under = Some((id, global));
-        let Some(at) = self.window(id).map(|w| w.at) else { return };
+        let Some(at) = self.window(id).map(|w| w.at) else {
+            return;
+        };
         if matches!(self.out.last(), Some(Input::Move { id: same, .. }) if *same == id) {
             self.out.pop();
         }
@@ -394,7 +402,9 @@ impl Desk {
     }
 
     fn read_selection(&self, asked: bool) {
-        let Some((offer, kinds)) = &self.selection else { return };
+        let Some((offer, kinds)) = &self.selection else {
+            return;
+        };
         let Some(kind) = TEXTS.iter().find(|t| kinds.iter().any(|k| k == *t)) else {
             return;
         };
@@ -428,11 +438,23 @@ impl Desk {
 /// With some scales there is none.
 fn sharp(at: i32, scale: f32) -> i32 {
     let whole = |v: &i32| (*v as f32 * scale).fract() == 0.0;
-    [0, 1, -1, 2, -2].map(|by| at + by).into_iter().find(whole).unwrap_or(at)
+    [0, 1, -1, 2, -2]
+        .map(|by| at + by)
+        .into_iter()
+        .find(whole)
+        .unwrap_or(at)
 }
 
 fn cut(pool: &WlShmPool, w: usize, h: usize, q: &Q) -> WlBuffer {
-    pool.create_buffer(0, w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888, q, ())
+    pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        w as i32 * 4,
+        wl_shm::Format::Argb8888,
+        q,
+        (),
+    )
 }
 
 impl Display for Wayland {
@@ -514,7 +536,10 @@ impl Display for Wayland {
         let (number, output) = desk.outputs.iter().find(|o| o.1.name == screen.name)?;
         let (screen, g) = (*number, &desk.globals);
         let compositor = g.compositor.as_ref()?;
-        let (back, front) = (compositor.create_surface(&q, ()), compositor.create_surface(&q, ()));
+        let (back, front) = (
+            compositor.create_surface(&q, ()),
+            compositor.create_surface(&q, ()),
+        );
         let viewporter = g.viewporter.as_ref()?;
         let nothing = compositor.create_region(&q, ());
         front.set_input_region(Some(&nothing));
@@ -528,7 +553,10 @@ impl Display for Wayland {
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         desk.last += 1;
         let id = desk.last;
-        let fraction = g.fractions.as_ref().map(|f| f.get_fractional_scale(&front, &q, screen));
+        let fraction = g
+            .fractions
+            .as_ref()
+            .map(|f| f.get_fractional_scale(&front, &q, screen));
         desk.windows.push(Window {
             id,
             screen,
@@ -649,7 +677,9 @@ impl Display for Wayland {
     }
 
     fn pixels(&mut self, id: Id) -> &mut [u32] {
-        let Some(w) = self.desk.window(id) else { return &mut [] };
+        let Some(w) = self.desk.window(id) else {
+            return &mut [];
+        };
         match w.buffers.get_mut(w.last) {
             Some(b) => &mut b.memory.pixels()[..b.w * b.h],
             None => &mut [],
@@ -660,9 +690,15 @@ impl Display for Wayland {
         let q = self.queue.handle();
         let compositor = self.desk.globals.compositor.clone();
         let pixel = self.desk.pixel.as_ref().map(|p| p.buffer.clone());
-        let scale = self.desk.window(id).map(|w| w.screen).map_or(1.0, |s| self.desk.scale(s));
+        let scale = self
+            .desk
+            .window(id)
+            .map(|w| w.screen)
+            .map_or(1.0, |s| self.desk.scale(s));
         let Some(w) = self.desk.window(id) else { return };
-        let Some(b) = w.buffers.get_mut(w.last) else { return };
+        let Some(b) = w.buffers.get_mut(w.last) else {
+            return;
+        };
         b.used = true;
         w.front.attach(Some(&b.buffer), 0, 0);
         let [left, top, right, bottom] = changed.unwrap_or([0, 0, b.w, b.h]).map(|v| v as i32);
@@ -676,7 +712,12 @@ impl Display for Wayland {
             sharp(place.top.round() as i32, scale),
         );
         w.sub.set_position(w.at.0, w.at.1);
-        let Rect { x, y, w: wide, h: high } = place.hit;
+        let Rect {
+            x,
+            y,
+            w: wide,
+            h: high,
+        } = place.hit;
         let hit = [
             w.at.0 + x.floor() as i32,
             w.at.1 + y.floor() as i32,
@@ -901,7 +942,14 @@ impl Dispatch<WlOutput, u32> for Desk {
 }
 
 impl Dispatch<ZxdgOutputV1, u32> for Desk {
-    fn event(desk: &mut Self, _: &ZxdgOutputV1, e: zxdg_output_v1::Event, number: &u32, _: &Connection, _: &Q) {
+    fn event(
+        desk: &mut Self,
+        _: &ZxdgOutputV1,
+        e: zxdg_output_v1::Event,
+        number: &u32,
+        _: &Connection,
+        _: &Q,
+    ) {
         if let zxdg_output_v1::Event::LogicalPosition { x, y } = e
             && let Some(o) = desk.output(*number).filter(|o| o.place != (x, y))
         {
@@ -912,12 +960,23 @@ impl Dispatch<ZxdgOutputV1, u32> for Desk {
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for Desk {
-    fn event(desk: &mut Self, layer: &ZwlrLayerSurfaceV1, e: zwlr_layer_surface_v1::Event, _: &(), _: &Connection, _: &Q) {
+    fn event(
+        desk: &mut Self,
+        layer: &ZwlrLayerSurfaceV1,
+        e: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &Q,
+    ) {
         let Some(i) = desk.windows.iter().position(|w| w.layer == *layer) else {
             return;
         };
         match e {
-            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
                 layer.ack_configure(serial);
                 let w = &mut desk.windows[i];
                 let free = (width as i32, height as i32);
@@ -990,7 +1049,9 @@ impl Dispatch<WlSeat, ()> for Desk {
                 None => Some(seat.get_pointer(q, ())),
             };
             let shapes = desk.globals.shapes.as_ref();
-            desk.cursor = shapes.zip(desk.pointer.as_ref()).map(|(s, p)| s.get_pointer(p, q, ()));
+            desk.cursor = shapes
+                .zip(desk.pointer.as_ref())
+                .map(|(s, p)| s.get_pointer(p, q, ()));
         }
         if has.contains(wl_seat::Capability::Keyboard) != desk.keyboard.is_some() {
             desk.keyboard = match desk.keyboard.take() {
@@ -1039,7 +1100,10 @@ impl Dispatch<WlPointer, ()> for Desk {
                 }
             }
             Event::Button {
-                serial, button, state, ..
+                serial,
+                button,
+                state,
+                ..
             } => {
                 let Some((id, _)) = desk.under else { return };
                 desk.serial = serial;
@@ -1200,7 +1264,9 @@ impl Dispatch<WlDataDevice, ()> for Desk {
                 }
             }
             Event::Drop => {
-                let Some((id, offer)) = desk.visit.take() else { return };
+                let Some((id, offer)) = desk.visit.take() else {
+                    return;
+                };
                 let Some(id) = id else { return offer.destroy() };
                 let (notify, done) = (desk.notify.clone(), Arc::new(AtomicBool::new(false)));
                 let read = done.clone();
@@ -1239,7 +1305,14 @@ impl Dispatch<WlDataOffer, ()> for Desk {
 
 /// The data is whether it is being dragged, rather than copied.
 impl Dispatch<WlDataSource, bool> for Desk {
-    fn event(desk: &mut Self, source: &WlDataSource, e: wl_data_source::Event, dragged: &bool, _: &Connection, _: &Q) {
+    fn event(
+        desk: &mut Self,
+        source: &WlDataSource,
+        e: wl_data_source::Event,
+        dragged: &bool,
+        _: &Connection,
+        _: &Q,
+    ) {
         use wl_data_source::Event;
         match e {
             Event::Send { fd, .. } => desk.give(if *dragged { &desk.dragged } else { &desk.copied }, fd),

@@ -248,7 +248,8 @@ impl<R: Rasterize> Pane<R> {
     fn touched(&self) -> Option<Rect> {
         let lit = [self.pointer, self.sinking].into_iter().flatten();
         let parts = lit.filter_map(|a| reach(self.shape, a));
-        let tabs = tab_bar(self.shape).filter(|_| !self.tab.settled(0.005) || self.tab.value != self.tab.target);
+        let tabs =
+            tab_bar(self.shape).filter(|_| !self.tab.settled(0.005) || self.tab.value != self.tab.target);
         parts.chain(tabs).reduce(|a, b| a.join(b))
     }
 

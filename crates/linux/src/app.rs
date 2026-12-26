@@ -252,7 +252,11 @@ fn animations_on() -> bool {
 /// Starts another program, and forgets about it.
 fn start(program: &str, args: &[&str]) -> bool {
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let Ok(mut child) = command.spawn() else {
         return false;
     };
@@ -271,7 +275,10 @@ fn open_app(id: &str) {
     let entry = files::entry(id);
     let line = entry.as_deref().and_then(|e| files::entry_value(e, "Exec"));
     // Without the places where files would go.
-    let words = line.unwrap_or_default().split_whitespace().filter(|w| !w.starts_with('%'));
+    let words = line
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter(|w| !w.starts_with('%'));
     let words: Vec<&str> = words.map(|w| w.trim_matches('"')).collect();
     if let [program, args @ ..] = &words[..] {
         start(program, args);
@@ -396,7 +403,11 @@ impl App {
             (notices, From::Notices),
         ] {
             if let Some(bus) = bus {
-                let sends = if bus.waiting() { PollFlags::OUT } else { PollFlags::empty() };
+                let sends = if bus.waiting() {
+                    PollFlags::OUT
+                } else {
+                    PollFlags::empty()
+                };
                 fds.push(PollFd::new(bus, PollFlags::IN | sends));
                 from.push(name);
             }
@@ -521,11 +532,21 @@ impl App {
             self.updates_due = time + UPDATES;
             update::look(&self.notify, false);
         }
-        if self.devices.as_ref().and_then(Devices::due).is_some_and(|d| d <= time) {
+        if self
+            .devices
+            .as_ref()
+            .and_then(Devices::due)
+            .is_some_and(|d| d <= time)
+        {
             let news = self.devices.as_mut().map(Devices::connected);
             self.device_news(news.unwrap_or_default());
         }
-        if self.dialog.as_ref().and_then(|d| d.closes).is_some_and(|c| c <= time) {
+        if self
+            .dialog
+            .as_ref()
+            .and_then(|d| d.closes)
+            .is_some_and(|c| c <= time)
+        {
             self.close_dialog();
         }
     }
@@ -1409,7 +1430,8 @@ impl App {
             Event::Chosen(For::Profile, Ok(Some(path))) => self.add_profile(&path),
             Event::Heard(heard) => {
                 let new = self.state.meet(&heard.app, &heard.name);
-                self.state.notify(&heard.app, &heard.title, &heard.text, heard.icon, now());
+                self.state
+                    .notify(&heard.app, &heard.title, &heard.text, heard.icon, now());
                 if new {
                     self.save();
                 }
@@ -1429,7 +1451,10 @@ impl App {
                     self.dropped(paths);
                 }
             }
-            Event::Meetings { result: Ok(all), asked } => self.take_calendars(all, asked),
+            Event::Meetings {
+                result: Ok(all),
+                asked,
+            } => self.take_calendars(all, asked),
             Event::Meetings {
                 result: Err(reason),
                 asked: Some(id),
@@ -1584,7 +1609,10 @@ impl App {
     }
 
     fn left_alone(&mut self, file: &Path, reason: &str) {
-        self.tell(&format!("This file was left as it was:\n\n{}\n\n{reason}", file.display()));
+        self.tell(&format!(
+            "This file was left as it was:\n\n{}\n\n{reason}",
+            file.display()
+        ));
     }
 
     /// Connects or disconnects a profile. The settings show the result, so there is
@@ -1641,7 +1669,9 @@ impl App {
             );
         };
         // The link is a secret, so it does not belong in the history.
-        self.state.clips.retain(|c| calendar::clean_link(c).as_ref() != Some(&link));
+        self.state
+            .clips
+            .retain(|c| calendar::clean_link(c).as_ref() != Some(&link));
         let id = match self.state.add_calendar(link, now()) {
             Ok(id) => id,
             Err(reason) => return self.tell(&reason),
@@ -1740,7 +1770,9 @@ impl App {
         if self.dialog.is_some() || self.dialogs.is_empty() || self.panes.is_empty() {
             return;
         }
-        let Some(kind) = self.dialogs.pop_front() else { return };
+        let Some(kind) = self.dialogs.pop_front() else {
+            return;
+        };
         let p = &self.panes[self.at];
         let (screen, unit) = (p.screen.clone(), p.screen.unit);
         let at = if let Kind::Menu(_) = kind {

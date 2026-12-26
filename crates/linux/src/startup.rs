@@ -47,7 +47,11 @@ pub fn on() -> bool {
 
 pub fn set(on: bool) -> Result<(), String> {
     let result = if on {
-        write_file(&autostart(), entry(&program()?.to_string_lossy()).as_bytes(), 0o644)
+        write_file(
+            &autostart(),
+            entry(&program()?.to_string_lossy()).as_bytes(),
+            0o644,
+        )
     } else {
         std::fs::remove_file(autostart())
     };
@@ -69,7 +73,10 @@ pub fn register() {
             let _ = write_file(&path, bytes, 0o644);
         }
     };
-    put(share.join(format!("applications/{NAME}.desktop")), text.as_bytes());
+    put(
+        share.join(format!("applications/{NAME}.desktop")),
+        text.as_bytes(),
+    );
     put(share.join(format!("icons/hicolor/256x256/apps/{NAME}.png")), ICON);
     if on() {
         put(autostart(), text.as_bytes());

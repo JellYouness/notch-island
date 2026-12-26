@@ -632,7 +632,10 @@ mod tests {
                 (Value::str("a"), Value::variant("t", Value::Uint(u64::MAX))),
                 (
                     Value::str("picture"),
-                    Value::variant("(iay)", Value::Struct(vec![Value::Int(3), Value::Bytes(vec![1, 2, 3])])),
+                    Value::variant(
+                        "(iay)",
+                        Value::Struct(vec![Value::Int(3), Value::Bytes(vec![1, 2, 3])]),
+                    ),
                 ),
             ]),
             Value::List(vec![Value::str("x"), Value::str("")]),

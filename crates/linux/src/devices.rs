@@ -59,7 +59,9 @@ impl Devices {
         bus.listen(&format!(
             "type='signal',sender='{POWER}',interface='{PROPERTIES}',path_namespace='{POWER_PATH}'"
         ));
-        bus.listen(&format!("type='signal',sender='{BLUEZ}',interface='{PROPERTIES}'"));
+        bus.listen(&format!(
+            "type='signal',sender='{BLUEZ}',interface='{PROPERTIES}'"
+        ));
         bus.listen(&format!(
             "type='signal',sender='{BLUEZ}',interface='org.freedesktop.DBus.ObjectManager'"
         ));
@@ -232,7 +234,10 @@ mod tests {
         assert_eq!(d.power(&dict(&[("OnBattery", Value::Bool(true))])), []);
         let battery = [("Percentage", Value::Double(63.4)), ("Type", Value::Int(2))];
         assert_eq!(d.power(&dict(&battery)), [News::Power(Some((63, false)))]);
-        assert_eq!(d.power(&dict(&[("OnBattery", Value::Bool(false))])), [News::Power(Some((63, true)))]);
+        assert_eq!(
+            d.power(&dict(&[("OnBattery", Value::Bool(false))])),
+            [News::Power(Some((63, true)))]
+        );
         let none = [("Percentage", Value::Double(0.0)), ("Type", Value::Int(0))];
         assert_eq!(d.power(&dict(&none)), [News::Power(None)]);
     }
@@ -244,7 +249,10 @@ mod tests {
         assert_eq!(d.update("/a", DEVICE, &on(true)), []);
         assert_eq!(d.due(), None);
         d.listed = true;
-        assert_eq!(d.update("/a", DEVICE, &on(false)), [News::Disconnected("Buds".into())]);
+        assert_eq!(
+            d.update("/a", DEVICE, &on(false)),
+            [News::Disconnected("Buds".into())]
+        );
         // Back within a moment.
         assert_eq!(d.update("/a", DEVICE, &on(true)), []);
         assert_eq!(d.due(), None);
@@ -252,7 +260,10 @@ mod tests {
         assert!(d.due().is_some() && d.connected().is_empty());
         let level = |p| dict(&[("Percentage", Value::Byte(p))]);
         assert_eq!(d.update("/b", DEVICE_BATTERY, &level(40)), []);
-        assert_eq!(d.update("/b", DEVICE_BATTERY, &level(20)), [News::Low("Buds".into(), 20)]);
+        assert_eq!(
+            d.update("/b", DEVICE_BATTERY, &level(20)),
+            [News::Low("Buds".into(), 20)]
+        );
         assert_eq!(d.update("/b", DEVICE_BATTERY, &level(19)), []);
     }
 }

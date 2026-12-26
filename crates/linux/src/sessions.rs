@@ -34,7 +34,9 @@ impl Sessions {
     }
 
     fn numbers(&self, window: Window, name: &str) -> Option<Vec<u32>> {
-        let cookie = self.x.get_property(false, window, self.atom(name)?, AtomEnum::ANY, 0, 4096);
+        let cookie = self
+            .x
+            .get_property(false, window, self.atom(name)?, AtomEnum::ANY, 0, 4096);
         Some(cookie.ok()?.reply().ok()?.value32()?.collect())
     }
 
@@ -60,7 +62,10 @@ impl Sessions {
         let windows = self.numbers(self.root, "_NET_CLIENT_LIST_STACKING")?;
         let mut owners: HashMap<u32, Vec<Window>> = HashMap::new();
         for window in windows.into_iter().rev() {
-            if let Some(owner) = self.numbers(window, "_NET_WM_PID").and_then(|n| n.first().copied()) {
+            if let Some(owner) = self
+                .numbers(window, "_NET_WM_PID")
+                .and_then(|n| n.first().copied())
+            {
                 owners.entry(owner).or_default().push(window);
             }
         }

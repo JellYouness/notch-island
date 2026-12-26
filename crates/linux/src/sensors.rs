@@ -20,7 +20,11 @@ fn number(file: &File) -> Option<u32> {
 impl Brightness {
     /// Nothing on a computer whose screen has no such setting.
     pub fn find() -> Option<Self> {
-        let mut all: Vec<PathBuf> = std::fs::read_dir("/sys/class/backlight").ok()?.flatten().map(|e| e.path()).collect();
+        let mut all: Vec<PathBuf> = std::fs::read_dir("/sys/class/backlight")
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         // The one closest to the hardware is the one that the desktop does not use.
         let raw = |p: &PathBuf| std::fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() == "raw");
         all.sort_by_key(|p| (raw(p), p.clone()));
@@ -100,12 +104,20 @@ pub fn camera_user() -> Option<String> {
         return None;
     }
     let holds = |process: &Path| {
-        let files = std::fs::read_dir(process.join("fd")).into_iter().flatten().flatten();
-        files.into_iter().any(|f| std::fs::read_link(f.path()).is_ok_and(|to| cameras.contains(&to)))
+        let files = std::fs::read_dir(process.join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        files
+            .into_iter()
+            .any(|f| std::fs::read_link(f.path()).is_ok_and(|to| cameras.contains(&to)))
     };
     let all = std::fs::read_dir("/proc").ok()?.flatten().map(|e| e.path());
     let process = all
-        .filter(|p| p.file_name().is_some_and(|n| n.as_encoded_bytes()[0].is_ascii_digit()))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.as_encoded_bytes()[0].is_ascii_digit())
+        })
         .find(|p| holds(p))?;
     let name = std::fs::read_to_string(process.join("comm")).unwrap_or_default();
     Some(match name.trim() {
