@@ -13,9 +13,17 @@ mod system {
 #[cfg(target_os = "linux")]
 mod system {
     pub const NOTIFICATIONS: &str = "Notifications";
-    pub const STARTUP: &str = "Start at login";
-    pub const POPUPS: [&str; 2] = ["Click an app to keep it off the island.", ""];
-    pub const DOWNLOAD: (&str, &[u8]) = (".bin", b"\x7fELF");
+    pub const STARTUP: &str = "Start when you log in";
+    pub const POPUPS: [&str; 2] = [
+        "Click an app to keep it off the island. Your desktop",
+        "still shows its own unless you turn those off there.",
+    ];
+    const PROGRAM: &str = if cfg!(target_arch = "aarch64") {
+        "-linux-aarch64"
+    } else {
+        "-linux-x86_64"
+    };
+    pub const DOWNLOAD: (&str, &[u8]) = (PROGRAM, b"\x7fELF");
     pub const LABELS: [&str; 9] = [
         "Alt+Y",
         "Alt+N",

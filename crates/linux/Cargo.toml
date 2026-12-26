@@ -1,0 +1,30 @@
+[package]
+name = "jazeera-notch-linux"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jazeera-notch"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+island-core = { path = "../core" }
+ab_glyph_rasterizer = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+kbvm = { version = "0.2", default-features = false, features = ["compose", "x11"] }
+pulseaudio = { version = "0.3", default-features = false }
+resvg = { version = "0.51", default-features = false }
+ring = "0.17"
+libc = "0.2"
+md-5 = "0.10"
+rustix = { version = "1", features = ["event", "fs", "mm", "net", "pipe", "process", "shm", "system", "thread", "time"] }
+rustybuzz = "0.20"
+serde_json = "1"
+unicode-bidi = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.14", features = ["randr", "render", "shape", "shm", "xfixes", "composite"] }

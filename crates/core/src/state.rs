@@ -429,6 +429,7 @@ pub struct Body {
     /// On the pages that show them, how many there are.
     pub calendars: usize,
     pub features: Features,
+    pub keyless: bool,
 }
 
 /// The alert at the top of the open island.
@@ -569,6 +570,8 @@ pub struct State {
     pub list: Option<List>,
     pub focus: Focus,
     pub features: Features,
+    /// The desktop keeps all keys to itself, so nothing is said about them.
+    pub keyless: bool,
     /// Which of `KEYS` work right now, one bit for each.
     pub keys: u16,
     /// What changed last, and until when it is on show.
@@ -703,6 +706,7 @@ impl State {
                     _ => 0,
                 },
                 features,
+                keyless: self.keyless,
             });
             return Shape::Open { alert, body };
         }
