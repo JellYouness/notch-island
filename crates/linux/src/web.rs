@@ -6,6 +6,8 @@ use std::time::Duration;
 
 fn get(link: &str, limit: u64) -> Result<ureq::Body, String> {
     // Only fails if there is one already.
+    // The newer one needs a C library that is larger than this whole program.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))

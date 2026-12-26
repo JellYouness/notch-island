@@ -1,5 +1,6 @@
 //! What the rest of the program tells the island, from whichever thread.
 
+use crate::portal::For;
 use crate::update::Offer;
 use island_core::calendar::Fetched;
 use island_core::canvas::Image;
@@ -18,7 +19,7 @@ pub enum Event {
     },
     /// What the island is filled with, for the screen with this name.
     Backdrop(String, Option<Image>),
-    /// The picture the person chose, toned already.
+    /// The picture behind the island, toned already.
     Picture(Option<Image>),
     Meetings {
         result: Result<Vec<Fetched>, String>,
@@ -31,6 +32,8 @@ pub enum Event {
         result: Result<Option<Offer>, String>,
         asked: bool,
     },
+    /// The file that the person chose, if any.
+    Chosen(For, Result<Option<String>, String>),
     /// The new version is in place, or the reason it is not.
     Installed(Result<(), String>),
     /// Volume in percent and whether it is muted, or nothing if it is only known now.
