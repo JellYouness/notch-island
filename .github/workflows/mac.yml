@@ -24,11 +24,9 @@ jobs:
           SHOTS: /tmp/shots
       - run: ls -d ~/Library/Logs/DiagnosticReports/jazeera* 2>/dev/null && cp ~/Library/Logs/DiagnosticReports/jazeera* /tmp/shots/ || true
         if: always()
-      - uses: actions/upload-artifact@v4
+      # Pictures as text, for whoever can only read the log.
+      - run: for f in /tmp/shots/*; do echo "FILE $(basename "$f")"; base64 -b 4000 -i "$f"; done; echo "FILE end"
         if: always()
-        with:
-          name: shots
-          path: /tmp/shots
       - uses: actions/upload-artifact@v4
         with:
           name: app
