@@ -79,6 +79,26 @@ macOS 14 or newer, Apple silicon and Intel. `Jazeera Notch.app` works as above, 
 - The first time, macOS asks you to allow the app under System Settings, Privacy & Security, unless it was signed with a paid
   Apple Developer account.
 
+## Linux
+
+`crates/linux` is one program without anything to install beside it. It works on Wayland desktops that have a place for
+bars (KDE Plasma, Sway, Hyprland, COSMIC), and through X11 on GNOME and everything older. So far it was only tried on
+Sway, GNOME and Openbox, without a real screen.
+
+    ./install.sh                     # downloads the newest version to ~/.local/bin and starts it
+    ./install.sh <program>           # the same with one you built
+
+What differs from Windows:
+
+- **Keys** for Claude's cards only work in an X11 session. Wayland does not hand keys to other programs.
+- **Full screen:** on GNOME with Wayland the island stays in front of windows that fill the screen.
+- **Glass** shows what is behind the island in an X11 session, and the wallpaper on Wayland.
+- **Pop-ups:** the desktop's own volume and notification pop-ups still show.
+- **Writing** works with keyboard layouts and dead keys, not with input methods such as those for Chinese.
+- **Calendar links** are in `~/.config/jazeera-notch/settings.json`, which only your account can read. They are not
+  encrypted.
+- **Choosing a file** needs `xdg-desktop-portal`, which most desktops have.
+
 ## Publish an update
 
 Installed copies read `latest.json` from the `updates` branch, which holds only that file and the newest program.
@@ -91,14 +111,17 @@ Macs read `latest-mac.json` on the same branch. Build on a Mac with `crates/mac/
 workflow made, then `crates/mac/publish.sh <folder> <zip> "What is new"`. The website offers the Mac download as soon as
 that file is there.
 
+Linux copies read `latest-linux.json` there. Use `./publish-linux.sh` in the same way.
+
 ## Build
 
     cargo build --release --target x86_64-pc-windows-gnu   # from Linux, with mingw-w64
     cargo build --release                                  # on Windows
     crates/mac/bundle.sh                                   # on a Mac, makes the app and its zip
+    cargo build --release -p jazeera-notch-linux --target x86_64-unknown-linux-musl
     cargo test -p island-core
     cargo run -p island-core --example preview -- regular.ttf bold.ttf preview.ppm   # every view in one picture
 
 `crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
-`crates/windows` and `crates/mac` hold the window and system events. `crates/mac-music` is the Mac's music helper.
+`crates/windows`, `crates/linux` and `crates/mac` hold the window and system events. `crates/mac-music` is the Mac's music helper.
 The Mac workflow starts the app on a Mac at GitHub, uses it with a pretend mouse, and prints the pictures into its log.
