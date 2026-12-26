@@ -6,7 +6,8 @@ use crate::canvas::{Canvas, Image, Rect};
 use crate::motion::{Feel, Spring};
 use crate::state::{Action, Page, Shape, State};
 use crate::view::{
-    ArtSpot, Frame, Lines, Rasterize, Transition, draw, margin, reach, size, tab_bar, targets, wave_spot,
+    ArtSpot, Frame, Lines, Notch, Rasterize, Transition, draw, fit, margin, reach, tab_bar, targets,
+    wave_spot,
 };
 
 /// Opening has a little life in it. Closing just gets out of the way.
@@ -45,6 +46,8 @@ pub struct Pane<R> {
     pub shape: Shape,
     pub lines: Lines<R>,
     pub scale: f32,
+    /// The camera housing it grows out of.
+    notch: Notch,
     /// What the pointer is on.
     pub pointer: Option<Action>,
     /// What the button went down on.
@@ -70,11 +73,12 @@ pub struct Pane<R> {
 
 impl<R: Rasterize> Pane<R> {
     pub fn new(raster: R, scale: f32) -> Self {
-        let (width, height) = size(Shape::Rest);
+        let (width, height) = fit(Shape::Rest, None);
         Self {
             shape: Shape::Rest,
             lines: Lines::new(raster),
             scale,
+            notch: None,
             pointer: None,
             pressed: None,
             dirty: true,
@@ -89,6 +93,16 @@ impl<R: Rasterize> Pane<R> {
             feel: CLOSING,
             transition: None,
             room: (0.0, 0.0, 0.0),
+        }
+    }
+
+    /// Takes up a place with another camera housing, or none.
+    pub fn grow_from(&mut self, notch: Notch) {
+        if notch != self.notch {
+            self.notch = notch;
+            (self.width.target, self.height.target) = fit(self.shape, notch);
+            self.finish();
+            self.dirty = true;
         }
     }
 
@@ -149,7 +163,7 @@ impl<R: Rasterize> Pane<R> {
         let shape = state.shape(now);
         let changed = shape != self.shape;
         if changed {
-            self.change_shape(shape, state.look.top(), pixels());
+            self.change_shape(shape, state, pixels());
         }
         let page = State::pages(state.features).position(|p| p == state.page);
         self.tab.target = page.unwrap_or(0) as f32;
@@ -161,8 +175,8 @@ impl<R: Rasterize> Pane<R> {
     }
 
     /// Starts moving toward a new shape from wherever the island is now.
-    fn change_shape(&mut self, shape: Shape, top: f32, old: Option<Image>) {
-        let (from, to) = (self.shape, size(shape));
+    fn change_shape(&mut self, shape: Shape, state: &State, old: Option<Image>) {
+        let (from, to) = (self.shape, fit(shape, self.notch));
         let now = (self.width.value, self.height.value);
         // A new turn on the way may still have the old shadow to show.
         let edge = if self.moving() { self.room.2 } else { 0.0 };
@@ -179,9 +193,12 @@ impl<R: Rasterize> Pane<R> {
             return self.finish();
         };
         // Without the see-through edge, which would look like a frame inside.
+        let style = state.look.style;
+        let tint = (state.see_through && style.is_glass()).then(|| style.tint());
         for p in old.px.iter_mut().filter(|p| **p >> 24 != 255) {
-            *p = 0;
+            *p = tint.map_or(0, |tint| without(*p, tint));
         }
+        let top = state.look.top();
         self.transition = Some(Transition::new(old, from, shape, self.art, top, self.scale));
         self.travel = Spring::between(0.0, 1.0);
     }
@@ -248,7 +265,8 @@ impl<R: Rasterize> Pane<R> {
     fn touched(&self) -> Option<Rect> {
         let lit = [self.pointer, self.sinking].into_iter().flatten();
         let parts = lit.filter_map(|a| reach(self.shape, a));
-        let tabs = tab_bar(self.shape).filter(|_| !self.tab.settled(0.005) || self.tab.value != self.tab.target);
+        let tabs =
+            tab_bar(self.shape).filter(|_| !self.tab.settled(0.005) || self.tab.value != self.tab.target);
         parts.chain(tabs).reduce(|a, b| a.join(b))
     }
 
@@ -272,10 +290,22 @@ impl<R: Rasterize> Pane<R> {
             travel: self.travel.value,
             lively,
             only: only.filter(|_| !self.dirty && !self.reshaping()),
+            notch: self.notch,
         };
         self.art = draw(state, &frame, self.transition.as_mut(), &mut self.lines, canvas);
         self.dirty = false;
     }
+}
+
+/// What was drawn on a see-through ground.
+fn without(pixel: u32, ground: u32) -> u32 {
+    let below = 255 - (ground >> 24);
+    // How much of the ground still showed.
+    let share = ((255 - (pixel >> 24)) * 255 / below.max(1)).min(255);
+    [0, 8, 16, 24].into_iter().fold(0, |out, s| {
+        let part = (pixel >> s & 255).saturating_sub((ground >> s & 255) * share / 255);
+        out | part << s
+    })
 }
 
 /// Whether the page has pictures of files to show.
@@ -287,7 +317,7 @@ pub fn shows_files(shape: Shape) -> bool {
 mod tests {
     use super::*;
     use crate::canvas::Mask;
-    use crate::view::Weight;
+    use crate::view::{Weight, size};
 
     struct Blank;
 
@@ -327,6 +357,35 @@ mod tests {
         assert_eq!(pane.size(), size(pane.shape));
         assert!(last.px.iter().any(|p| p >> 24 == 255));
         assert!(!pane.follow(&state, 0, || None));
+    }
+
+    #[test]
+    fn what_was_drawn_on_glass_can_be_taken_off_it() {
+        let ground = 0x8c2c_2c2e;
+        assert_eq!(without(ground, ground), 0);
+        // The shadow around it.
+        assert_eq!(without(0x2000_0000, ground), 0);
+        // Half of white.
+        let half = without(0xc696_9697, ground);
+        assert!((0x7f..0x83).contains(&(half >> 24)) && (half & 255).abs_diff(half >> 24) < 4);
+    }
+
+    #[test]
+    fn around_a_housing_everything_can_be_seen() {
+        let mut state = State::default();
+        let mut pane = Pane::new(Blank, 1.0);
+        pane.grow_from(Some((185.0, 32.0)));
+        pane.follow(&state, 0, || None);
+        assert_eq!(pane.size(), (185.0, 32.0));
+        let image = render(&mut pane, &state, Part::Whole);
+        // An odd width leaves half a pixel on each side.
+        let row = &image.px[10 * image.w..][..image.w];
+        assert_eq!(row.iter().filter(|p| **p >> 24 == 255).count(), 184);
+        state.hovered = true;
+        pane.follow(&state, 0, || None);
+        assert_eq!(pane.size().1, size(pane.shape).1 + 32.0);
+        let image = render(&mut pane, &state, Part::Whole);
+        assert_eq!(image.px[10 * image.w + image.w / 2], 0xff00_0000);
     }
 
     #[test]
