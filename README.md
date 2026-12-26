@@ -125,3 +125,4 @@ Linux copies read `latest-linux.json` there. Use `./publish-linux.sh` in the sam
 `crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
 `crates/windows`, `crates/linux` and `crates/mac` hold the window and system events. `crates/mac-music` is the Mac's music helper.
 The Mac workflow starts the app on a Mac at GitHub, uses it with a pretend mouse, and prints the pictures into its log.
+`[try pages]` in the commit message limits that to one part of `crates/mac/test`.
