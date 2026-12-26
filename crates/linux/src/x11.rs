@@ -949,7 +949,7 @@ impl Display for X11 {
         all
     }
 
-    fn open(&mut self, screen: &Screen) -> Option<Id> {
+    fn open(&mut self, screen: &Screen, _: bool) -> Option<Id> {
         let (id, gc) = (self.c.generate_id().ok()?, self.c.generate_id().ok()?);
         let events = EventMask::EXPOSURE
             | EventMask::BUTTON_PRESS
