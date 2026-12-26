@@ -53,6 +53,10 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_v1::{self, WpFractionalScaleV1},
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
 use wayland_protocols_wlr::data_control::v1::client as wlr;
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
@@ -177,6 +181,7 @@ struct Globals {
     shapes: Option<WpCursorShapeManagerV1>,
     drags: Option<WlDataDeviceManager>,
     seat: Option<WlSeat>,
+    places: Option<ZxdgOutputManagerV1>,
 }
 
 struct Desk {
@@ -724,6 +729,10 @@ impl Display for Wayland {
         }
     }
 
+    fn shares_keys(&self) -> bool {
+        false
+    }
+
     fn hold_keys(&mut self, _: u16) -> u16 {
         0
     }
@@ -813,6 +822,16 @@ impl Dispatch<WlRegistry, ()> for Desk {
                     "ext_data_control_manager_v1" => {
                         desk.clipboard = Some(Clipboard::Ext(r.bind(name, 1, q, ()), None));
                     }
+                    "zxdg_output_manager_v1" => {
+                        // Some desktops only tell this way which screen is on the left.
+                        let places: ZxdgOutputManagerV1 = r.bind(name, version.min(3), q, ());
+                        for (number, o) in &desk.outputs {
+                            if let Some(output) = &o.output {
+                                places.get_xdg_output(output, q, *number);
+                            }
+                        }
+                        g.places = Some(places);
+                    }
                     "wl_output" => {
                         let output = Output {
                             output: Some(r.bind(name, version.min(4), q, name)),
@@ -820,6 +839,9 @@ impl Dispatch<WlRegistry, ()> for Desk {
                             hz: 60.0,
                             ..Default::default()
                         };
+                        if let (Some(places), Some(output)) = (&g.places, &output.output) {
+                            places.get_xdg_output(output, q, name);
+                        }
                         desk.outputs.push((name, output));
                     }
                     _ => {}
@@ -840,10 +862,13 @@ impl Dispatch<WlRegistry, ()> for Desk {
 impl Dispatch<WlOutput, u32> for Desk {
     fn event(desk: &mut Self, _: &WlOutput, e: wl_output::Event, number: &u32, _: &Connection, _: &Q) {
         use wl_output::{Event, Mode, Transform};
+        let told = desk.globals.places.is_some();
         let Some(o) = desk.output(*number) else { return };
         match e {
             Event::Geometry { x, y, transform, .. } => {
-                o.place = (x, y);
+                if !told {
+                    o.place = (x, y);
+                }
                 let turned = [
                     Transform::_90,
                     Transform::_270,
@@ -871,6 +896,17 @@ impl Dispatch<WlOutput, u32> for Desk {
             Event::Name { name } => o.name = name,
             Event::Done => desk.out.push(Input::Screens),
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, u32> for Desk {
+    fn event(desk: &mut Self, _: &ZxdgOutputV1, e: zxdg_output_v1::Event, number: &u32, _: &Connection, _: &Q) {
+        if let zxdg_output_v1::Event::LogicalPosition { x, y } = e
+            && let Some(o) = desk.output(*number).filter(|o| o.place != (x, y))
+        {
+            o.place = (x, y);
+            desk.out.push(Input::Screens);
         }
     }
 }
@@ -1321,3 +1357,4 @@ delegate_noop!(Desk: ignore WpFractionalScaleManagerV1);
 delegate_noop!(Desk: ignore WpCursorShapeManagerV1);
 delegate_noop!(Desk: ignore WpCursorShapeDeviceV1);
 delegate_noop!(Desk: ignore ZwlrLayerShellV1);
+delegate_noop!(Desk: ignore ZxdgOutputManagerV1);

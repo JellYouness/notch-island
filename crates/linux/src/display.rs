@@ -147,6 +147,8 @@ pub trait Display {
 
     /// Gives this window the keyboard, or gives it back.
     fn keyboard(&mut self, id: Option<Id>);
+    /// Whether the desktop ever gives keys to a window that is not written in.
+    fn shares_keys(&self) -> bool;
     /// Asks the desktop for the keys with these bits, and returns those it gave.
     fn hold_keys(&mut self, wanted: u16) -> u16;
 

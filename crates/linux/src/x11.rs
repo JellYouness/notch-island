@@ -141,6 +141,8 @@ pub struct X11 {
     held: (u16, u16, Vec<(usize, Keycode)>),
     /// Files held over a window of ours: that window, who holds them, and whether there are any.
     visit: Option<(Window, Window, bool)>,
+    /// The same for files that were let go, until we have read which.
+    landing: Option<(Window, Window)>,
     drag: Option<Drag>,
     front: Window,
     /// Windows that fill a screen.
@@ -212,6 +214,7 @@ impl X11 {
             keys: None,
             held: (0, 0, Vec::new()),
             visit: None,
+            landing: None,
             drag: None,
             front: NONE,
             full: Vec::new(),
@@ -518,7 +521,7 @@ impl X11 {
         let answer = read();
         let text = |r: &GetPropertyReply| String::from_utf8_lossy(&r.value).trim_end_matches('\0').to_string();
         if e.selection == a.XdndSelection {
-            let Some((window, source, _)) = self.visit.take() else { return };
+            let Some((window, source)) = self.landing.take() else { return };
             let files = answer.map(|r| files_in(&text(&r))).unwrap_or_default();
             let done = [window, (!files.is_empty()) as u32, a.XdndActionCopy, 0, 0];
             self.tell(source, source, a.XdndFinished, done);
@@ -598,6 +601,8 @@ impl X11 {
                 self.out.push(Input::Dragged(e.window, false));
             }
         } else if e.type_ == a.XdndDrop {
+            // GNOME says that the drag has left right after the drop.
+            self.landing = self.visit.take().map(|v| (v.0, v.1));
             let to = a._JAZEERA_FILES;
             let _ = self.c.convert_selection(self.helper, a.XdndSelection, a.URI_LIST, to, data[2]);
         } else if e.type_ == a.XdndStatus {
@@ -1127,6 +1132,10 @@ impl Display for X11 {
             self.c.get_xkb_keymap(self.c.get_xkb_core_device_id().ok()?).ok()
         };
         self.keys = layout().map(|l| Keys::new(&l));
+    }
+
+    fn shares_keys(&self) -> bool {
+        self.whole
     }
 
     fn hold_keys(&mut self, wanted: u16) -> u16 {

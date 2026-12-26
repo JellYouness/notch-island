@@ -571,7 +571,7 @@ fn wallpaper() -> Option<PathBuf> {
     let (schema, key) = match d {
         d if d.contains("cinnamon") => ("org.cinnamon.desktop.background", "picture-uri"),
         d if d.contains("mate") => ("org.mate.background", "picture-filename"),
-        d if d.contains("sway") || d.contains("hyprland") || d.contains("niri") => return None,
+        d if d.contains("sway") || d.contains("hyprland") || d.contains("niri") => return painted(),
         _ => {
             let dark = setting("org.gnome.desktop.interface", "color-scheme");
             let dark = dark.as_deref() == Some("prefer-dark");
@@ -589,6 +589,29 @@ fn wallpaper() -> Option<PathBuf> {
         return Some(file.trim().into());
     }
     Some(path)
+}
+
+/// Small desktops leave the wallpaper to a program of its own, which was told the file.
+fn painted() -> Option<PathBuf> {
+    let running = std::fs::read_dir("/proc").ok()?.flatten().find_map(|p| {
+        let told = std::fs::read(p.path().join("cmdline")).ok()?;
+        let told: Vec<String> = told.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into()).collect();
+        if !told[0].ends_with("swaybg") {
+            return None;
+        }
+        let at = told.iter().position(|a| a == "-i" || a == "--image")?;
+        told.get(at + 1).cloned()
+    });
+    let kept = || {
+        let text = std::fs::read_to_string(folder("XDG_CONFIG_HOME", ".config").join("hypr/hyprpaper.conf")).ok()?;
+        let line = text.lines().find(|l| l.trim_start().starts_with("wallpaper"))?;
+        Some(line.split_once('=')?.1.rsplit(',').next()?.trim().to_string())
+    };
+    let file = running.or_else(kept)?;
+    Some(match file.strip_prefix("~/") {
+        Some(rest) => Path::new(&std::env::var_os("HOME")?).join(rest),
+        None => file.into(),
+    })
 }
 
 /// Cuts out what is behind the island, and turns it into glass.

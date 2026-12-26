@@ -755,7 +755,10 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             rows.extend([Row::Find, Row::Note(agent)]);
             rows
         }
-        (Tab::Features, _) => FEATURES.map(Row::Feature).to_vec(),
+        (Tab::Features, _) => {
+            let known = |f: &Feature| !(body.keyless && *f == Feature::Shortcuts);
+            FEATURES.into_iter().filter(known).map(Row::Feature).collect()
+        }
         (Tab::App, _) if let Some(list) = body.list => {
             let mut rows = vec![Row::BackFrom(list)];
             match list {
@@ -2928,6 +2931,7 @@ mod tests {
             list: None,
             calendars: 0,
             features: Features::default(),
+            keyless: false,
         };
         Shape::Open {
             alert: alert.then_some(Card::Plain),

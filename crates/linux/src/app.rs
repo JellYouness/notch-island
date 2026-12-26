@@ -287,6 +287,7 @@ impl App {
         state.look = settings.look;
         state.has_picture = settings.picture.is_some();
         state.features = settings.features;
+        state.keyless = !display.shares_keys();
         state.notes.all = settings.notes;
         state.apps = settings.apps;
         state.calendars = settings.calendars;
