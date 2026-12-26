@@ -11,6 +11,7 @@ pub mod feature;
 pub mod look;
 pub mod motion;
 pub mod notes;
+pub mod platform;
 pub mod privacy;
 pub mod state;
 pub mod update;

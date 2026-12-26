@@ -1,5 +1,6 @@
 //! What the update feed says, and swapping the program's file for a newer one.
 
+use crate::platform::DOWNLOAD;
 use serde_json::Value;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -46,7 +47,7 @@ impl Release {
         let file = v["file"].as_str()?;
         // Only a plain name, so the feed cannot point the download elsewhere.
         let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        if !file.ends_with(".exe") || !file.chars().all(plain) {
+        if !file.ends_with(DOWNLOAD.0) || !file.chars().all(plain) {
             return None;
         }
         let notes = v["notes"].as_str().unwrap_or_default().trim();
@@ -60,7 +61,7 @@ impl Release {
 
     /// Whether `bytes`, whose SHA-256 is `sha256`, is the program this release names.
     pub fn check(&self, bytes: &[u8], sha256: [u8; 32]) -> Result<(), String> {
-        if bytes.starts_with(b"MZ") && sha256 == self.sha256 {
+        if bytes.starts_with(DOWNLOAD.1) && sha256 == self.sha256 {
             Ok(())
         } else {
             Err("the download was damaged".into())
@@ -131,22 +132,27 @@ mod tests {
     #[test]
     fn reads_only_a_sound_feed() {
         let hash = "0f".repeat(32);
-        let release = Release::parse(&feed("0.3.0", "notch-island-0.3.0.exe", &hash)).unwrap();
+        let end = DOWNLOAD.0;
+        let release = Release::parse(&feed("0.3.0", &format!("notch-island-0.3.0{end}"), &hash)).unwrap();
         assert_eq!(release.sha256, [15; 32]);
         assert_eq!(release.notes, "Faster.");
-        for file in ["../a.exe", "https://x.test/a.exe", "a.exe?b", "a.txt", "a\\b.exe"] {
-            assert_eq!(Release::parse(&feed("0.3.0", file, &hash)), None, "{file}");
+        for name in ["../a", "https://x.test/a", "a?b", "a\\b"] {
+            let file = format!("{name}{end}");
+            assert_eq!(Release::parse(&feed("0.3.0", &file, &hash)), None, "{file}");
         }
-        assert_eq!(Release::parse(&feed("0.3.0", "a.exe", "0f")), None);
-        assert_eq!(Release::parse(&feed("0.3.0", "a.exe", &"é".repeat(32))), None);
+        assert_eq!(Release::parse(&feed("0.3.0", "a.txt", &hash)), None);
+        let file = format!("a{end}");
+        assert_eq!(Release::parse(&feed("0.3.0", &file, "0f")), None);
+        assert_eq!(Release::parse(&feed("0.3.0", &file, &"é".repeat(32))), None);
         assert_eq!(Release::parse("404: Not Found"), None);
     }
 
     #[test]
     fn refuses_a_damaged_download() {
-        let release = Release::parse(&feed("0.3.0", "a.exe", &"0f".repeat(32))).unwrap();
-        assert!(release.check(b"MZ...", [15; 32]).is_ok());
-        assert!(release.check(b"MZ...", [14; 32]).is_err());
+        let release = Release::parse(&feed("0.3.0", &format!("a{}", DOWNLOAD.0), &"0f".repeat(32))).unwrap();
+        let ours = [DOWNLOAD.1, b"..."].concat();
+        assert!(release.check(&ours, [15; 32]).is_ok());
+        assert!(release.check(&ours, [14; 32]).is_err());
         assert!(release.check(b"<html>", [15; 32]).is_err());
     }
 

@@ -9,6 +9,7 @@ use crate::feature::{FEATURES, Feature, Features};
 use crate::look::{Choice, STYLES, Style};
 use crate::motion::smooth;
 use crate::notes::Notes;
+use crate::platform::{POPUPS, STARTUP};
 use crate::state::{
     Action, Alert, Body, Card, KEYS, Level, List, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Sensor,
     Shape, Source, State, Tab, Tone, Updates, clock, countdown,
@@ -681,7 +682,7 @@ enum Row {
     Find,
     /// Something to do, with a button for it.
     Errand(Action),
-    /// Whether the island starts with Windows.
+    /// Whether the island starts with the computer.
     Startup,
     /// Whether this feature is on.
     Feature(Feature),
@@ -774,7 +775,7 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
                 (Feature::Meetings, Row::List(List::Calendars)),
                 (Feature::Clipboard, Row::Errand(Action::ForgetClips)),
             ] {
-                if body.features.on(feature) {
+                if body.features.on(feature) && FEATURES.contains(&feature) {
                     rows.push(row);
                 }
             }
@@ -1790,7 +1791,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             return 0.0;
         };
         self.aligned(key.label, right, middle, 10.5, Weight::Regular, color, 60.0, 1.0);
-        // Alt+Enter is the only long one.
+        // The one with Enter is the only long one.
         if i == 3 { 50.0 } else { 34.0 }
     }
 
@@ -2436,10 +2437,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                     self.explain(if empty {
                         ["Apps show up here with their first notification.", ""]
                     } else {
-                        [
-                            "Click an app to keep it off the island. Windows still",
-                            "shows its own pop-ups unless you turn those off there.",
-                        ]
+                        POPUPS
                     });
                 }
                 Row::ListNote(List::Calendars) => self.explain([
@@ -2751,8 +2749,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             self.line(p(t), p(t + 0.4983), 1.7, WHITE);
         }
         self.line((x, y - 6.4), (x, y - 0.6), 1.7, WHITE);
-        let label = "Start with Windows";
-        self.text(label, LABEL_X, middle, 13.0, Weight::Regular, WHITE, 200.0);
+        self.text(STARTUP, LABEL_X, middle, 13.0, Weight::Regular, WHITE, 200.0);
         self.switch(middle, on, action);
     }
 

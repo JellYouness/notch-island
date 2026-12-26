@@ -1,6 +1,8 @@
 //! The parts of the island that can be turned off. One that is off does no work
 //! and keeps nothing in memory.
 
+use crate::platform::{NOTIFICATIONS, READS_NOTIFICATIONS};
+
 /// A part of the island.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Feature {
@@ -24,9 +26,10 @@ pub enum Feature {
 }
 
 /// In the order of the settings.
-pub const FEATURES: [Feature; 12] = [
+pub const FEATURES: [Feature; 11 + READS_NOTIFICATIONS as usize] = [
     Feature::Music,
     Feature::Notes,
+    #[cfg(not(target_os = "macos"))]
     Feature::Notifications,
     Feature::Assistants,
     Feature::Shortcuts,
@@ -63,7 +66,7 @@ impl Feature {
             Feature::Shelf => "File shelf",
             Feature::Clipboard => "Clipboard history",
             Feature::Notes => "Notes and to-do",
-            Feature::Notifications => "Windows notifications",
+            Feature::Notifications => NOTIFICATIONS,
             Feature::Assistants => "Claude and Codex",
             Feature::Shortcuts => "Keys to answer Claude",
             Feature::Levels => "Volume and brightness",
