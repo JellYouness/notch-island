@@ -1,0 +1,27 @@
+[package]
+name = "jazeera-notch-mac"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jazeera-notch"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+island-core = { path = "../core" }
+serde_json = "1"
+libc = "0.2"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-audio = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-text = "0.3"
+objc2-foundation = "0.3"
+objc2-io-kit = { version = "0.3", features = ["ps"] }
+objc2-quartz-core = "0.3"
+objc2-quick-look-thumbnailing = "0.3"
+objc2-service-management = "0.3"

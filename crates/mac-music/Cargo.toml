@@ -1,0 +1,19 @@
+[package]
+name = "jazeera-notch-music"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "music"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-image-io = "0.3"
+serde_json = "1"

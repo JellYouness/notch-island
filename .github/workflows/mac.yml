@@ -5,10 +5,31 @@ on:
 permissions:
   contents: read
 jobs:
-  look:
+  build:
     runs-on: macos-26
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: |
-          sw_vers; uname -m; xcrun --show-sdk-version; rustc -V; system_profiler SPDisplaysDataType
-          screencapture -x /tmp/s.png; ls -l /tmp/s.png
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: mac-${{ hashFiles('Cargo.lock') }}
+      - run: crates/mac/bundle.sh
+      - run: swiftc -O crates/mac/test/hand.swift -o /tmp/hand
+      - run: crates/mac/test/try.sh
+        timeout-minutes: 5
+        env:
+          SHOTS: /tmp/shots
+      - run: ls -d ~/Library/Logs/DiagnosticReports/jazeera* 2>/dev/null && cp ~/Library/Logs/DiagnosticReports/jazeera* /tmp/shots/ || true
+        if: always()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: /tmp/shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: target/mac/*.zip

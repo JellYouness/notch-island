@@ -224,7 +224,7 @@ impl Alert {
         }
     }
 
-    fn session(&self) -> Option<&Event> {
+    pub fn session(&self) -> Option<&Event> {
         match &self.source {
             Source::Claude(e) => Some(e),
             _ => None,
