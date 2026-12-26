@@ -535,6 +535,8 @@ pub struct State {
     pub look: Look,
     /// What the island is filled with, toned already: what is behind glass, or a picture.
     pub backdrop: Option<Rc<Image>>,
+    /// The window itself blurs what is behind it, so glass is only a tint.
+    pub see_through: bool,
     /// The width of each screen for a height of 1, from left to right.
     pub screens: Vec<f32>,
     /// Which of them have an island. At least one does.

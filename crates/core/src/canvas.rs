@@ -470,12 +470,16 @@ pub struct Ground<'a> {
     pub top: u32,
     pub bottom: u32,
     pub image: Option<(&'a Image, Rect)>,
+    /// Down to here it is black, and then turns into the ground. Nothing if it is 0.
+    pub black: f32,
 }
 
 /// One row of the ground, prepared so that a pixel costs little.
 struct GroundRow<'a> {
     ground: &'a Ground<'a>,
     color: u32,
+    /// How much of the ground shows, up to 255.
+    share: u32,
     /// The picture's pixels at this height.
     line: Vec<u32>,
     /// For each column of the canvas from `first` on: the picture's column to its
@@ -498,6 +502,7 @@ impl<'a> GroundRow<'a> {
         Self {
             ground,
             color: 0,
+            share: 255,
             line: Vec::new(),
             columns,
             first,
@@ -505,7 +510,17 @@ impl<'a> GroundRow<'a> {
     }
 
     fn move_to(&mut self, y: f32, body: &Rect) {
-        let Ground { top, bottom, image } = self.ground;
+        let Ground {
+            top,
+            bottom,
+            image,
+            black,
+        } = self.ground;
+        self.share = if *black > 0.0 {
+            byte(((y - black) / black).clamp(0.0, 1.0))
+        } else {
+            255
+        };
         self.color = mix(*top, *bottom, byte((y - body.y) / body.h));
         self.line.clear();
         if let Some((image, r)) = image.filter(|(i, _)| i.w > 0 && i.h > 0) {
@@ -519,6 +534,14 @@ impl<'a> GroundRow<'a> {
     }
 
     fn at(&self, x: usize) -> u32 {
+        match self.share {
+            255 => self.shade(x),
+            0 => 0xff00_0000,
+            share => mix(0xff00_0000, self.shade(x), share),
+        }
+    }
+
+    fn shade(&self, x: usize) -> u32 {
         if self.line.is_empty() {
             return self.color;
         }
