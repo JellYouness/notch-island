@@ -8,6 +8,7 @@ use crate::claude::{Agent, Event, Kind};
 use crate::feature::{Feature, Features};
 use crate::look::{Choice, Look, Style};
 use crate::notes::{Edit, Notes};
+use crate::platform::LABELS;
 use std::rc::Rc;
 
 const SECOND: u64 = 1_000;
@@ -130,7 +131,7 @@ pub enum Level {
     Brightness(u8),
 }
 
-/// A key that answers the card in front, together with Alt.
+/// A key that answers the card in front, together with the ones its label names.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key {
     pub action: Action,
@@ -144,15 +145,15 @@ const fn key(action: Action, label: &'static str, code: u16) -> Key {
 }
 
 pub const KEYS: [Key; 9] = [
-    key(Action::Allow, "Alt+Y", b'Y' as u16),
-    key(Action::Deny, "Alt+N", b'N' as u16),
-    key(Action::Always, "Alt+A", b'A' as u16),
-    key(Action::Continue, "Alt+Enter", 13),
-    key(Action::Pick(0), "Alt+1", b'1' as u16),
-    key(Action::Pick(1), "Alt+2", b'2' as u16),
-    key(Action::Pick(2), "Alt+3", b'3' as u16),
-    key(Action::Pick(3), "Alt+4", b'4' as u16),
-    key(Action::Pick(4), "Alt+5", b'5' as u16),
+    key(Action::Allow, LABELS[0], b'Y' as u16),
+    key(Action::Deny, LABELS[1], b'N' as u16),
+    key(Action::Always, LABELS[2], b'A' as u16),
+    key(Action::Continue, LABELS[3], 13),
+    key(Action::Pick(0), LABELS[4], b'1' as u16),
+    key(Action::Pick(1), LABELS[5], b'2' as u16),
+    key(Action::Pick(2), LABELS[6], b'3' as u16),
+    key(Action::Pick(3), LABELS[7], b'4' as u16),
+    key(Action::Pick(4), LABELS[8], b'5' as u16),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,7 +268,7 @@ pub enum List {
 pub struct Links {
     pub profiles: Vec<Profile>,
     pub updates: Updates,
-    /// The island starts with Windows.
+    /// The island starts by itself with the computer.
     pub startup: bool,
 }
 
@@ -394,7 +395,7 @@ pub enum Effect {
     /// Disconnect it and take it off the list.
     ForgetProfile(Agent, String),
     FindProfile,
-    /// Start with Windows, or no longer.
+    /// Start by itself with the computer, or no longer.
     Startup,
     /// Use the copied link.
     AddCalendar,
