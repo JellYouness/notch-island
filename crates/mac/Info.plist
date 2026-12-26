@@ -13,8 +13,8 @@
 	<key>CFBundleShortVersionString</key><string>VERSION</string>
 	<key>CFBundleVersion</key><string>VERSION</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-	<!-- One place for freed memory instead of one for each processor core. Saves over 1 MB. -->
-	<key>LSEnvironment</key><dict><key>MallocMaxMagazines</key><string>1</string></dict>
+	<!-- Lets the allocator prefer small over fast. Saves about 2 MB. -->
+	<key>LSEnvironment</key><dict><key>MallocSpaceEfficient</key><string>1</string></dict>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
