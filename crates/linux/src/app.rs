@@ -42,6 +42,9 @@ const WAVE: Duration = ms(42);
 /// Passing over the island on the way to something else must not open it.
 const OPEN_DELAY: Duration = ms(130);
 const CLOSE_DELAY: Duration = ms(120);
+/// How long the island keeps the keyboard after the pointer has left and the last key.
+/// Some Wayland desktops do not let a click elsewhere take it away.
+const WRITING: Duration = ms(6000);
 /// The pointer is on its way back after it has dropped a file.
 const AFTER_DROP: Duration = ms(1500);
 /// How long a menu stays after the pointer has left it.
@@ -99,6 +102,8 @@ struct App {
     display: Box<dyn Display>,
     notify: Notify,
     state: State,
+    /// Input that nobody has looked at yet.
+    waiting: Vec<Input>,
     panes: Vec<Pane>,
     /// The one being worked on, whose hovering and so on is in `state`.
     at: usize,
@@ -134,6 +139,8 @@ struct App {
     /// Where the pointer was last: relative to the island in logical units, and in the
     /// display's units.
     pointer: ((f32, f32), (f32, f32)),
+    /// The last key, while somebody writes.
+    typed: Option<Instant>,
     /// The person holds the island itself: where that began, and whether it has moved.
     dragging: Option<((f32, f32), bool)>,
     dialog: Option<Dialog>,
@@ -287,6 +294,7 @@ impl App {
             display,
             notify,
             state,
+            waiting: Vec::new(),
             panes: Vec::new(),
             at: 0,
             screens: Vec::new(),
@@ -311,6 +319,7 @@ impl App {
             updates_due: Instant::now(),
             pictured: (Vec::new(), 0.0),
             pointer: Default::default(),
+            typed: None,
             dragging: None,
             dialog: None,
             dialogs: VecDeque::new(),
@@ -337,10 +346,8 @@ impl App {
 
     fn work(&mut self, inbox: &Inbox) -> i32 {
         loop {
-            let input = self.display.poll();
-            // Answers to our own questions can bring input along, so there may be more
-            // of it without anything new to read.
-            let more = !input.is_empty();
+            let mut input = std::mem::take(&mut self.waiting);
+            input.extend(self.display.poll());
             for input in input {
                 if matches!(input, Input::Closed) {
                     return 0;
@@ -354,10 +361,12 @@ impl App {
             if self.end.is_some() {
                 return 0;
             }
-            if more {
-                continue;
+            // Sends what was drawn. Answers to our own questions can bring input along,
+            // so there may be some without anything new to read.
+            self.waiting = self.display.poll();
+            if self.waiting.is_empty() {
+                self.wait(inbox);
             }
-            self.wait(inbox);
         }
     }
 
@@ -451,6 +460,7 @@ impl App {
             self.calendars_due,
             Some(self.updates_due),
             self.camera,
+            self.writing_ends(),
             self.devices.as_ref().and_then(Devices::due),
             self.dialog.as_ref().and_then(|d| d.closes),
         ]);
@@ -459,6 +469,11 @@ impl App {
         let change = self.panes.iter().filter_map(|p| p.change).min();
         let change = change.map(|at| ms(at.saturating_sub(now()).max(1)).min(LONGEST_WAIT));
         next.into_iter().chain(change).min()
+    }
+
+    fn writing_ends(&self) -> Option<Instant> {
+        let leaves = self.display.paced() && self.panes.iter().all(|p| !p.over);
+        self.typed.filter(|_| leaves).map(|at| at + WRITING)
     }
 
     /// Does what is due.
@@ -490,6 +505,9 @@ impl App {
                 app.load_backdrop();
             }
         });
+        if self.writing_ends().is_some_and(|at| at <= time) {
+            self.stop_writing();
+        }
         if due(&mut self.camera) {
             self.look_at_sensors();
         }
@@ -757,7 +775,7 @@ impl App {
                     p.screen = screen;
                 }
                 None => {
-                    if let Some(id) = self.display.open(&screen) {
+                    if let Some(id) = self.display.open(&screen, false) {
                         self.panes.push(Pane::new(id, screen));
                     }
                 }
@@ -1084,6 +1102,7 @@ impl App {
         if !self.state.notes.writing {
             return;
         }
+        self.typed = Some(Instant::now());
         let mut effect = None;
         match key {
             Key::Text(text) => self.state.write(&text),
@@ -1107,6 +1126,11 @@ impl App {
     /// Takes the keyboard when somebody begins to write, and gives it back afterwards.
     fn move_keyboard(&mut self) {
         let writes = self.state.notes.writing;
+        if !writes {
+            self.typed = None;
+        } else if self.typed.is_none() || self.panes.iter().any(|p| p.over) {
+            self.typed = Some(Instant::now());
+        }
         let id = self.panes.get(self.at).map(|p| p.id);
         self.display.keyboard(id.filter(|_| writes));
     }

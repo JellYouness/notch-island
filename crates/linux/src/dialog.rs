@@ -117,7 +117,7 @@ impl Dialog {
                 size.1 = y + BUTTON.1 + PAD - 4.0;
             }
         }
-        let id = display.open(screen)?;
+        let id = display.open(screen, true)?;
         let (unit, free) = (screen.unit, &screen.free);
         let half = size.0 * unit / 2.0;
         let (left, right) = (free.x as f32 + half, (free.x + free.w) as f32 - half);

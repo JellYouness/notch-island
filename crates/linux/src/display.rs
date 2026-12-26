@@ -130,7 +130,8 @@ pub trait Display {
     /// From left to right.
     fn screens(&mut self) -> Vec<Screen>;
 
-    fn open(&mut self, screen: &Screen) -> Option<Id>;
+    /// `above` puts it before the others.
+    fn open(&mut self, screen: &Screen, above: bool) -> Option<Id>;
     fn close(&mut self, id: Id);
     fn show(&mut self, id: Id, visible: bool);
     /// Gets ready for a frame of this logical size. Nothing if the window cannot take

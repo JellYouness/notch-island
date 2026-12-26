@@ -219,8 +219,8 @@ struct Desk {
     listed: bool,
     watching: bool,
     copied: Option<Arc<str>>,
-    /// Files held over a window.
-    visit: Option<(Id, WlDataOffer)>,
+    /// Something is held over a window, whose number is here if it takes that.
+    visit: Option<(Option<Id>, WlDataOffer)>,
     /// Files that are being read, and whether that is done.
     taking: Option<(WlDataOffer, Arc<AtomicBool>)>,
     /// The addresses of the files on their way out.
@@ -419,6 +419,13 @@ impl Desk {
     }
 }
 
+/// The closest place that is a whole number of pixels, or everything would look soft.
+/// With some scales there is none.
+fn sharp(at: i32, scale: f32) -> i32 {
+    let whole = |v: &i32| (*v as f32 * scale).fract() == 0.0;
+    [0, 1, -1, 2, -2].map(|by| at + by).into_iter().find(whole).unwrap_or(at)
+}
+
 fn cut(pool: &WlShmPool, w: usize, h: usize, q: &Q) -> WlBuffer {
     pool.create_buffer(0, w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888, q, ())
 }
@@ -496,7 +503,7 @@ impl Display for Wayland {
         all
     }
 
-    fn open(&mut self, screen: &Screen) -> Option<Id> {
+    fn open(&mut self, screen: &Screen, above: bool) -> Option<Id> {
         let q = self.queue.handle();
         let desk = &mut self.desk;
         let (number, output) = desk.outputs.iter().find(|o| o.1.name == screen.name)?;
@@ -510,7 +517,9 @@ impl Display for Wayland {
         nothing.destroy();
         let sub = g.subcompositor.as_ref()?.get_subsurface(&front, &back, &q, ());
         let (shell, name) = (g.shell.as_ref()?, "jazeera-notch".to_string());
-        let layer = shell.get_layer_surface(&back, output.output.as_ref(), Layer::Top, name, &q, ());
+        // Windows that fill the screen are above the one layer and below the other.
+        let height = if above { Layer::Overlay } else { Layer::Top };
+        let layer = shell.get_layer_surface(&back, output.output.as_ref(), height, name, &q, ());
         layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
         desk.last += 1;
         let id = desk.last;
@@ -646,6 +655,7 @@ impl Display for Wayland {
         let q = self.queue.handle();
         let compositor = self.desk.globals.compositor.clone();
         let pixel = self.desk.pixel.as_ref().map(|p| p.buffer.clone());
+        let scale = self.desk.window(id).map(|w| w.screen).map_or(1.0, |s| self.desk.scale(s));
         let Some(w) = self.desk.window(id) else { return };
         let Some(b) = w.buffers.get_mut(w.last) else { return };
         b.used = true;
@@ -657,8 +667,8 @@ impl Display for Wayland {
         w.waiting = true;
         w.front.commit();
         w.at = (
-            (place.middle - w.size.0 as f32 / 2.0).round() as i32,
-            place.top.round() as i32,
+            sharp((place.middle - w.size.0 as f32 / 2.0).round() as i32, scale),
+            sharp(place.top.round() as i32, scale),
         );
         w.sub.set_position(w.at.0, w.at.1);
         let Rect { x, y, w: wide, h: high } = place.hit;
@@ -1135,24 +1145,27 @@ impl Dispatch<WlDataDevice, ()> for Desk {
                 let kinds = desk.kinds.remove(&offer.id()).unwrap_or_default();
                 let window = desk.owner(&surface).filter(|_| kinds.iter().any(|k| k == FILES));
                 // A file from the shelf is already here.
-                let Some(id) = window.filter(|_| desk.dragged.is_none()) else {
-                    return offer.destroy();
-                };
-                offer.accept(serial, Some(FILES.into()));
-                if offer.version() >= 3 {
-                    offer.set_actions(DndAction::Copy, DndAction::Copy);
+                let window = window.filter(|_| desk.dragged.is_none());
+                if let Some(id) = window {
+                    offer.accept(serial, Some(FILES.into()));
+                    if offer.version() >= 3 {
+                        offer.set_actions(DndAction::Copy, DndAction::Copy);
+                    }
+                    desk.out.push(Input::Dragged(id, true));
                 }
-                desk.visit = Some((id, offer));
-                desk.out.push(Input::Dragged(id, true));
+                // One that is not wanted stays until the drag has left, because to
+                // let go of it sooner would end the drag.
+                desk.visit = Some((window, offer));
             }
             Event::Leave => {
                 if let Some((id, offer)) = desk.visit.take() {
                     offer.destroy();
-                    desk.out.push(Input::Dragged(id, false));
+                    desk.out.extend(id.map(|id| Input::Dragged(id, false)));
                 }
             }
             Event::Drop => {
                 let Some((id, offer)) = desk.visit.take() else { return };
+                let Some(id) = id else { return offer.destroy() };
                 let (notify, done) = (desk.notify.clone(), Arc::new(AtomicBool::new(false)));
                 let read = done.clone();
                 desk.receive(&Offer::Plain(offer.clone()), FILES, move |list| {
