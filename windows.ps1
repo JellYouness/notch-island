@@ -16,6 +16,7 @@ public static void All() { EnumWindows((h,l)=>{ if(IsWindowVisible(h)){ var a=ne
 "@
 New-Item -ItemType Directory -Force shots | Out-Null
 function Shot($name) {
+  Get-Process WindowsTerminal,OpenConsole,wsl -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 700
   $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
   $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
   $g = [System.Drawing.Graphics]::FromImage($i); $g.CopyFromScreen(0, 0, 0, 0, $i.Size)
@@ -42,7 +43,7 @@ Get-Process smartscreen,WindowsTerminal,wsl,SystemPropertiesPerformance -ErrorAc
 foreach($k in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments','HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments','HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Associations','HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender','HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy','HKLM:\SOFTWARE\Policies\Microsoft\Edge'){ Write-Host "-- $k"; Get-ItemProperty $k -ErrorAction SilentlyContinue | Out-String | Write-Host }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $A=[System.Windows.Automation.AutomationElement]; $all=[System.Windows.Automation.Condition]::TrueCondition
-function Tree($match) { $A::RootElement.FindAll('Children',$all) | ForEach-Object { $w=$_; if ("$($w.Current.Name)|$($w.Current.ClassName)|$((Get-Process -Id $w.Current.ProcessId).Name)" -match $match) { Write-Host " window '$($w.Current.Name)' $($w.Current.ClassName) $($w.Current.BoundingRectangle)"; $w.FindAll('Descendants',$all) | Where-Object { $_.Current.Name } | Select-Object -First 90 | ForEach-Object { Write-Host "   $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.BoundingRectangle)" } } } }
+function Tree($match) { $A::RootElement.FindAll('Children',$all) | ForEach-Object { $w=$_; if ("$($w.Current.Name)|$($w.Current.ClassName)|$((Get-Process -Id $w.Current.ProcessId).Name)" -match $match) { Write-Host " window '$($w.Current.Name)' $($w.Current.ClassName) $($w.Current.BoundingRectangle)"; $w.FindAll('Descendants',$all) | Where-Object { $_.Current.Name } | Select-Object -Last 12 | ForEach-Object { Write-Host "   $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.BoundingRectangle)" } } } }
 function Find($name) { foreach($w in $A::RootElement.FindAll('Children',$all)) { foreach($e in $w.FindAll('Descendants',$all)) { if ($e.Current.Name -match $name -and $e.Current.BoundingRectangle.Width -gt 0 -and -not $e.Current.IsOffscreen) { return $e } } } }
 function Go($name, $click=$true) { $e=Find $name; if (-not $e) { Write-Host "NOT FOUND $name"; return $false }
   $r=$e.Current.BoundingRectangle; Write-Host "go '$($e.Current.Name)' $r"; [W]::SetCursorPos([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) | Out-Null; Start-Sleep -Milliseconds 500
@@ -54,12 +55,12 @@ Start-Process msedge '--no-first-run --force-renderer-accessibility --window-siz
 Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Go '^Download for Windows' | Out-Null
 Start-Sleep 8; Shot 1-download; Tree 'msedge'
-Go 'commonly downloaded|blocked|jazeera-notch.*exe' $false | Out-Null; Start-Sleep 1; Shot 2-hover; Tree 'msedge'
-Go '^More actions|^More options' | Out-Null; Shot 3-actions; Tree 'msedge'
+function At($x,$y,$click=$true) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 300; if ($click) { [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 1 } }
+At 855 188; Shot 3-actions; Tree 'msedge'
 Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep; Tree 'msedge'
 Go '^Show more' | Out-Null; Shot 5-showmore; Tree 'msedge'
 Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
 Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
-Go '^Open file' | Out-Null; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen'
+[W]::All(); if (-not (Go '^Open file')) { Start-Process explorer.exe (Get-ChildItem "$env:USERPROFILE\Downloads\jazeera*.exe").FullName }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen'
 Go '^More info' | Out-Null; Shot 8-more; Tree 'SmartScreen|protected|smartscreen'
 Get-Process | Where-Object { $_.Name -match 'smartscreen|jazeera' } | Out-String | Write-Host
