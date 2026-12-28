@@ -6,6 +6,7 @@ members = ["crates/core", "crates/windows"]
 version = "0.8.1"
 edition = "2024"
 publish = false
+license = "MIT"
 
 [profile.release]
 opt-level = "s"

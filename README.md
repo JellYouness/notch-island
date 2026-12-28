@@ -79,3 +79,9 @@ Installed copies read `latest.json` from the `updates` branch, which holds only 
 
 `crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
 `crates/windows` holds the window and system events. A Mac app would be a third crate on the same core.
+
+## License
+
+The code is under the [MIT License](LICENSE). The name Jazeera Notch and its logo are not part of that: please give a
+changed version its own. The packages it is built with have their own licenses, listed in
+[THIRD-PARTY.txt](THIRD-PARTY.txt), which `third-party.py` writes.
