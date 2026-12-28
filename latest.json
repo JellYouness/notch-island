@@ -1,6 +1,6 @@
 {
-  "version": "0.9.0",
-  "file": "jazeera-notch-0.9.0.exe",
-  "sha256": "5ae94b3f953387590ec0a9d82e4be8ccbdb6fb84ee2adc3661224b07d30bd97f",
-  "notes": "Opens on Music each time, or where you left it. Clipboard history and the focus timer come back after a restart."
+  "version": "0.10.0",
+  "file": "jazeera-notch-0.10.0.exe",
+  "sha256": "867077ad025295b5c8c38c6a88500e36f9311a42b81eac22677eaed5b0520230",
+  "notes": "A history of notifications, their full text for as long as it takes to read, your own color and three sizes."
 }
