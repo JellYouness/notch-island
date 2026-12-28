@@ -13,8 +13,8 @@ Start `jazeera-notch.exe`. A copy from before the new name keeps its file name, 
 updates itself. A thin handle appears at the top middle of the main screen. It moves only as much
 as Windows' own "Animation effects" setting allows.
 
-- **Point at it** to open it. The icons are home, shelf, clipboard, notes, focus timer and
-  settings.
+- **Point at it** to open it. The icons are home, calendar, notifications, shelf, clipboard,
+  notes, focus timer and settings.
 - **Shelf:** drop files on the handle. They show the same previews and icons as in Explorer. Click one to open it,
   or drag it out. Files are never moved.
 - **Clipboard:** click a line to copy it again. History holds the last 20 texts. It comes back after a
@@ -25,10 +25,14 @@ as Windows' own "Animation effects" setting allows.
   In a note, Shift and Enter begins a new line. Click something to do to tick it off, or a note to change it. The
   island stays open while you write, and clicking elsewhere keeps what you wrote. Notes are in the settings file, as
   plain text.
-- **Notifications:** what other apps announce shows for a few seconds. Click it to open the app. Choose the apps under
-  Settings, App, Notifications. Windows shows its own pop-up too, which a program cannot prevent; you can turn those
-  off in Windows' settings for each app, "Show notification banners". Nothing shows while Do Not Disturb is on. The
-  texts are not kept.
+- **Notifications:** what other apps announce shows with all of its text, and the longer the text, the longer it
+  stays: from 5 to 40 seconds, and while the pointer is on it. Click it to open the app. The bell keeps the last 50 for
+  a week; click one to read it again, copy it, open its app or delete it. What arrives during Do Not Disturb goes
+  there without showing. The history is in a file of its own, `notifications.bin`, encrypted for your Windows account.
+  - Under Settings, App, Notifications: show the full text or only one line, keep the history after a restart or not
+    (off deletes the file), and which apps may speak.
+  - Windows shows its own pop-up too, which a program cannot prevent; you can turn those off in Windows' settings for
+    each app, "Show notification banners".
 - **Calendar:** up to six calendars (Google, Outlook, iCloud or any other iCal link) in one list of the next seven days.
   Copy a calendar's private iCal link, then add it under Settings, App, Calendars. The buttons above the list show and
   hide each one. Click an event with a meeting link to join. The island only reads, every ten minutes. The links are
@@ -52,8 +56,9 @@ as Windows' own "Animation effects" setting allows.
 - **What it remembers:** everything you set, your notes, the shelf, the calendars and the focus timer are saved as you
   change them, in `%APPDATA%\NotchIsland`. A restart, an update or moving the program does not touch them.
 - **Settings:** five tabs.
-  - *Look:* three kinds of glass, plain colours or your own picture; notch or floating; whether music shows while
-    closed; whether the island opens on the music each time or on what you used last. Glass copies the part of the screen behind the island once a second while something is on show. The
+  - *Look:* three kinds of glass, plain colours, your own picture, or your own colour: pick it on the bar, then
+    choose a deep, rich or glass finish. The size of everything; notch or floating; whether music shows while closed;
+    whether the island opens on the music each time or on what you used last. Glass copies the part of the screen behind the island once a second while something is on show. The
     copy never leaves memory.
   - *Place:* left, middle, right or dragged anywhere; on which screens, one or several.
   - *Features:* every part of the island, each with a switch. One that is off does no work.

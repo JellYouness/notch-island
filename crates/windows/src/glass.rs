@@ -5,7 +5,7 @@
 use crate::system::{Notify, UiEvent};
 use crate::text::bitmap_info;
 use island_core::canvas::Image;
-use island_core::look::Style;
+use island_core::look::Look;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
@@ -49,7 +49,7 @@ fn copy(area: Area) -> Result<Image> {
 }
 
 /// Sends the glass for `area`, or nothing if the screen could not be copied.
-pub fn look(notify: Notify, hwnd: HWND, area: Area, style: Style, scale: f32) {
+pub fn look(notify: Notify, hwnd: HWND, area: Area, look: Look, scale: f32) {
     let window = hwnd.0 as isize;
     std::thread::spawn(move || {
         let hwnd = HWND(window as *mut _);
@@ -64,7 +64,7 @@ pub fn look(notify: Notify, hwnd: HWND, area: Area, style: Style, scale: f32) {
                 copied
             })
         };
-        let image = copied.ok().map(|screen| style.glaze(&screen, scale));
+        let image = copied.ok().map(|screen| look.glaze(&screen, scale));
         notify.send(UiEvent::Glass(image));
     });
 }

@@ -15,22 +15,46 @@ pub enum Style {
     Plum,
     Forest,
     Ember,
+    Ocean,
+    Rose,
+    Aurora,
+    /// A colour the person chose.
+    Own,
     /// A picture the person chose.
     Picture,
 }
 
-pub const STYLES: [Style; 10] = [
+/// In two rows.
+pub const STYLES: [Style; 14] = [
     Style::Black,
     Style::Glass,
     Style::Frosted,
     Style::Clear,
     Style::Graphite,
     Style::Midnight,
-    Style::Plum,
+    Style::Ocean,
     Style::Forest,
+    Style::Plum,
+    Style::Rose,
     Style::Ember,
+    Style::Aurora,
+    Style::Own,
     Style::Picture,
 ];
+
+/// The colours to choose from go once around the wheel.
+pub const HUES: usize = 48;
+
+/// The colour at a place among them, how full it is and how light.
+pub fn hue(at: f32, full: f32, light: f32) -> u32 {
+    let at = at / HUES as f32 * 6.0;
+    let part = |shift: f32| {
+        let away = ((at + shift).rem_euclid(6.0) - 3.0).abs() - 1.0;
+        let v = light * (1.0 - full * (1.0 - away.clamp(0.0, 1.0)));
+        (v * 255.0 + 0.5) as u32
+    };
+    0xff00_0000 | part(0.0) << 16 | part(4.0) << 8 | part(2.0)
+}
 
 impl Style {
     /// Shown to the person, and the name it is saved under.
@@ -45,6 +69,10 @@ impl Style {
             Style::Plum => "Plum",
             Style::Forest => "Forest",
             Style::Ember => "Ember",
+            Style::Ocean => "Ocean",
+            Style::Rose => "Rose",
+            Style::Aurora => "Aurora",
+            Style::Own => "Your color",
             Style::Picture => "Your picture",
         }
     }
@@ -65,13 +93,94 @@ impl Style {
             Style::Plum => (0xff1b_0a24, 0xff43_1b52),
             Style::Forest => (0xff07_170e, 0xff14_3d25),
             Style::Ember => (0xff1f_0a05, 0xff52_1d0c),
+            Style::Ocean => (0xff04_1a26, 0xff0b_4a60),
+            Style::Rose => (0xff24_0813, 0xff62_1a38),
+            Style::Aurora => (0xff06_3430, 0xff3c_1f68),
+            // Which one it is, only the look knows.
+            Style::Own => (0xff1b_1b1e, 0xff2f_2f34),
         }
+    }
+
+    /// Tones a picture down so that white text reads on it, even over a white page.
+    pub fn tone(self, image: &mut Image) {
+        let (tint, share) = match self {
+            Style::Frosted => (0xff50_5050, 0.55),
+            Style::Clear => (0xff00_0000, 0.32),
+            Style::Picture => (0xff00_0000, 0.30),
+            _ => (0xff00_0000, 0.58),
+        };
+        tone(image, tint, share);
+    }
+}
+
+/// How bright a colour looks, from 0 to 1. Yellow and green look far brighter than blue.
+fn brightness(color: u32) -> f32 {
+    let part = |s: u32| {
+        let v = (color >> s & 255) as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+}
+
+/// Darkens a colour until grey text reads on it too.
+fn calm(mut color: u32) -> u32 {
+    while brightness(color) > 0.06 {
+        let less = |s: u32| ((color >> s & 255) * 31 / 32) << s;
+        color = 0xff00_0000 | less(16) | less(8) | less(0);
+    }
+    color
+}
+
+fn tone(image: &mut Image, tint: u32, share: f32) {
+    // One table for each of red, green and blue.
+    let table = |s: u32| -> Vec<u32> {
+        let tint = (tint >> s & 255) as f32;
+        let one = |v| {
+            let v = v as f32;
+            // Bright parts give way more than dark ones.
+            let v = v * (1.0 - 0.36 * v / 255.0);
+            ((v * (1.0 - share) + tint * share) as u32) << s
+        };
+        (0..256).map(one).collect()
+    };
+    let tables = [16, 8, 0].map(|s| (s, table(s)));
+    for p in &mut image.px {
+        let parts = tables.iter().map(|(s, table)| table[(*p >> s & 255) as usize]);
+        *p = parts.fold(0xff00_0000, |all, part| all | part);
+    }
+}
+
+impl Look {
+    /// The colours at the top and the bottom.
+    pub fn colors(&self) -> (u32, u32) {
+        match (self.style, self.answer(Choice::Finish)) {
+            (Style::Own, 0) => (hue(self.hue as f32, 0.82, 0.12), hue(self.hue as f32, 0.76, 0.32)),
+            (Style::Own, _) => (calm(hue(self.hue as f32, 0.80, 0.30)), self.rich()),
+            (style, _) => style.colors(),
+        }
+    }
+
+    /// The person's colour as bright as text on it allows.
+    fn rich(&self) -> u32 {
+        calm(hue(self.hue as f32, 0.78, 0.50))
+    }
+
+    pub fn is_glass(&self) -> bool {
+        self.style.is_glass() || self.style == Style::Own && self.answer(Choice::Finish) == 2
     }
 
     /// Turns a copy of the screen into this kind of glass. The result is much smaller
     /// than the copy, since a blurred picture holds little detail.
-    pub fn glaze(self, screen: &Image, scale: f32) -> Image {
-        let (block, spread) = if self == Style::Clear { (2.0, 1) } else { (4.0, 3) };
+    pub fn glaze(&self, screen: &Image, scale: f32) -> Image {
+        let (block, spread) = if self.style == Style::Clear {
+            (2.0, 1)
+        } else {
+            (4.0, 3)
+        };
         // More of the edge pixels all around, or black would bleed in from outside.
         let pad = spread * 2;
         let mut image = screen.shrink((block * scale).round() as usize).padded(pad);
@@ -79,30 +188,12 @@ impl Style {
         image.blur(spread);
         image.blur(spread);
         let mut image = image.inset(pad);
-        self.tone(&mut image);
-        image
-    }
-
-    /// Tones a picture down so that white text reads on it, even over a white page.
-    pub fn tone(self, image: &mut Image) {
-        let (tint, share) = match self {
-            Style::Frosted => (0x50 as f32, 0.55),
-            Style::Clear => (0.0, 0.32),
-            Style::Picture => (0.0, 0.30),
-            _ => (0.0, 0.58),
-        };
-        let table: Vec<u32> = (0..256)
-            .map(|v| {
-                let v = v as f32;
-                // Bright parts give way more than dark ones.
-                let v = v * (1.0 - 0.36 * v / 255.0);
-                (v * (1.0 - share) + tint * share) as u32
-            })
-            .collect();
-        for p in &mut image.px {
-            let c = |s: u32| table[(*p >> s & 255) as usize] << s;
-            *p = 0xff00_0000 | c(16) | c(8) | c(0);
+        if self.style == Style::Own {
+            tone(&mut image, self.rich(), 0.72);
+        } else {
+            self.style.tone(&mut image);
         }
+        image
     }
 }
 
@@ -117,18 +208,30 @@ pub enum Choice {
     Opens,
     /// Whether the clipboard history outlives a restart.
     Clips,
+    /// How large everything is.
+    Size,
+    /// How the person's own colour is put on.
+    Finish,
+    /// Whether a notification opens with all of its text.
+    Text,
+    /// Whether the past notifications outlive a restart.
+    Notices,
 }
 
 /// The answer to `Choice::Place` that leaves it to dragging.
 const MANUAL: usize = 3;
 
-pub const CHOICES: [Choice; 6] = [
+pub const CHOICES: [Choice; 10] = [
     Choice::Shape,
     Choice::Place,
     Choice::Music,
     Choice::Alerts,
     Choice::Opens,
     Choice::Clips,
+    Choice::Size,
+    Choice::Finish,
+    Choice::Text,
+    Choice::Notices,
 ];
 
 /// So many of them are saved before the spot, and the later ones after it. That way
@@ -144,6 +247,10 @@ impl Choice {
             Choice::Alerts => "Alerts",
             Choice::Opens => "Opens on",
             Choice::Clips => "Keep after a restart",
+            Choice::Size => "Size",
+            Choice::Finish => "Finish",
+            Choice::Text => "Show the full text",
+            Choice::Notices => "Keep history after a restart",
         }
     }
 
@@ -154,7 +261,9 @@ impl Choice {
             Choice::Music => &["Show", "Hide"],
             Choice::Alerts => &["Card", "Icon"],
             Choice::Opens => &["Music", "Last used"],
-            Choice::Clips => &["Yes", "No"],
+            Choice::Clips | Choice::Text | Choice::Notices => &["Yes", "No"],
+            Choice::Size => &["Small", "Normal", "Large"],
+            Choice::Finish => &["Deep", "Rich", "Glass"],
         }
     }
 }
@@ -162,6 +271,8 @@ impl Choice {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub style: Style,
+    /// The person's own colour, one of `HUES`.
+    pub hue: usize,
     /// The number of the answer to each choice.
     answers: [usize; CHOICES.len()],
     /// Where the person dragged the island: its middle and its top edge, as shares
@@ -173,7 +284,9 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             style: Style::default(),
-            answers: [0, 1, 0, 0, 0, 0],
+            // A blue.
+            hue: 28,
+            answers: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
             spot: (0.5, 0.0),
         }
     }
@@ -238,8 +351,18 @@ impl Look {
         self.answer(Choice::Opens) == 1
     }
 
+    /// For the choices with only yes and no.
+    pub fn yes(&self, choice: Choice) -> bool {
+        self.answer(choice) == 0
+    }
+
     pub fn keeps_clips(&self) -> bool {
-        self.answer(Choice::Clips) == 0
+        self.yes(Choice::Clips)
+    }
+
+    /// How much larger or smaller than usual everything is.
+    pub fn size(&self) -> f32 {
+        [0.9, 1.0, 1.15][self.answer(Choice::Size)]
     }
 
     pub fn encode(&self) -> String {
@@ -247,7 +370,8 @@ impl Look {
         let (before, after) = answers.split_at(BEFORE_SPOT);
         let (x, y) = self.spot;
         let style = self.style.name();
-        format!("{style}, {}, {x}, {y}, {}", before.join(", "), after.join(", "))
+        let (before, after) = (before.join(", "), after.join(", "));
+        format!("{style}, {before}, {x}, {y}, {after}, hue {}", self.hue)
     }
 
     /// Reads what `encode` wrote. What it does not know keeps its default.
@@ -271,6 +395,10 @@ impl Look {
         for choice in after {
             choose(*choice, parts.next().unwrap_or_default());
         }
+        let hue = text
+            .split(", ")
+            .find_map(|p| p.strip_prefix("hue ")?.parse().ok());
+        look.hue = hue.filter(|h| *h < HUES).unwrap_or(look.hue);
         let share = |v: Option<&str>| v?.parse().ok().filter(|v| (0.0..=1.0).contains(v));
         if let (Some(x), Some(y)) = (share(x), share(y)) {
             look.spot = (x, y);
@@ -299,6 +427,13 @@ mod tests {
         assert_eq!(Look::decode("Plum, Notch, Right, Show, Icon, 0.5, 0"), look);
         look.choose(Choice::Opens, 1);
         look.choose(Choice::Clips, 1);
+        look.choose(Choice::Size, 2);
+        look.choose(Choice::Notices, 1);
+        look.hue = 7;
+        assert_eq!(
+            Look::decode("Plum, Notch, Right, Show, Icon, 0.5, 0, hue 99").hue,
+            28
+        );
         assert!(look.reopens() && !look.keeps_clips());
         assert_eq!(Look::decode(&look.encode()), look);
         look.choose(Choice::Place, MANUAL);
@@ -313,25 +448,40 @@ mod tests {
 
     #[test]
     fn white_text_reads_on_every_style() {
-        for style in STYLES {
-            let mut page = Image {
-                w: 1,
-                h: 1,
-                px: vec![0xffff_ffff],
+        let own = |i: usize| {
+            let mut look = Look {
+                style: Style::Own,
+                hue: i / 3,
+                ..Default::default()
             };
-            style.tone(&mut page);
-            let (top, bottom) = style.colors();
+            look.choose(Choice::Finish, i % 3);
+            look
+        };
+        let with = |style| Look {
+            style,
+            ..Default::default()
+        };
+        for look in STYLES.map(with).into_iter().chain((0..HUES * 3).map(own)) {
+            let mut page = Image {
+                w: 16,
+                h: 16,
+                px: vec![0xffff_ffff; 256],
+            };
+            if look.is_glass() {
+                page = look.glaze(&page, 1.0);
+            } else {
+                look.style.tone(&mut page);
+            }
+            let (top, bottom) = look.colors();
             for color in [page.px[0], top, bottom] {
-                let part = |s: u32| {
-                    let v = (color >> s & 255) as f32 / 255.0;
-                    if v <= 0.04045 {
-                        v / 12.92
-                    } else {
-                        ((v + 0.055) / 1.055).powf(2.4)
-                    }
-                };
-                let light = 0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0);
-                assert!(1.05 / (light + 0.05) >= 3.5, "{style:?} {color:08x}");
+                let light = brightness(color);
+                assert!(1.05 / (light + 0.05) >= 3.5, "{look:?} {color:08x}");
+                if look.style == Style::Own {
+                    // The grey is white that lets some of the ground through.
+                    let mix = |s: u32| (167 + (color >> s & 255) * 79 / 255) << s;
+                    let grey = brightness(mix(16) | mix(8) | mix(0));
+                    assert!((grey + 0.05) / (light + 0.05) >= 3.2, "{look:?} {color:08x}");
+                }
             }
         }
     }

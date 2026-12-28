@@ -36,6 +36,12 @@ const LEVEL_FOR: u64 = 1_600;
 
 /// Clipboard history limits. Together they bound the memory it can take.
 const APP_COUNT: usize = 60;
+/// How many notifications are kept, for how long, and how many apps' pictures.
+const NOTICE_COUNT: usize = 50;
+const NOTICE_AGE: u64 = 7 * 24 * 60 * MINUTE;
+const ICON_COUNT: usize = 12;
+/// How much longer a notification stays while the pointer is on it.
+const HOLD: u64 = 20 * SECOND;
 const NOTE_ROWS: usize = 6;
 const CLIP_COUNT: usize = 20;
 const CLIP_BYTES: usize = 64 * 1024;
@@ -46,6 +52,9 @@ pub const SHELF_ROWS: usize = 2;
 pub const SHELF_COLUMNS: usize = 4;
 pub const CLIP_ROWS: usize = 5;
 pub const EVENT_ROWS: usize = 5;
+pub const NOTICE_ROWS: usize = 5;
+/// Lines of one notification that are visible at once.
+pub const NOTICE_LINES: usize = 13;
 /// Profiles of an assistant that are visible at once.
 pub const PROFILE_ROWS: usize = 5;
 /// How many screens there is room to show.
@@ -165,6 +174,27 @@ pub struct Alert {
     pub expires: Option<u64>,
     /// How far an answer from here has come, if one is possible.
     pub reply: Option<Reply>,
+    /// All of the text, until it is laid out. Only if all of it should show.
+    pub text: Option<String>,
+    pub laid: Laid,
+}
+
+/// Text broken into lines, of which the first ones are its title.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Laid {
+    pub heads: usize,
+    pub lines: Vec<String>,
+}
+
+/// A notification that has been here.
+#[derive(Clone, Debug, Default, Hash, PartialEq)]
+pub struct Notice {
+    /// The app's name in Windows, and the one for people.
+    pub app: String,
+    pub name: String,
+    pub title: String,
+    pub text: String,
+    pub at: u64,
 }
 
 /// An answer in the making.
@@ -206,6 +236,10 @@ impl Alert {
 
     fn card(&self) -> Card {
         match self.ask() {
+            None if self.laid.lines.len() > 2 => Card::Text {
+                heads: self.laid.heads,
+                lines: self.laid.lines.len() - self.laid.heads,
+            },
             None => Card::Plain,
             Some((Ask::Permit { always, .. }, reply)) => Card::Permit {
                 lines: reply.lines.len(),
@@ -241,6 +275,8 @@ pub enum Page {
     Notes,
     Focus,
     Settings,
+    /// The notifications that came before.
+    Notices,
 }
 
 impl Page {
@@ -254,6 +290,7 @@ impl Page {
             Page::Notes => "Notes",
             Page::Focus => "Focus",
             Page::Settings => "Settings",
+            Page::Notices => "Notifications",
         }
     }
 
@@ -266,6 +303,7 @@ impl Page {
             Page::Notes,
             Page::Focus,
             Page::Settings,
+            Page::Notices,
         ];
         all.into_iter().find(|p| p.name() == name)
     }
@@ -378,8 +416,18 @@ pub enum Action {
     NoteRemove(usize),
     CheckUpdate,
     Startup,
-    /// Keep the clipboard history after a restart, or no longer.
-    KeepClips,
+    /// The other answer to a choice between yes and no.
+    Switch(Choice),
+    /// The person's own colour.
+    Hue(usize),
+    /// Shows the past notification on this row.
+    Notice(usize),
+    /// What to do with the one on show.
+    NoticeBack,
+    NoticeOpen,
+    NoticeCopy,
+    NoticeRemove,
+    ForgetNotices,
     Feature(Feature),
     /// Opens a list of the settings, or leaves it.
     List(Option<List>),
@@ -395,6 +443,16 @@ pub enum Action {
     Continue,
     /// To the question before.
     Back,
+}
+
+/// How long to show so many letters. People read about a thousand in a minute, and
+/// they have to look up first.
+fn reading_time(letters: usize) -> u64 {
+    (3 * SECOND + 60 * letters as u64).clamp(5 * SECOND, 40 * SECOND)
+}
+
+fn open_app(id: &str) -> Effect {
+    Effect::OpenUrl(format!("shell:AppsFolder\\{id}"))
 }
 
 /// Things only the platform can do.
@@ -457,6 +515,10 @@ pub struct Body {
     pub list: Option<List>,
     /// On the pages that show them, how many there are.
     pub calendars: usize,
+    /// The title's and the text's visible lines of the past notification on show.
+    pub opened: Option<(usize, usize)>,
+    /// The person's own colour can be chosen.
+    pub own: bool,
     pub features: Features,
 }
 
@@ -464,6 +526,11 @@ pub struct Body {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Card {
     Plain,
+    /// A notification with all of its text.
+    Text {
+        heads: usize,
+        lines: usize,
+    },
     Permit {
         lines: usize,
         always: bool,
@@ -613,8 +680,15 @@ pub struct State {
     pub notes: Notes,
     /// The apps that have sent notifications, the latest first.
     pub apps: Vec<App>,
-    /// The picture of the app that sent the last one.
-    pub app_icon: Option<Image>,
+    /// The pictures of the apps that sent some lately, by their names in Windows.
+    pub icons: Vec<(String, Image)>,
+    /// What came before, the latest first.
+    pub notices: Vec<Notice>,
+    /// How many of those nobody has seen in the list.
+    pub unseen: usize,
+    /// The one that is on show, by its place, and its text.
+    pub opened: Option<usize>,
+    pub laid: Laid,
     pub list: Option<List>,
     pub focus: Focus,
     pub features: Features,
@@ -671,6 +745,18 @@ impl State {
         lines.is_empty().then_some((text, question, lines))
     }
 
+    /// The title and the text to lay out for the notification in front, or for the past
+    /// one on show, if that is still to do.
+    pub fn unread_notice(&mut self) -> Option<(String, String, bool, &mut Laid)> {
+        if let Some(front) = self.front().filter(|i| self.alerts[*i].text.is_some()) {
+            let alert = &mut self.alerts[front];
+            return Some((alert.title.clone(), alert.text.take()?, true, &mut alert.laid));
+        }
+        let notice = self.notices.get(self.opened?)?;
+        let empty = self.laid.lines.is_empty();
+        empty.then(|| (notice.title.clone(), notice.text.clone(), false, &mut self.laid))
+    }
+
     /// The hooks that wait for an answer.
     pub fn hooks(&self) -> impl Iterator<Item = u64> {
         let asking = self.alerts.iter().filter(|a| a.reply.is_some());
@@ -707,8 +793,9 @@ impl State {
 
     pub fn shape(&self, now: u64) -> Shape {
         let alert = self.alert().map(Alert::card);
-        let asks = alert.is_some_and(|c| c != Card::Plain);
-        if self.hovered && asks && !self.dragging && !self.notes.writing {
+        let tall = alert.is_some_and(|c| c != Card::Plain);
+        let asks = tall && !matches!(alert, Some(Card::Text { .. }));
+        if self.hovered && tall && !self.dragging && !self.notes.writing {
             // The card needs the room, and the full attention.
             return Shape::Open { alert, body: None };
         }
@@ -721,6 +808,7 @@ impl State {
                 Page::Notes => self.notes.listed().count().min(NOTE_ROWS),
                 Page::Settings => self.length().0.min(PROFILE_ROWS),
                 Page::Calendar => self.agenda.len().min(EVENT_ROWS),
+                Page::Notices => self.notices.len().min(NOTICE_ROWS),
                 _ => 0,
             };
             let meeting = self.page == Page::Home && self.meeting(now).is_some();
@@ -751,6 +839,11 @@ impl State {
                     Page::Calendar | Page::Settings => self.calendars.len(),
                     _ => 0,
                 },
+                opened: self.opened.filter(|_| self.page == Page::Notices).map(|_| {
+                    let lines = self.laid.lines.len() - self.laid.heads;
+                    (self.laid.heads, lines.min(NOTICE_LINES))
+                }),
+                own: self.page == Page::Settings && self.look.style == Style::Own,
                 features,
             });
             return Shape::Open { alert, body };
@@ -896,6 +989,8 @@ impl State {
             tone,
             expires,
             reply,
+            text: None,
+            laid: Laid::default(),
             source: Source::Claude(event),
         };
         self.push(alert, now, open_for);
@@ -911,6 +1006,8 @@ impl State {
             tone,
             expires: Some(now + lasts),
             reply: None,
+            text: None,
+            laid: Laid::default(),
         };
         self.push(alert, now, lasts.min(OPEN_FOR));
     }
@@ -1002,6 +1099,7 @@ impl State {
         let all = [
             (Page::Home, on(Feature::Music)),
             (Page::Calendar, on(Feature::Meetings)),
+            (Page::Notices, on(Feature::Notifications)),
             (Page::Shelf, on(Feature::Shelf)),
             (Page::Clipboard, on(Feature::Clipboard)),
             (Page::Notes, on(Feature::Notes)),
@@ -1049,7 +1147,7 @@ impl State {
             self.thumbs = Vec::new();
         }
         if off(Feature::Notifications) {
-            self.app_icon = None;
+            (self.icons, self.notices) = (Vec::new(), Vec::new());
             self.alerts.retain(|a| !matches!(a.source, Source::App(_)));
         }
         if off(Feature::Notes) {
@@ -1136,26 +1234,91 @@ impl State {
         !known
     }
 
-    /// Shows a notification, unless its app is turned off.
-    pub fn notify(&mut self, id: &str, title: &str, text: &str, icon: Option<Image>, now: u64) {
+    /// Keeps a notification for later, unless its app is turned off. Returns whether
+    /// it was kept.
+    pub fn remember(&mut self, id: &str, title: &str, text: &str, icon: Option<Image>, now: u64) -> bool {
         let Some(app) = self.apps.iter().find(|a| a.id == id && !a.muted) else {
+            return false;
+        };
+        let notice = Notice {
+            app: id.into(),
+            name: app.name.clone(),
+            title: if title.is_empty() { &app.name } else { title }.into(),
+            text: text.into(),
+            at: now,
+        };
+        if let Some(icon) = icon {
+            self.icons.retain(|i| i.0 != id);
+            self.icons.insert(0, (id.into(), icon));
+            self.icons.truncate(ICON_COUNT);
+        }
+        self.notices.insert(0, notice);
+        self.notices.truncate(NOTICE_COUNT);
+        // The others have moved down.
+        self.opened = self.opened.map(|i| i + 1);
+        self.unseen += 1;
+        true
+    }
+
+    /// The picture of an app, if it has sent something lately.
+    pub fn icon(&self, id: &str) -> Option<&Image> {
+        self.icons.iter().find(|i| i.0 == id).map(|i| &i.1)
+    }
+
+    /// The past notification on a visible row.
+    pub fn notice_at(&self, row: usize) -> Option<&Notice> {
+        self.notices.get(self.first_item() + row)
+    }
+
+    /// When a notification came, as short as possible.
+    pub fn came(&self, at: u64, now: u64) -> String {
+        let day = |t: u64| (t as i64 / MINUTE as i64 + self.utc_offset_minutes).div_euclid(1440);
+        match day(now) - day(at) {
+            ..=0 => time_of_day(at, self.utc_offset_minutes),
+            1 => "Yesterday".into(),
+            n => format!("{n} days ago"),
+        }
+    }
+
+    /// The same with the time in any case.
+    pub fn came_exactly(&self, at: u64, now: u64) -> String {
+        let (day, time) = (self.came(at, now), time_of_day(at, self.utc_offset_minutes));
+        if day == time {
+            time
+        } else {
+            format!("{day}, {time}")
+        }
+    }
+
+    /// Keeps and shows a notification, unless its app is turned off.
+    pub fn notify(&mut self, id: &str, title: &str, text: &str, icon: Option<Image>, now: u64) {
+        if !self.remember(id, title, text, icon, now) {
             return;
-        };
-        let (title, detail) = match (title.is_empty(), icon.is_some()) {
-            (true, _) => (app.name.clone(), text.into()),
+        }
+        let Notice { name, title, .. } = self.notices[0].clone();
+        let text = if self.icon(id).is_none() && title != name {
             // Without its picture, nobody would know which app it is.
-            (_, false) if *title != app.name => (title.into(), format!("{} · {text}", app.name)),
-            _ => (title.into(), text.into()),
+            format!("{name} · {text}")
+        } else {
+            text.into()
         };
-        self.app_icon = icon;
-        self.notice(
-            Source::App(id.into()),
+        // It must not push away what somebody is using right now.
+        let full = self.look.yes(Choice::Text) && !self.hovered && !self.dragging;
+        let detail = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown = title.chars().count() + detail.chars().count().min(if full { 600 } else { 45 });
+        self.alerts.retain(|a| a.source != Source::App(id.into()));
+        let lasts = reading_time(shown);
+        let alert = Alert {
+            source: Source::App(id.into()),
             title,
-            &detail,
-            Tone::Info,
-            now,
-            6 * SECOND,
-        );
+            detail,
+            tone: Tone::Info,
+            expires: Some(now + lasts),
+            reply: None,
+            text: full.then_some(text),
+            laid: Laid::default(),
+        };
+        self.push(alert, now, lasts);
     }
 
     pub fn updated(&mut self, version: &str, now: u64) {
@@ -1322,6 +1485,11 @@ impl State {
         self.page = page;
         self.assistant = None;
         self.list = None;
+        self.close_notice();
+    }
+
+    fn close_notice(&mut self) {
+        (self.opened, self.laid) = (None, Laid::default());
         self.scroll = 0;
     }
 
@@ -1340,6 +1508,10 @@ impl State {
             Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
             Page::Calendar => (self.agenda.len(), EVENT_ROWS, 1),
             Page::Notes => (self.notes.listed().count(), NOTE_ROWS, 1),
+            Page::Notices if self.opened.is_some() => {
+                (self.laid.lines.len() - self.laid.heads, NOTICE_LINES, 1)
+            }
+            Page::Notices => (self.notices.len(), NOTICE_ROWS, 1),
             Page::Settings => match self.assistant() {
                 Some(agent) => (self.profiles(agent).count(), PROFILE_ROWS, 1),
                 None if self.open_list() == Some(List::Apps) => (self.apps.len(), PROFILE_ROWS, 1),
@@ -1455,7 +1627,7 @@ impl State {
                 match source {
                     Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
                     Source::Meeting(link) => return link.map(Effect::OpenUrl),
-                    Source::App(id) => return Some(Effect::OpenUrl(format!("shell:AppsFolder\\{id}"))),
+                    Source::App(id) => return Some(open_app(&id)),
                     Source::Focus => {
                         self.focus.toggle(now);
                         return Some(Effect::Save);
@@ -1532,8 +1704,36 @@ impl State {
                 return Some(Effect::Save);
             }
             Action::Startup => return Some(Effect::Startup),
-            Action::KeepClips => {
-                self.look.choose(Choice::Clips, self.look.keeps_clips() as usize);
+            Action::Switch(choice) => {
+                self.look.choose(choice, self.look.yes(choice) as usize);
+                return Some(Effect::Save);
+            }
+            Action::Hue(hue) => {
+                self.look.hue = hue;
+                return Some(Effect::Save);
+            }
+            Action::Notice(row) => {
+                let i = self.first_item() + row;
+                if i < self.notices.len() {
+                    self.close_notice();
+                    self.opened = Some(i);
+                }
+            }
+            Action::NoticeBack => self.close_notice(),
+            Action::NoticeOpen => return Some(open_app(&self.notices.get(self.opened?)?.app)),
+            Action::NoticeCopy => {
+                let Notice { title, text, .. } = self.notices.get(self.opened?)?;
+                return Some(Effect::Copy(format!("{title}\n{text}").trim().into()));
+            }
+            Action::NoticeRemove => {
+                let i = self.opened.filter(|i| *i < self.notices.len())?;
+                self.notices.remove(i);
+                self.close_notice();
+                return Some(Effect::Save);
+            }
+            Action::ForgetNotices => {
+                self.notices = Vec::new();
+                self.close_notice();
                 return Some(Effect::Save);
             }
             Action::List(list) => {
@@ -1738,9 +1938,21 @@ impl State {
                 20 * SECOND,
             );
         }
-        self.alerts.retain(|a| a.expires.is_none_or(|t| now < t));
-        if !self.alerts.iter().any(|a| matches!(a.source, Source::App(_))) {
-            self.app_icon = None;
+        let hovered = self.hovered;
+        // Nobody should have it taken away while they read.
+        let hold = |a: &Alert| match a.source {
+            Source::App(_) if hovered => HOLD,
+            _ => 0,
+        };
+        self.alerts
+            .retain(|a| a.expires.is_none_or(|t| now < t + hold(a)));
+        self.notices.retain(|n| now < n.at + NOTICE_AGE);
+        if self.hovered && self.page == Page::Notices {
+            self.unseen = 0;
+        }
+        self.unseen = self.unseen.min(self.notices.len());
+        if self.opened.is_some_and(|i| i >= self.notices.len()) {
+            self.close_notice();
         }
         self.level = self.level.filter(|(_, until)| now < *until);
         if !Self::pages(self.features).any(|p| p == self.page) {
@@ -1754,6 +1966,11 @@ impl State {
     /// cover every label that counts down.
     pub fn next_change(&self, now: u64) -> Option<u64> {
         let mut times: Vec<u64> = self.alerts.iter().filter_map(|a| a.expires).collect();
+        if self.hovered {
+            times.extend_from_within(..);
+            let held = times.len() / 2;
+            times[held..].iter_mut().for_each(|t| *t += HOLD);
+        }
         if !self.alerts.is_empty() {
             times.extend([self.open_until, self.called_until]);
         }
@@ -2346,7 +2563,7 @@ mod tests {
         s.tick(5_000);
         assert!(s.clips.is_empty());
         assert_eq!(s.shape(5_000), Shape::Rest);
-        assert_eq!(s.page, Page::Shelf, "the first page that is left");
+        assert_eq!(s.page, Page::Notices, "the first page that is left");
     }
 
     #[test]
@@ -2370,6 +2587,63 @@ mod tests {
         s.meet("mail", "Mail");
         s.notify("mail", "Karim", "Hi", None, 500);
         assert!(s.alert().unwrap().reply.is_some(), "a question stays in front");
+    }
+
+    #[test]
+    fn past_notifications_can_be_read_again() {
+        let day = 24 * 60 * MINUTE;
+        let mut s = State::default();
+        s.meet("wa", "WhatsApp");
+        s.notify("wa", "Sara", "one\ntwo", None, day);
+        s.notify("wa", "", "three", None, day + MINUTE);
+        assert_eq!((s.notices.len(), s.unseen), (2, 2));
+        assert_eq!(s.alerts.len(), 1, "the newer one takes the place of the older");
+        s.act(Action::DismissAlert, day + MINUTE);
+        s.hovered = true;
+        s.act(Action::Show(Page::Notices), day + MINUTE);
+        s.tick(day + MINUTE);
+        assert_eq!(s.unseen, 0);
+        s.act(Action::Notice(1), 2 * day);
+        assert!(
+            s.unread_notice()
+                .is_some_and(|n| n.0 == "Sara" && n.1 == "one\ntwo" && !n.2)
+        );
+        // Another one arrives, and this one stays open.
+        assert!(s.remember("wa", "Ali", "four", None, 2 * day));
+        let copied = s.act(Action::NoticeCopy, 2 * day);
+        assert_eq!(copied, Some(Effect::Copy("Sara\none\ntwo".into())));
+        assert_eq!(s.came_exactly(day, 2 * day), "Yesterday, 00:00");
+        assert_eq!(s.act(Action::NoticeRemove, 2 * day), Some(Effect::Save));
+        let left: Vec<_> = s.notices.iter().map(|n| &n.title[..]).collect();
+        assert_eq!(left, ["Ali", "WhatsApp"]);
+        s.tick(8 * day + 2 * MINUTE);
+        assert_eq!(s.notices.len(), 1, "after a week they go");
+    }
+
+    #[test]
+    fn a_long_notification_stays_longer() {
+        let stays = |text: &str, full: bool| {
+            let mut s = State::default();
+            s.look.choose(Choice::Text, !full as usize);
+            s.meet("wa", "WhatsApp");
+            s.notify("wa", "Sara", text, None, 0);
+            s.alerts[0].expires.unwrap()
+        };
+        let long = "word ".repeat(40);
+        assert_eq!(stays("Hi", true), 5 * SECOND);
+        assert_eq!(stays(&long, true), 3 * SECOND + 60 * (4 + 210));
+        assert!(stays(&long, false) < 7 * SECOND, "only what can be seen counts");
+        assert_eq!(stays(&"word ".repeat(400), true), 39_240);
+        // While somebody reads it, it stays.
+        let mut s = State::default();
+        s.meet("wa", "WhatsApp");
+        s.notify("wa", "Sara", "Hi", None, 0);
+        s.hovered = true;
+        s.tick(10 * SECOND);
+        assert_eq!(s.next_change(10 * SECOND), Some(25 * SECOND));
+        s.hovered = false;
+        s.tick(10 * SECOND);
+        assert!(s.alerts.is_empty());
     }
 
     #[test]

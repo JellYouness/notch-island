@@ -12,7 +12,7 @@ use island_core::calendar::Fetched;
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::feature::{Feature, Features};
-use island_core::look::Style;
+use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
 use island_core::notes::Edit;
 use island_core::state::{Action, Effect, KEYS, Level, Page, Profile, Shape, State, Updates};
@@ -279,8 +279,8 @@ struct Island {
     animate: bool,
     /// A menu, message or drag of our own is open, so the pointer may wander.
     busy: bool,
-    /// Which clipboard history is in its file.
-    kept: u64,
+    /// Which clipboard history and which notifications are in their files.
+    kept: (u64, u64),
     /// The page in the settings file.
     left_on: Page,
     clipboard_tries: u32,
@@ -405,8 +405,11 @@ fn start(updated: bool) -> Result<()> {
         if state.look.keeps_clips() {
             state.clips = settings::load_clips();
         }
+        if state.look.yes(Choice::Notices) {
+            (state.notices, state.icons) = settings::load_notices();
+        }
         state.clear_features();
-        let kept = fingerprint(&state.clips);
+        let kept = (fingerprint(&state.clips), fingerprint(&state.notices));
         state.apps = settings.apps;
         state.calendars = settings.calendars;
         let island = Island {
@@ -770,10 +773,15 @@ impl Island {
         for h in all {
             new |= self.state.meet(&h.app, &h.name);
             if h.fresh && !self.heard.contains(&h.id) {
-                self.state.notify(&h.app, &h.title, &h.text, h.icon, now());
+                if h.quiet {
+                    self.state.remember(&h.app, &h.title, &h.text, h.icon, now());
+                } else {
+                    self.state.notify(&h.app, &h.title, &h.text, h.icon, now());
+                }
             }
         }
         self.heard = ids;
+        self.keep_notices();
         new.then(|| self.save()).flatten()
     }
 
@@ -910,9 +918,7 @@ impl Island {
         if matches!(shape, Shape::Open { body: Some(b), .. } if b.page == Page::Shelf) {
             self.load_pictures();
         }
-        if self.state.look.style.is_glass()
-            && !matches!(shape, Shape::Rest | Shape::Grip)
-            && !self.pane.fullscreen
+        if self.state.look.is_glass() && !matches!(shape, Shape::Rest | Shape::Grip) && !self.pane.fullscreen
         {
             self.timer(TIMER_GLASS, GLASS_MS);
         } else {
@@ -1050,7 +1056,7 @@ impl Island {
 
     /// Takes over the scaling of the screen the island is on now.
     fn follow_screen(&mut self) {
-        let scale = self.screen().scale;
+        let scale = self.screen().scale * self.state.look.size();
         if scale != self.pane.scale {
             self.pane.scale = scale;
             self.pane.lines.clear();
@@ -1095,15 +1101,15 @@ impl Island {
         };
         self.state.look.spot = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
         self.update();
-        if self.state.look.style.is_glass() {
+        if self.state.look.is_glass() {
             self.load_backdrop();
         }
     }
 
     /// Gets what the chosen style is filled with, if that is more than a colour.
     fn load_backdrop(&mut self) {
-        let style = self.state.look.style;
-        if style.is_glass() {
+        let look = self.state.look;
+        if look.is_glass() {
             if self.pane.glazing || self.pane.fullscreen {
                 return;
             }
@@ -1120,10 +1126,10 @@ impl Island {
                 Notify::new(self.pane.hwnd),
                 self.pane.hwnd,
                 area,
-                style,
+                look,
                 self.pane.scale,
             );
-        } else if let (Style::Picture, Some(path)) = (style, &self.picture) {
+        } else if let (Style::Picture, Some(path)) = (look.style, &self.picture) {
             let side = (PICTURE_SIDE, PICTURE_SIDE);
             thumbs::load(
                 Notify::new(self.pane.hwnd),
@@ -1365,7 +1371,7 @@ impl Island {
             self.pane.hover_pending = true;
             self.timer(TIMER_HOVER, HOVER_DELAY_MS);
             // Just in time for when it opens.
-            if self.state.look.style.is_glass() {
+            if self.state.look.is_glass() {
                 self.load_backdrop();
             }
         }
@@ -1378,6 +1384,21 @@ impl Island {
             }
         }
         let action = self.action_at(self.to_logical(p));
+        if let (Some((Action::Hue(_), from)), Some(Action::Hue(hue)), true) =
+            (self.pane.pressed, action, left_down)
+        {
+            // The colour follows the pointer. It is saved when the button comes up.
+            self.pane.pressed = Some((Action::Hue(hue), from));
+            if self.state.look.hue != hue {
+                self.state.act(Action::Hue(hue), now());
+                self.each(|i| {
+                    i.pane.dirty = true;
+                    i.load_backdrop();
+                });
+                self.update();
+                self.refresh();
+            }
+        }
         if action != self.pane.pointer {
             self.set_pointer(action);
             self.refresh();
@@ -1407,7 +1428,10 @@ impl Island {
         self.refresh();
         let (pressed, _) = self.pane.pressed.take()?;
         if self.action_at(self.to_logical(p)) != Some(pressed) {
-            return None;
+            return match pressed {
+                Action::Hue(_) => self.save(),
+                _ => None,
+            };
         }
         let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
@@ -1425,9 +1449,11 @@ impl Island {
             self.keep_screens();
             self.settle();
         }
-        if style != self.state.look.style || matches!(pressed, Action::Choose(..)) {
+        if style != self.state.look.style || matches!(pressed, Action::Choose(..) | Action::Hue(_)) {
             self.each(|i| {
-                if i.state.look.style != style {
+                i.follow_screen();
+                let look = &i.state.look;
+                if look.style != style || !look.is_glass() && look.style != Style::Picture {
                     i.state.backdrop = None;
                 }
                 i.load_backdrop();
@@ -1465,11 +1491,11 @@ impl Island {
             false => &[],
         };
         let kept = fingerprint(clips);
-        if kept == self.kept {
+        if kept == self.kept.0 {
             return None;
         }
         match settings::save_clips(clips) {
-            Ok(()) => self.kept = kept,
+            Ok(()) => self.kept.0 = kept,
             // Whoever clears the history has to know that it is still there.
             Err(error) if clips.is_empty() => {
                 return Some(Later::Message(format!(
@@ -1477,6 +1503,28 @@ impl Island {
                 )));
             }
             // The next copy tries again.
+            Err(_) => {}
+        }
+        None
+    }
+
+    /// The same for the past notifications.
+    fn keep_notices(&mut self) -> Option<Later> {
+        let notices = match self.state.look.yes(Choice::Notices) {
+            true => &self.state.notices[..],
+            false => &[],
+        };
+        let kept = fingerprint(notices);
+        if kept == self.kept.1 {
+            return None;
+        }
+        match settings::save_notices(notices, &self.state.icons) {
+            Ok(()) => self.kept.1 = kept,
+            Err(error) if notices.is_empty() => {
+                return Some(Later::Message(format!(
+                    "The saved notifications could not be deleted.\n\n{error}"
+                )));
+            }
             Err(_) => {}
         }
         None
@@ -1511,9 +1559,10 @@ impl Island {
             page: self.state.page,
             apps: self.state.apps.clone(),
         };
-        let clips = self.keep_clips();
+        let failed = self.keep_clips();
+        let failed = self.keep_notices().or(failed);
         let Err(error) = settings.save() else {
-            return clips;
+            return failed;
         };
         Some(Later::Message(format!(
             "The settings could not be saved.\n\n{error}"
@@ -1615,7 +1664,7 @@ impl Island {
             UiEvent::Glass(image) => {
                 self.pane.glazing = false;
                 // The person may have chosen something else meanwhile.
-                if let Some(image) = image.filter(|_| self.state.look.style.is_glass()) {
+                if let Some(image) = image.filter(|_| self.state.look.is_glass()) {
                     self.set_backdrop(image);
                 }
                 return None;
@@ -1806,10 +1855,10 @@ impl Island {
     }
 }
 
-/// Tells whether the clipboard history has changed, without a second copy of it.
-fn fingerprint(clips: &[String]) -> u64 {
+/// Tells whether a history has changed, without a second copy of it.
+fn fingerprint(all: &[impl Hash]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    clips.hash(&mut hasher);
+    all.hash(&mut hasher);
     hasher.finish()
 }
 

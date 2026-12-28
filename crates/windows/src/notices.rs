@@ -3,6 +3,7 @@
 //! them takes a lot of memory, so that happens in a separate process.
 
 use crate::calendar::now;
+use crate::settings::{read_image, write_image};
 use crate::system::{Notify, UiEvent, decode};
 use crate::web;
 use island_core::canvas::Image;
@@ -26,6 +27,8 @@ pub const WM_NOTICE: u32 = WM_APP + 5;
 /// What counts as having just arrived, in milliseconds.
 const FRESH: u64 = 10_000;
 const ICON_SIDE: u32 = 72;
+/// Letters of one text. Windows shows far fewer itself.
+const LENGTH: usize = 2_000;
 
 // These have no public names. The programs of others have relied on them since
 // Windows 10, and without them the island just stays silent.
@@ -124,8 +127,10 @@ pub struct Heard {
     pub title: String,
     pub text: String,
     pub icon: Option<Image>,
-    /// It has just arrived, and nobody asked for silence.
+    /// It has just arrived.
     pub fresh: bool,
+    /// Somebody asked for silence.
+    pub quiet: bool,
 }
 
 /// Looks which notifications there are. `first` is for getting to know the apps only.
@@ -140,20 +145,15 @@ pub fn look(notify: Notify, first: bool, asked: bool) {
 fn parse(line: &str) -> Option<Heard> {
     let v: Value = serde_json::from_str(line).ok()?;
     let text = |key: &str| v[key].as_str().unwrap_or_default().to_string();
-    let icon = || {
-        let (w, h) = (v["w"].as_u64()? as usize, v["h"].as_u64()? as usize);
-        let pixel = |i| u32::from_str_radix(v["icon"].as_str()?.get(i * 8..i * 8 + 8)?, 16).ok();
-        let px = (0..w * h).map(pixel).collect::<Option<Vec<u32>>>()?;
-        Some(Image { w, h, px })
-    };
     Some(Heard {
         id: v["id"].as_u64()? as u32,
         app: text("app"),
         name: text("name"),
         title: text("title"),
         text: text("text"),
-        icon: icon(),
+        icon: read_image(&v),
         fresh: v["fresh"].as_bool().unwrap_or(false),
+        quiet: v["quiet"].as_bool().unwrap_or(false),
     })
 }
 
@@ -176,12 +176,12 @@ fn list(first: bool) -> Result<String> {
         let mut arrived = false;
         for one in listener.GetNotificationsAsync(NotificationKinds::Toast)?.join()? {
             // Some have lost their app, for example after it was removed.
-            if let Ok((line, fresh)) = describe(&one, first || quiet) {
+            if let Ok((line, fresh)) = describe(&one, first, quiet) {
                 arrived |= fresh;
                 lines.push((one.Id()?, line));
             }
         }
-        if arrived || quiet {
+        if arrived {
             break;
         }
         std::thread::sleep(Duration::from_millis(120));
@@ -191,11 +191,11 @@ fn list(first: bool) -> Result<String> {
 }
 
 /// One line about a notification, and whether it is news.
-fn describe(one: &UserNotification, silent: bool) -> Result<(String, bool)> {
+fn describe(one: &UserNotification, first: bool, quiet: bool) -> Result<(String, bool)> {
     /// From 1601, where Windows starts counting, to 1970.
     const EPOCH: i64 = 11_644_473_600_000;
     let created = (one.CreationTime()?.universal_time / 10_000 - EPOCH).max(0) as u64;
-    let fresh = !silent && now().saturating_sub(created) < FRESH;
+    let fresh = !first && now().saturating_sub(created) < FRESH;
     let app = one.AppInfo()?;
     let shown = app.DisplayInfo()?;
     let mut v = json!({
@@ -203,6 +203,7 @@ fn describe(one: &UserNotification, silent: bool) -> Result<(String, bool)> {
         "app": app.AppUserModelId()?.to_string_lossy(),
         "name": shown.DisplayName()?.to_string_lossy(),
         "fresh": fresh,
+        "quiet": quiet,
     });
     // What the others say is nobody's business.
     if fresh {
@@ -211,27 +212,25 @@ fn describe(one: &UserNotification, silent: bool) -> Result<(String, bool)> {
         let mut texts = Vec::new();
         for text in binding.GetTextElements()? {
             let text = text.Text()?.to_string_lossy();
-            let words: Vec<&str> = text.split_whitespace().collect();
-            // The island shows one line.
-            texts.push(words.join(" ").chars().take(120).collect::<String>());
+            let start: String = text.chars().take(LENGTH).collect();
+            // Its lines stay apart, without the spaces around them.
+            let lines = start
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "));
+            let lines: Vec<String> = lines.filter(|l| !l.is_empty()).collect();
+            texts.push(lines.join("\n"));
         }
         texts.retain(|t| !t.is_empty());
         let mut texts = texts.into_iter();
         v["title"] = texts.next().unwrap_or_default().into();
-        v["text"] = texts.collect::<Vec<_>>().join(" ").into();
+        v["text"] = texts.collect::<Vec<_>>().join("\n").into();
         let side = Size {
             Width: 48.0,
             Height: 48.0,
         };
         let logo = shown.GetLogo(side).and_then(|l| l.OpenReadAsync()?.join());
         if let Ok(icon) = logo.and_then(|l| decode(&l, ICON_SIDE)) {
-            (v["w"], v["h"]) = (icon.w.into(), icon.h.into());
-            v["icon"] = icon
-                .px
-                .iter()
-                .map(|p| format!("{p:08x}"))
-                .collect::<String>()
-                .into();
+            write_image(&mut v, &icon);
         }
     }
     Ok((v.to_string(), fresh))

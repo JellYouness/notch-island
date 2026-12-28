@@ -9,7 +9,7 @@ use island_core::calendar::{Feed, Meeting};
 use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::feature::Feature;
-use island_core::look::{Choice, Style};
+use island_core::look::{Choice, Look, Style};
 use island_core::motion::{Feel, Spring};
 use island_core::notes::Edit;
 use island_core::state::{Action, Level, List, Media, Page, Profile, Shape, State, Tab, Track, Updates};
@@ -82,7 +82,7 @@ fn main() -> std::io::Result<()> {
         let pointer = scene(&mut state);
         state.keys = state.wanted_keys();
         lay_out(&mut state, &mut lines);
-        state.backdrop = sheet.behind(state.look.style).map(Into::into);
+        state.backdrop = sheet.behind(&state.look).map(Into::into);
         let frame = frame(state.shape(NOW), pointer, state.page);
         sheet.draw(|canvas| {
             draw(&state, &frame, None, &mut lines, canvas);
@@ -207,11 +207,11 @@ impl Sheet {
         }
     }
 
-    fn behind(&self, style: Style) -> Option<Image> {
+    fn behind(&self, look: &Look) -> Option<Image> {
         let (w, h) = ((BACKDROP.0 * SCALE) as usize, (BACKDROP.1 * SCALE) as usize);
         let left = (CELL.0 - w) / 2;
         let px = (0..w * h).map(|i| self.page(left + i % w, i / w)).collect();
-        style.is_glass().then(|| style.glaze(&Image { w, h, px }, SCALE))
+        look.is_glass().then(|| look.glaze(&Image { w, h, px }, SCALE))
     }
 
     fn draw(&mut self, f: impl FnOnce(&mut Canvas)) {
@@ -395,7 +395,7 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 53] {
+fn scenes() -> [Scene; 63] {
     use serde_json::json;
     [
         |s| {
@@ -476,6 +476,63 @@ fn scenes() -> [Scene; 53] {
                 None,
                 NOW,
             );
+            None
+        },
+        |s| {
+            messages(s);
+            None
+        },
+        |s| {
+            messages(s);
+            s.alerts.clear();
+            open(s, Page::Notices);
+            Some(Action::Notice(1))
+        },
+        |s| {
+            messages(s);
+            s.alerts.clear();
+            open(s, Page::Notices);
+            s.act(Action::Notice(0), NOW);
+            Some(Action::NoticeCopy)
+        },
+        |s| {
+            messages(s);
+            s.alerts.clear();
+            open(s, Page::Home);
+            None
+        },
+        |s| {
+            s.look.style = Style::Own;
+            open(s, Page::Settings);
+            None
+        },
+        |s| {
+            s.look.style = Style::Own;
+            s.look.hue = 42;
+            s.look.choose(Choice::Finish, 1);
+            open(s, Page::Settings);
+            None
+        },
+        |s| {
+            s.look.style = Style::Own;
+            s.look.hue = 20;
+            s.look.choose(Choice::Finish, 2);
+            open(s, Page::Home);
+            None
+        },
+        |s| {
+            s.look.style = Style::Aurora;
+            open(s, Page::Focus);
+            None
+        },
+        |s| {
+            s.look.style = Style::Ocean;
+            open(s, Page::Focus);
+            None
+        },
+        |s| {
+            s.look.style = Style::Rose;
+            open(s, Page::Focus);
             None
         },
         |s| {
@@ -668,7 +725,7 @@ fn scenes() -> [Scene; 53] {
             let files = [
                 "C:\\Invoice December.pdf",
                 "C:\\logo-final.png",
-                "C:\\notes.md",
+                "C:\notes.md",
                 "C:\\intro.mp4",
                 "C:\\Budget.xlsx",
             ];
@@ -736,4 +793,27 @@ fn scenes() -> [Scene; 53] {
             None
         },
     ]
+}
+
+fn messages(s: &mut State) {
+    let icon = s.art.as_ref().map(|a| Image {
+        w: a.w,
+        h: a.h,
+        px: a.px.clone(),
+    });
+    for app in ["WhatsApp", "Outlook", "Slack", "Bank"] {
+        s.meet(app, app);
+    }
+    let code = "Your sign-in code is 482 913. It works for ten minutes. Never share it with anybody.";
+    s.notify("Bank", "Atlas Bank", code, None, NOW - 700 * MINUTE);
+    let build = "The build on main has finished";
+    s.notify("Slack", "deploys", build, None, NOW - 90 * MINUTE);
+    let long = "Good morning everyone, a short summary of yesterday:\nThe client liked the second design and wants the first version in March. They also asked for a price before the end of this week, so please send me your hours today.\nThank you!";
+    s.notify(
+        "Outlook",
+        "Karim Bennani: Notes from the meeting with the client in Casablanca",
+        long,
+        icon,
+        NOW,
+    );
 }

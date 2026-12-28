@@ -1,13 +1,14 @@
 //! What survives a restart: the paths on the shelf, the look and the calendars.
 //! Their links give read access to them, so these are stored encrypted for
-//! this Windows account. So is the clipboard history, in a file of its own, which
-//! is there only while the person wants it kept.
+//! this Windows account. So are the clipboard history and the past notifications,
+//! each in a file of its own, which is there only while the person wants it kept.
 
 use island_core::calendar::{CALENDARS, Calendar, name_of};
+use island_core::canvas::Image;
 use island_core::feature::Features;
 use island_core::look::Look;
 use island_core::notes::Note;
-use island_core::state::{App, Focus, Page, Run};
+use island_core::state::{App, Focus, Notice, Page, Run};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -43,6 +44,7 @@ fn path(file: &str) -> std::io::Result<PathBuf> {
 
 const SETTINGS: &str = "settings.json";
 const CLIPS: &str = "clipboard.bin";
+const NOTICES: &str = "notifications.bin";
 
 /// Replaces a file in one step, so a crash cannot leave half of it behind.
 pub fn write_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -160,21 +162,83 @@ impl Settings {
 
 /// The clipboard history of the last time.
 pub fn load_clips() -> Vec<String> {
-    let bytes = path(CLIPS).and_then(std::fs::read).unwrap_or_default();
-    let text = unprotect(bytes).unwrap_or_default();
-    serde_json::from_slice(&text).unwrap_or_default()
+    serde_json::from_slice(&load_secret(CLIPS)).unwrap_or_default()
 }
 
 /// Without any the file goes away too.
 pub fn save_clips(clips: &[String]) -> std::io::Result<()> {
-    let path = path(CLIPS)?;
-    if clips.is_empty() {
+    save_secret(CLIPS, (!clips.is_empty()).then(|| json!(clips)))
+}
+
+/// The past notifications, and the pictures of their apps.
+pub fn load_notices() -> (Vec<Notice>, Vec<(String, Image)>) {
+    let v: Value = serde_json::from_slice(&load_secret(NOTICES)).unwrap_or_default();
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let notice = |v: Value| {
+        let text = |key: &str| v[key].as_str().map(String::from);
+        Some(Notice {
+            app: text("app")?,
+            name: text("name")?,
+            title: text("title")?,
+            text: text("text")?,
+            at: v["at"].as_u64()?,
+        })
+    };
+    let icon = |v: Value| Some((v["app"].as_str()?.into(), read_image(&v)?));
+    (
+        list(&v["all"]).into_iter().filter_map(notice).collect(),
+        list(&v["icons"]).into_iter().filter_map(icon).collect(),
+    )
+}
+
+/// Without any the file goes away too.
+pub fn save_notices(notices: &[Notice], icons: &[(String, Image)]) -> std::io::Result<()> {
+    let notice =
+        |n: &Notice| json!({ "app": n.app, "name": n.name, "title": n.title, "text": n.text, "at": n.at });
+    let icon = |(app, image): &(String, Image)| {
+        let mut v = json!({ "app": app });
+        write_image(&mut v, image);
+        v
+    };
+    let used = icons.iter().filter(|i| notices.iter().any(|n| n.app == i.0));
+    let all = || {
+        json!({
+            "all": notices.iter().map(notice).collect::<Vec<_>>(),
+            "icons": used.map(icon).collect::<Vec<_>>(),
+        })
+    };
+    save_secret(NOTICES, (!notices.is_empty()).then(all))
+}
+
+pub fn write_image(v: &mut Value, image: &Image) {
+    (v["w"], v["h"]) = (image.w.into(), image.h.into());
+    let pixels = image.px.iter().map(|p| format!("{p:08x}"));
+    v["icon"] = pixels.collect::<String>().into();
+}
+
+pub fn read_image(v: &Value) -> Option<Image> {
+    let (w, h) = (v["w"].as_u64()? as usize, v["h"].as_u64()? as usize);
+    let text = v["icon"].as_str()?;
+    let pixel = |i| u32::from_str_radix(text.get(i * 8..i * 8 + 8)?, 16).ok();
+    let px = (0..w * h).map(pixel).collect::<Option<Vec<u32>>>()?;
+    Some(Image { w, h, px })
+}
+
+fn load_secret(file: &str) -> Vec<u8> {
+    let bytes = path(file).and_then(std::fs::read).unwrap_or_default();
+    unprotect(bytes).unwrap_or_default()
+}
+
+/// Replaces an encrypted file, or removes it.
+fn save_secret(file: &str, content: Option<Value>) -> std::io::Result<()> {
+    let path = path(file)?;
+    let Some(content) = content else {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-    }
-    let secret = protect(&serde_json::to_vec(clips)?);
+    };
+    let secret = protect(content.to_string().as_bytes());
     write_file(&path, secret.ok_or_else(std::io::Error::last_os_error)?)
 }
 
