@@ -30,20 +30,9 @@ press CoreServicesUIAgent Done; sleep 2; $hand "$all" "shot 3-done"
 $hand "$all" "shot 4-settings"; wins
 $hand "move 700 500" "scroll -60" "wait 2" "$all" "shot 5-scrolled"
 ui "System Settings" | grep -iE "button|anyway|blocked|jazeera"
-P=$(limit 40 osascript -e 'tell application "System Events" to tell process "System Settings"
-repeat with e in (entire contents of window 1)
-try
-if (role of e) is "AXButton" and ((name of e) contains "Open Anyway" or (description of e) contains "Open Anyway") then
-set p to position of e
-set z to size of e
-return ((item 1 of p) + (item 1 of z) div 2) & " " & ((item 2 of p) + (item 2 of z) div 2)
-end if
-end try
-end repeat
-end tell' 2>&1 | tr -d ','); echo "open anyway at: $P"
-sudo dscl . -passwd /Users/$(whoami) "" "shots-only" 2>&1 | head -2
-case "$P" in [0-9]*) $hand "move $P" "click" "wait 4" "$all" "shot 6-anyway"; wins; ui CoreServicesUIAgent
-press CoreServicesUIAgent "Open Anyway"; sleep 4; $hand "$all" "shot 7-password"; wins;; esac
+$hand "move 789 402" "click" "wait 5" "$all" "shot 6-anyway"; wins; ui CoreServicesUIAgent
+press CoreServicesUIAgent "Open Anyway"; sleep 5; $hand "$all" "shot 7-password"; wins
+$hand "key 53" "wait 1"
 osascript -e 'tell application "System Settings" to quit' & sleep 2
 xattr -d com.apple.quarantine "Jazeera Notch.app"; (open "Jazeera Notch.app" &); sleep 6
 $hand "$all" "shot 8-move"; wins
