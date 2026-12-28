@@ -2,7 +2,7 @@
 
 use crate::calendar::{self, now, utc_offset_minutes};
 use crate::screens::{self, Screen};
-use crate::settings::Settings;
+use crate::settings::{self, Settings};
 use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
@@ -21,6 +21,7 @@ use island_core::view::{
     tab_bar, targets, wave_spot,
 };
 use std::cell::{Cell, RefCell};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -278,6 +279,10 @@ struct Island {
     animate: bool,
     /// A menu, message or drag of our own is open, so the pointer may wander.
     busy: bool,
+    /// Which clipboard history is in its file.
+    kept: u64,
+    /// The page in the settings file.
+    left_on: Page,
     clipboard_tries: u32,
     /// Shelf files whose picture was asked for, and for which scale. Not every file
     /// has one.
@@ -392,6 +397,16 @@ fn start(updated: bool) -> Result<()> {
         state.has_picture = settings.picture.is_some();
         state.features = settings.features;
         state.notes.all = settings.notes;
+        state.notes.plain = settings.plain;
+        state.focus = settings.focus.resume(now());
+        if state.look.reopens() {
+            state.page = settings.page;
+        }
+        if state.look.keeps_clips() {
+            state.clips = settings::load_clips();
+        }
+        state.clear_features();
+        let kept = fingerprint(&state.clips);
         state.apps = settings.apps;
         state.calendars = settings.calendars;
         let island = Island {
@@ -418,6 +433,8 @@ fn start(updated: bool) -> Result<()> {
             dragging: None,
             busy: false,
             clipboard_tries: 0,
+            kept,
+            left_on: settings.page,
             pictured: (Vec::new(), 0.0),
             picture: settings.picture,
             offer: None,
@@ -437,6 +454,7 @@ fn start(updated: bool) -> Result<()> {
             i.update();
         });
         with(|i| claude::refresh(&i.profiles));
+        startup::follow();
         update::look(notify, false);
         SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_MS, None);
 
@@ -1337,6 +1355,7 @@ impl Island {
             if !moved {
                 // Small while it is carried, so that its place is easy to see.
                 self.dragging = Some((from, true));
+                // Back to the same page once it is there.
                 self.set_hovered(false);
             }
             self.drag_to(at);
@@ -1393,6 +1412,9 @@ impl Island {
         let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
         self.keep_answered(&effect);
+        if let Action::ClipCopy(_) = pressed {
+            self.keep_clips();
+        }
         if let Action::Feature(_) = pressed {
             self.switch_features();
         }
@@ -1436,7 +1458,45 @@ impl Island {
         }
     }
 
-    fn save(&self) -> Option<Later> {
+    /// Brings the file with the clipboard history up to date.
+    fn keep_clips(&mut self) -> Option<Later> {
+        let clips = match self.state.look.keeps_clips() {
+            true => &self.state.clips[..],
+            false => &[],
+        };
+        let kept = fingerprint(clips);
+        if kept == self.kept {
+            return None;
+        }
+        match settings::save_clips(clips) {
+            Ok(()) => self.kept = kept,
+            // Whoever clears the history has to know that it is still there.
+            Err(error) if clips.is_empty() => {
+                return Some(Later::Message(format!(
+                    "The saved clipboard history could not be deleted.\n\n{error}"
+                )));
+            }
+            // The next copy tries again.
+            Err(_) => {}
+        }
+        None
+    }
+
+    /// Before the program ends: keeps what is not saved yet.
+    fn finish(&mut self) {
+        let written = self.state.stop_writing().is_some();
+        if written || self.moved_on() {
+            self.save();
+        }
+    }
+
+    /// The island was left on another page than the settings say.
+    fn moved_on(&self) -> bool {
+        self.state.look.reopens() && self.state.page != self.left_on
+    }
+
+    fn save(&mut self) -> Option<Later> {
+        self.left_on = self.state.page;
         let settings = Settings {
             shelf: self.state.shelf.clone(),
             calendars: self.state.calendars.clone(),
@@ -1446,9 +1506,15 @@ impl Island {
             profiles: self.profiles.clone(),
             features: self.state.features,
             notes: self.state.notes.all.clone(),
+            plain: self.state.notes.plain,
+            focus: self.state.focus.clone(),
+            page: self.state.page,
             apps: self.state.apps.clone(),
         };
-        let error = settings.save().err()?;
+        let clips = self.keep_clips();
+        let Err(error) = settings.save() else {
+            return clips;
+        };
         Some(Later::Message(format!(
             "The settings could not be saved.\n\n{error}"
         )))
@@ -1479,7 +1545,11 @@ impl Island {
                 if inside && self.pane.hover_pending {
                     self.set_hovered(true);
                 } else if !inside && !self.state.notes.writing {
+                    self.state.leave();
                     self.set_hovered(false);
+                    if self.moved_on() {
+                        return self.save();
+                    }
                 }
             }
             _ => {}
@@ -1495,6 +1565,7 @@ impl Island {
         match clipboard::read(self.pane.hwnd, false) {
             Ok(Some(text)) if !is_calendar(&text) => {
                 self.state.add_clip(text);
+                self.keep_clips();
                 self.update();
             }
             Ok(_) => {}
@@ -1735,6 +1806,13 @@ impl Island {
     }
 }
 
+/// Tells whether the clipboard history has changed, without a second copy of it.
+fn fingerprint(clips: &[String]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    clips.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The screen that the window in front covers completely.
 fn covered_area() -> Option<RECT> {
     let mut r = RECT::default();
@@ -1754,6 +1832,8 @@ pub fn drag_over(hwnd: HWND, inside: bool) -> bool {
         i.state.dragging = accept;
         if accept {
             i.state.show(Page::Shelf);
+        } else if !i.state.hovered {
+            i.state.leave();
         }
         i.update();
         accept
@@ -1768,6 +1848,7 @@ pub fn is_dragging(hwnd: HWND) -> bool {
 pub fn dropped(hwnd: HWND, paths: Vec<String>) {
     let later = at(hwnd, |i| {
         i.state.add_files(paths);
+        i.state.show(Page::Shelf);
         i.set_hovered(true);
         i.save()
     });
@@ -1942,13 +2023,12 @@ fn menu(hwnd: HWND) -> Option<Later> {
     };
     match chosen {
         MENU_CALENDAR => use_calendar(hwnd),
-        MENU_CLEAR => {
-            with(|i| {
-                i.state.clear_clips();
-                i.update();
-            });
-            None
-        }
+        MENU_CLEAR => with(|i| {
+            i.state.clear_clips();
+            i.update();
+            i.save()
+        })
+        .flatten(),
         MENU_UPDATE if offered.is_some() => Some(Later::Offer),
         MENU_UPDATE => {
             update::look(Notify::new(root()), true);
@@ -2204,7 +2284,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             None
         }
+        WM_ENDSESSION if hwnd == root() && wp.0 != 0 => {
+            with(Island::finish);
+            None
+        }
         WM_DESTROY if hwnd == root() => {
+            with(Island::finish);
             // SAFETY: undoes what `start` registered.
             unsafe {
                 let _ = RevokeDragDrop(hwnd);

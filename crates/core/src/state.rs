@@ -243,6 +243,34 @@ pub enum Page {
     Settings,
 }
 
+impl Page {
+    /// Its name in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Page::Home => "Music",
+            Page::Calendar => "Calendar",
+            Page::Shelf => "Shelf",
+            Page::Clipboard => "Clipboard",
+            Page::Notes => "Notes",
+            Page::Focus => "Focus",
+            Page::Settings => "Settings",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        let all = [
+            Page::Home,
+            Page::Calendar,
+            Page::Shelf,
+            Page::Clipboard,
+            Page::Notes,
+            Page::Focus,
+            Page::Settings,
+        ];
+        all.into_iter().find(|p| p.name() == name)
+    }
+}
+
 /// A part of the settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Tab {
@@ -350,6 +378,8 @@ pub enum Action {
     NoteRemove(usize),
     CheckUpdate,
     Startup,
+    /// Keep the clipboard history after a restart, or no longer.
+    KeepClips,
     Feature(Feature),
     /// Opens a list of the settings, or leaves it.
     List(Option<List>),
@@ -479,6 +509,7 @@ pub enum Run {
     Paused { left: u64 },
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Focus {
     pub on_break: bool,
     pub minutes: u64,
@@ -510,6 +541,27 @@ impl Focus {
             Run::Stopped => self.length(),
             Run::Running { ends } => ends.saturating_sub(now),
             Run::Paused { left } => left,
+        }
+    }
+
+    /// How it goes on after a restart. The time went on meanwhile, and if it ran out
+    /// there is nobody left to tell.
+    pub fn resume(self, now: u64) -> Self {
+        let minutes = self.minutes.clamp(5, 120);
+        let longest = MINUTE * minutes.max(BREAK_MINUTES);
+        match self.run {
+            Run::Running { ends } if ends <= now || ends > now + longest => Self {
+                minutes,
+                ..Default::default()
+            },
+            Run::Paused { left } => Self {
+                minutes,
+                run: Run::Paused {
+                    left: left.min(longest),
+                },
+                ..self
+            },
+            _ => Self { minutes, ..self },
         }
     }
 
@@ -1273,6 +1325,14 @@ impl State {
         self.scroll = 0;
     }
 
+    /// The pointer has left, and the island closes. Next time it opens on the music,
+    /// unless the person wants it back as it was.
+    pub fn leave(&mut self) {
+        if !self.look.reopens() {
+            self.show(Page::Home);
+        }
+    }
+
     /// Length, visible rows and items in a row.
     fn length(&self) -> (usize, usize, usize) {
         match self.page {
@@ -1396,7 +1456,10 @@ impl State {
                     Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
                     Source::Meeting(link) => return link.map(Effect::OpenUrl),
                     Source::App(id) => return Some(Effect::OpenUrl(format!("shell:AppsFolder\\{id}"))),
-                    Source::Focus => self.focus.toggle(now),
+                    Source::Focus => {
+                        self.focus.toggle(now);
+                        return Some(Effect::Save);
+                    }
                     Source::Update if tone == Tone::Info => return Some(Effect::Update),
                     _ => {}
                 }
@@ -1408,10 +1471,10 @@ impl State {
                 return effect;
             }
             Action::PlainNotes(plain) => {
-                let effect = self.stop_writing();
+                self.stop_writing();
                 self.notes.plain = plain;
                 self.scroll = 0;
-                return effect;
+                return Some(Effect::Save);
             }
             Action::Write => self.notes.writing = true,
             Action::NoteOpen(row) => {
@@ -1464,8 +1527,15 @@ impl State {
                 return self.calendars.get(i).map(|c| Effect::ForgetCalendar(c.id));
             }
             Action::Event(row) => return self.event(row)?.link.clone().map(Effect::OpenUrl),
-            Action::ForgetClips => self.clear_clips(),
+            Action::ForgetClips => {
+                self.clear_clips();
+                return Some(Effect::Save);
+            }
             Action::Startup => return Some(Effect::Startup),
+            Action::KeepClips => {
+                self.look.choose(Choice::Clips, self.look.keeps_clips() as usize);
+                return Some(Effect::Save);
+            }
             Action::List(list) => {
                 if self.page != Page::Settings {
                     self.show(Page::Settings);
@@ -1533,17 +1603,27 @@ impl State {
                 *chosen = !*chosen;
                 return Some(Effect::Save);
             }
-            Action::FocusToggle => self.focus.toggle(now),
+            Action::FocusToggle => {
+                self.focus.toggle(now);
+                return Some(Effect::Save);
+            }
             Action::FocusReset => {
                 self.focus = Focus {
                     minutes: self.focus.minutes,
                     ..Default::default()
                 };
+                return Some(Effect::Save);
             }
             // The length can only be set while its buttons are on show.
             Action::FocusShorter | Action::FocusLonger if !self.focus.adjustable() => {}
-            Action::FocusShorter => self.focus.minutes = self.focus.minutes.saturating_sub(5).max(5),
-            Action::FocusLonger => self.focus.minutes = (self.focus.minutes + 5).min(120),
+            Action::FocusShorter => {
+                self.focus.minutes = self.focus.minutes.saturating_sub(5).max(5);
+                return Some(Effect::Save);
+            }
+            Action::FocusLonger => {
+                self.focus.minutes = (self.focus.minutes + 5).min(120);
+                return Some(Effect::Save);
+            }
         }
         None
     }
@@ -2327,5 +2407,35 @@ mod tests {
             matches!(s.shape(9_100), Shape::Open { .. }),
             "a question matters more"
         );
+    }
+
+    #[test]
+    fn it_opens_on_the_music_or_where_it_was_left() {
+        let mut s = State::default();
+        s.show(Page::Notes);
+        s.leave();
+        assert_eq!(s.page, Page::Home);
+        s.act(Action::Choose(Choice::Opens, 1), 0);
+        s.show(Page::Focus);
+        s.leave();
+        assert_eq!(s.page, Page::Focus);
+        for page in State::pages(Features::default()) {
+            assert_eq!(Page::named(page.name()), Some(page));
+        }
+    }
+
+    #[test]
+    fn a_timer_goes_on_after_a_restart() {
+        let mut focus = Focus {
+            minutes: 50,
+            ..Default::default()
+        };
+        focus.toggle(MINUTE);
+        assert_eq!(focus.clone().resume(11 * MINUTE).left(11 * MINUTE), 40 * MINUTE);
+        // It ran out while the computer was off.
+        let over = focus.clone().resume(60 * MINUTE);
+        assert_eq!((over.run, over.minutes), (Run::Stopped, 50));
+        focus.toggle(11 * MINUTE);
+        assert_eq!(focus.clone().resume(900 * MINUTE), focus);
     }
 }

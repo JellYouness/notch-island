@@ -580,6 +580,7 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     Row::Find => add(line(PROFILE_H), Action::FindProfile),
                     Row::Errand(action) => add(row_button(), action),
                     Row::Startup => add(line(AGENT_H), Action::Startup),
+                    Row::KeepClips => add(line(CHOICE_H), Action::KeepClips),
                     Row::Feature(feature) => add(line(ROW_H), Action::Feature(feature)),
                     Row::List(list) => add(line(AGENT_H), Action::List(Some(list))),
                     Row::BackFrom(_) => add(line(BACK_H), Action::List(None)),
@@ -683,6 +684,8 @@ enum Row {
     Errand(Action),
     /// Whether the island starts with Windows.
     Startup,
+    /// Whether the clipboard history outlives a restart.
+    KeepClips,
     /// Whether this feature is on.
     Feature(Feature),
     Note(Agent),
@@ -701,7 +704,7 @@ impl Row {
     fn height(self) -> f32 {
         match self {
             Row::Styles => STYLES_H,
-            Row::Choice(_) => CHOICE_H,
+            Row::Choice(_) | Row::KeepClips => CHOICE_H,
             Row::Screens => SCREENS_H,
             Row::Agent(_) | Row::Startup | Row::List(_) => AGENT_H,
             Row::Feature(_) => ROW_H,
@@ -724,7 +727,12 @@ impl Row {
     /// Where the text begins, and with it the line that separates it from the row above.
     fn indent(self) -> f32 {
         match self {
-            Row::Agent(_) | Row::Errand(_) | Row::Startup | Row::List(_) | Row::Feature(_) => LABEL_X,
+            Row::Agent(_)
+            | Row::Errand(_)
+            | Row::Startup
+            | Row::KeepClips
+            | Row::List(_)
+            | Row::Feature(_) => LABEL_X,
             Row::Profile(_) | Row::Find | Row::App(_) | Row::Calendar(_) | Row::AddCalendar => PROFILE_X,
             _ => EDGE,
         }
@@ -739,6 +747,7 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             Row::Gap,
             Row::Choice(Choice::Shape),
             Row::Choice(Choice::Music),
+            Row::Choice(Choice::Opens),
         ],
         (Tab::Place, _) if body.screens > 0 => vec![Row::Choice(Choice::Place), Row::Screens],
         (Tab::Place, _) => vec![Row::Choice(Choice::Place)],
@@ -773,6 +782,7 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
                 (Feature::Notifications, Row::List(List::Apps)),
                 (Feature::Meetings, Row::List(List::Calendars)),
                 (Feature::Clipboard, Row::Errand(Action::ForgetClips)),
+                (Feature::Clipboard, Row::KeepClips),
             ] {
                 if body.features.on(feature) {
                     rows.push(row);
@@ -2450,6 +2460,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 Row::Find => self.add("Add a profile...", Action::FindProfile),
                 Row::Errand(action) => self.errand(action),
                 Row::Startup => self.startup(),
+                Row::KeepClips => self.keep_clips(),
                 Row::Feature(feature) => self.feature(feature, body.features.on(feature)),
                 Row::Note(agent) => self.note(agent),
                 Row::Gap => {}
@@ -2756,6 +2767,14 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.switch(middle, on, action);
     }
 
+    fn keep_clips(&mut self) {
+        let (action, on) = (Action::KeepClips, self.state.look.keeps_clips());
+        self.highlight(CHOICE_H, action);
+        let (label, middle) = (Choice::Clips.label(), CHOICE_H / 2.0);
+        self.text(label, LABEL_X, middle, 13.0, Weight::Regular, WHITE, 200.0);
+        self.switch(middle, on, action);
+    }
+
     /// At the end of a row.
     fn switch(&mut self, middle: f32, on: bool, action: Action) {
         let (x, y) = (OPEN_W - EDGE - 37.0, middle - 11.0);
@@ -2823,8 +2842,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             _ => {
                 let detail = match self.state.clips.len() {
                     0 => "Nothing copied yet".into(),
-                    1 => "1 text, kept in memory only".into(),
-                    n => format!("{n} texts, kept in memory only"),
+                    1 => "1 text".into(),
+                    n => format!("{n} texts"),
                 };
                 ("Clipboard history", detail, "Clear")
             }

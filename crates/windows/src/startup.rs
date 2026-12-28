@@ -17,6 +17,20 @@ pub fn on() -> bool {
     listed && refused.is_none_or(|v| v[0] & 1 == 0)
 }
 
+/// This copy of the program takes the place of the one that Windows starts, which may
+/// be an older one that was downloaded before.
+pub fn follow() {
+    let run = Key::open(HKEY_CURRENT_USER, RUN, KEY_READ | KEY_SET_VALUE);
+    if let Some(run) = run.filter(|k| k.has(NAME)) {
+        let _ = run.write(NAME, &command());
+    }
+}
+
+fn command() -> String {
+    let program = std::env::current_exe().unwrap_or_default();
+    format!("\"{}\"", program.display())
+}
+
 pub fn set(on: bool) -> Result<()> {
     let open = |path| Key::open(HKEY_CURRENT_USER, path, KEY_READ | KEY_SET_VALUE);
     let Some(run) = open(RUN) else {
@@ -26,8 +40,7 @@ pub fn set(on: bool) -> Result<()> {
         approved.remove(NAME)?;
     }
     if on {
-        let program = std::env::current_exe().unwrap_or_default();
-        run.write(NAME, &format!("\"{}\"", program.display()))
+        run.write(NAME, &command())
     } else if run.has(NAME) {
         run.remove(NAME)
     } else {

@@ -1,12 +1,13 @@
 //! What survives a restart: the paths on the shelf, the look and the calendars.
 //! Their links give read access to them, so these are stored encrypted for
-//! this Windows account. Clipboard history is never written to disk.
+//! this Windows account. So is the clipboard history, in a file of its own, which
+//! is there only while the person wants it kept.
 
 use island_core::calendar::{CALENDARS, Calendar, name_of};
 use island_core::feature::Features;
 use island_core::look::Look;
 use island_core::notes::Note;
-use island_core::state::App;
+use island_core::state::{App, Focus, Page, Run};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -26,20 +27,25 @@ pub struct Settings {
     pub profiles: Vec<String>,
     pub features: Features,
     pub notes: Vec<Note>,
+    /// The notes were on show, not the things to do.
+    pub plain: bool,
+    pub focus: Focus,
+    /// The page the island was left on.
+    pub page: Page,
     /// The apps that have sent notifications.
     pub apps: Vec<App>,
 }
 
-fn path() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("NotchIsland")
-            .join("settings.json"),
-    )
+fn path(file: &str) -> std::io::Result<PathBuf> {
+    let folder = std::env::var_os("APPDATA").ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
+    Ok(PathBuf::from(folder).join("NotchIsland").join(file))
 }
 
+const SETTINGS: &str = "settings.json";
+const CLIPS: &str = "clipboard.bin";
+
 /// Replaces a file in one step, so a crash cannot leave half of it behind.
-pub fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     // Follow links, so that a settings file kept elsewhere is not replaced by a copy.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(folder) = path.parent() {
@@ -47,14 +53,14 @@ pub fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
     }
     let mut name = path.clone().into_os_string();
     name.push(".new");
-    std::fs::write(&name, text)?;
+    std::fs::write(&name, content)?;
     std::fs::rename(&name, &path)
 }
 
 impl Settings {
     pub fn load() -> Self {
-        let text = path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
+        let text = path(SETTINGS)
+            .and_then(std::fs::read_to_string)
             .unwrap_or_default();
         let v: Value = serde_json::from_str(&text).unwrap_or_default();
         let strings = |v: &Value| -> Vec<String> {
@@ -85,6 +91,16 @@ impl Settings {
                 ..Default::default()
             })
         };
+        let f = &v["focus"];
+        let focus = Focus {
+            on_break: f["break"].as_bool().unwrap_or_default(),
+            minutes: f["minutes"].as_u64().unwrap_or(Focus::default().minutes),
+            run: match (f["ends"].as_u64(), f["left"].as_u64()) {
+                (Some(ends), _) => Run::Running { ends },
+                (_, Some(left)) => Run::Paused { left },
+                _ => Run::Stopped,
+            },
+        };
         // Up to 0.7 there was only one, without a name.
         let first = v["calendar"].as_str().and_then(decrypt).map(|link| Calendar {
             id: 1,
@@ -107,12 +123,20 @@ impl Settings {
             profiles: strings(&v["profiles"]),
             features: Features::decode(&strings(&v["off"])),
             notes: list(&v["notes"]).into_iter().filter_map(note).collect(),
+            plain: v["plain"].as_bool().unwrap_or_default(),
+            focus,
+            page: v["page"].as_str().and_then(Page::named).unwrap_or_default(),
             apps: list(&v["apps"]).into_iter().filter_map(app).collect(),
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = path().ok_or_else(|| std::io::Error::other("APPDATA is not set"))?;
+        let path = path(SETTINGS)?;
+        let (ends, left) = match self.focus.run {
+            Run::Running { ends } => (Some(ends), None),
+            Run::Paused { left } => (None, Some(left)),
+            Run::Stopped => (None, None),
+        };
         let calendar = |c: &Calendar| json!({ "id": c.id, "name": c.name, "color": c.color, "off": c.hidden, "link": encrypt(&c.link) });
         let note = |n: &Note| json!({ "text": n.text, "done": n.done });
         let app = |a: &App| json!({ "id": a.id, "name": a.name, "off": a.muted });
@@ -125,10 +149,33 @@ impl Settings {
             "profiles": self.profiles,
             "off": self.features.encode(),
             "notes": self.notes.iter().map(note).collect::<Vec<_>>(),
+            "plain": self.plain,
+            "focus": { "minutes": self.focus.minutes, "break": self.focus.on_break, "ends": ends, "left": left },
+            "page": self.page.name(),
             "apps": self.apps.iter().map(app).collect::<Vec<_>>(),
         });
-        write_file(&path, &format!("{v:#}\n"))
+        write_file(&path, format!("{v:#}\n"))
     }
+}
+
+/// The clipboard history of the last time.
+pub fn load_clips() -> Vec<String> {
+    let bytes = path(CLIPS).and_then(std::fs::read).unwrap_or_default();
+    let text = unprotect(bytes).unwrap_or_default();
+    serde_json::from_slice(&text).unwrap_or_default()
+}
+
+/// Without any the file goes away too.
+pub fn save_clips(clips: &[String]) -> std::io::Result<()> {
+    let path = path(CLIPS)?;
+    if clips.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let secret = protect(&serde_json::to_vec(clips)?);
+    write_file(&path, secret.ok_or_else(std::io::Error::last_os_error)?)
 }
 
 /// Copies out and frees what the encryption functions return.
@@ -141,26 +188,36 @@ fn take(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     }
 }
 
-fn encrypt(text: &str) -> Option<String> {
+/// Makes it readable for this Windows account only.
+fn protect(bytes: &[u8]) -> Option<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
-        cbData: text.len() as u32,
-        pbData: text.as_ptr().cast_mut(),
+        cbData: bytes.len() as u32,
+        pbData: bytes.as_ptr().cast_mut(),
     };
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: the input is only read, and outlives the call.
     unsafe { CryptProtectData(&input, PCWSTR::null(), None, None, None, 0, &mut out).ok()? };
-    Some(take(out).iter().map(|b| format!("{b:02x}")).collect())
+    Some(take(out))
 }
 
-fn decrypt(hex: &str) -> Option<String> {
-    let byte = |i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
-    let mut bytes = (0..hex.len()).step_by(2).map(byte).collect::<Option<Vec<u8>>>()?;
+fn unprotect(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
         pbData: bytes.as_mut_ptr(),
     };
     let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: as in `encrypt`.
+    // SAFETY: as in `protect`.
     unsafe { CryptUnprotectData(&input, None, None, None, None, 0, &mut out).ok()? };
-    String::from_utf8(take(out)).ok()
+    Some(take(out))
+}
+
+fn encrypt(text: &str) -> Option<String> {
+    let bytes = protect(text.as_bytes())?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn decrypt(hex: &str) -> Option<String> {
+    let byte = |i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
+    let bytes = (0..hex.len()).step_by(2).map(byte).collect::<Option<_>>()?;
+    String::from_utf8(unprotect(bytes)?).ok()
 }

@@ -17,8 +17,10 @@ as Windows' own "Animation effects" setting allows.
   settings.
 - **Shelf:** drop files on the handle. They show the same previews and icons as in Explorer. Click one to open it,
   or drag it out. Files are never moved.
-- **Clipboard:** click a line to copy it again. History holds text only, lives in memory and is gone after
-  quitting. Copies that password managers mark as private are skipped.
+- **Clipboard:** click a line to copy it again. History holds the last 20 texts. It comes back after a
+  restart from a file of its own, `clipboard.bin`, encrypted for your Windows account. Settings, App, "Keep after
+  a restart" turns that off, which deletes the file, and so does clearing the history. Copies that password managers
+  mark as private are skipped, but a password copied from elsewhere is text like any other.
 - **Notes:** a list of things to do and a list of notes. Click the field and write; Enter keeps it, Escape does not.
   In a note, Shift and Enter begins a new line. Click something to do to tick it off, or a note to change it. The
   island stays open while you write, and clicking elsewhere keeps what you wrote. Notes are in the settings file, as
@@ -47,14 +49,17 @@ as Windows' own "Animation effects" setting allows.
 - **Volume and brightness:** the volume keys show on the island in place of Windows' own pop-up. When the
   brightness changes the island shows it too, but Windows does not let a program replace its brightness pop-up.
 - **Microphone and camera:** an orange or green sign shows while a program uses one, and its name when it begins.
+- **What it remembers:** everything you set, your notes, the shelf, the calendars and the focus timer are saved as you
+  change them, in `%APPDATA%\NotchIsland`. A restart, an update or moving the program does not touch them.
 - **Settings:** five tabs.
   - *Look:* three kinds of glass, plain colours or your own picture; notch or floating; whether music shows while
-    closed. Glass copies the part of the screen behind the island once a second while something is on show. The
+    closed; whether the island opens on the music each time or on what you used last. Glass copies the part of the screen behind the island once a second while something is on show. The
     copy never leaves memory.
   - *Place:* left, middle, right or dragged anywhere; on which screens, one or several.
   - *Features:* every part of the island, each with a switch. One that is off does no work.
   - *Claude:* the connections, and whether requests open a card or only show an icon.
-  - *App:* version and updates, starting with Windows, notifications, calendars, clipboard history.
+  - *App:* version and updates, starting with Windows, notifications, calendars, clipboard history and
+    whether it is kept after a restart.
 - **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when
   there is one. Update or check yourself under Settings, App, or by right-clicking the island. It downloads the new version, checks it against
   the published SHA-256, swaps the file and restarts. The check only reads a public file.

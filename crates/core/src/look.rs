@@ -113,12 +113,27 @@ pub enum Choice {
     Place,
     Music,
     Alerts,
+    /// What the island shows each time it opens.
+    Opens,
+    /// Whether the clipboard history outlives a restart.
+    Clips,
 }
 
 /// The answer to `Choice::Place` that leaves it to dragging.
 const MANUAL: usize = 3;
 
-pub const CHOICES: [Choice; 4] = [Choice::Shape, Choice::Place, Choice::Music, Choice::Alerts];
+pub const CHOICES: [Choice; 6] = [
+    Choice::Shape,
+    Choice::Place,
+    Choice::Music,
+    Choice::Alerts,
+    Choice::Opens,
+    Choice::Clips,
+];
+
+/// So many of them are saved before the spot, and the later ones after it. That way
+/// older versions can read it too.
+const BEFORE_SPOT: usize = 4;
 
 impl Choice {
     pub fn label(self) -> &'static str {
@@ -127,6 +142,8 @@ impl Choice {
             Choice::Place => "Position",
             Choice::Music => "Music pill",
             Choice::Alerts => "Alerts",
+            Choice::Opens => "Opens on",
+            Choice::Clips => "Keep after a restart",
         }
     }
 
@@ -136,6 +153,8 @@ impl Choice {
             Choice::Place => &["Left", "Middle", "Right", "Manual"],
             Choice::Music => &["Show", "Hide"],
             Choice::Alerts => &["Card", "Icon"],
+            Choice::Opens => &["Music", "Last used"],
+            Choice::Clips => &["Yes", "No"],
         }
     }
 }
@@ -154,7 +173,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             style: Style::default(),
-            answers: [0, 1, 0, 0],
+            answers: [0, 1, 0, 0, 0, 0],
             spot: (0.5, 0.0),
         }
     }
@@ -214,10 +233,21 @@ impl Look {
         self.answer(Choice::Alerts) == 0
     }
 
+    /// Whether the island opens where it was left, rather than on the music.
+    pub fn reopens(&self) -> bool {
+        self.answer(Choice::Opens) == 1
+    }
+
+    pub fn keeps_clips(&self) -> bool {
+        self.answer(Choice::Clips) == 0
+    }
+
     pub fn encode(&self) -> String {
         let answers = CHOICES.map(|c| c.answers()[self.answer(c)]);
+        let (before, after) = answers.split_at(BEFORE_SPOT);
         let (x, y) = self.spot;
-        format!("{}, {}, {x}, {y}", self.style.name(), answers.join(", "))
+        let style = self.style.name();
+        format!("{style}, {}, {x}, {y}, {}", before.join(", "), after.join(", "))
     }
 
     /// Reads what `encode` wrote. What it does not know keeps its default.
@@ -228,13 +258,21 @@ impl Look {
         if let Some(style) = STYLES.into_iter().find(|s| Some(s.name()) == style) {
             look.style = style;
         }
-        for (choice, answer) in CHOICES.into_iter().zip(&mut parts) {
+        let mut choose = |choice: Choice, answer: &str| {
             if let Some(i) = choice.answers().iter().position(|a| *a == answer) {
                 look.choose(choice, i);
             }
+        };
+        let (before, after) = CHOICES.split_at(BEFORE_SPOT);
+        for choice in before {
+            choose(*choice, parts.next().unwrap_or_default());
         }
-        let mut share = || parts.next()?.parse().ok().filter(|v| (0.0..=1.0).contains(v));
-        if let (Some(x), Some(y)) = (share(), share()) {
+        let (x, y) = (parts.next(), parts.next());
+        for choice in after {
+            choose(*choice, parts.next().unwrap_or_default());
+        }
+        let share = |v: Option<&str>| v?.parse().ok().filter(|v| (0.0..=1.0).contains(v));
+        if let (Some(x), Some(y)) = (share(x), share(y)) {
             look.spot = (x, y);
         }
         look
@@ -257,6 +295,12 @@ mod tests {
         assert_eq!(Look::decode(&look.encode()), look);
         // The versions before it did not save a spot.
         assert_eq!(Look::decode("Plum, Notch, Right, Show, Icon"), look);
+        // Those up to 0.8 did not know the last two choices.
+        assert_eq!(Look::decode("Plum, Notch, Right, Show, Icon, 0.5, 0"), look);
+        look.choose(Choice::Opens, 1);
+        look.choose(Choice::Clips, 1);
+        assert!(look.reopens() && !look.keeps_clips());
+        assert_eq!(Look::decode(&look.encode()), look);
         look.choose(Choice::Place, MANUAL);
         assert_eq!((look.spot, look.detached()), ((0.75, 0.0), false));
         look.spot = (0.123, 0.456);
