@@ -54,13 +54,14 @@ Start-Sleep 1; Shot 0-desktop
 Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
 Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Go '^Download for Windows' | Out-Null
-Start-Sleep 8; Shot 1-download; Tree 'msedge'
+Start-Sleep 8; Shot 1-download
+if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [System.Windows.Forms.SendKeys]::SendWait('^j'); Start-Sleep 2 }
 function At($x,$y,$click=$true) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 300; if ($click) { [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 1 } }
-At 855 188; Shot 3-actions; Tree 'msedge'
-Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep; Tree 'msedge'
+$row=(Find 'commonly downloaded').Current.BoundingRectangle; At ([int]($row.X+100)) ([int]($row.Y+40)) $false; Go '^More actions' | Out-Null; Shot 3-actions
+Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
 Go '^Open menu$' | Out-Null; Shot 5-showmore; Tree 'msedge'
 Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
 Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
-[W]::All(); if (-not (Go '^Open file')) { Start-Process explorer.exe (Get-ChildItem "$env:USERPROFILE\Downloads\jazeera*.exe").FullName }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen'
+if (-not (Go '^Open file')) { $f=Get-ChildItem "$env:USERPROFILE\Downloads\*" -Include *.exe,*.crdownload | Select -First 1; if ($f.Extension -ne '.exe') { Write-Host 'renaming'; $f=Rename-Item $f.FullName jazeera-notch-0.11.0.exe -PassThru }; (New-Object -ComObject Shell.Application).ShellExecute($f.FullName) }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen|Edge'
 Go '^More info' | Out-Null; Shot 8-more; Tree 'SmartScreen|protected|smartscreen'
 Get-Process | Where-Object { $_.Name -match 'smartscreen|jazeera' } | Out-String | Write-Host
