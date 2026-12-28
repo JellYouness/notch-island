@@ -320,12 +320,31 @@ pub enum Tab {
     App,
 }
 
-/// A list that the settings show in place of a tab.
+/// The settings that belong to one page, which are shown in its place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum List {
-    /// The apps with notifications.
-    Apps,
+    Music,
     Calendars,
+    /// The notifications, with the apps that send them.
+    Apps,
+    Clips,
+}
+
+impl List {
+    pub fn page(self) -> Page {
+        match self {
+            List::Music => Page::Home,
+            List::Calendars => Page::Calendar,
+            List::Apps => Page::Notices,
+            List::Clips => Page::Clipboard,
+        }
+    }
+
+    /// The settings of a page, if it has any.
+    pub fn of(page: Page) -> Option<Self> {
+        let all = [List::Music, List::Calendars, List::Apps, List::Clips];
+        all.into_iter().find(|l| l.page() == page)
+    }
 }
 
 /// What the settings say about things outside the island.
@@ -429,7 +448,7 @@ pub enum Action {
     NoticeRemove,
     ForgetNotices,
     Feature(Feature),
-    /// Opens a list of the settings, or leaves it.
+    /// Opens the settings of a page, or leaves them.
     List(Option<List>),
     /// Turns the notifications of the app on this row on or off.
     App(usize),
@@ -802,7 +821,9 @@ impl State {
         if self.hovered || self.dragging {
             let alert = alert.map(|_| Card::Plain);
             let assistant = self.assistant().filter(|_| self.page == Page::Settings);
+            let list = self.open_list();
             let items = match self.page {
+                _ if list.is_some() => self.length().0.min(PROFILE_ROWS),
                 Page::Shelf => self.shelf.len().min(SHELF_ROWS * SHELF_COLUMNS),
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
                 Page::Notes => self.notes.listed().count().min(NOTE_ROWS),
@@ -811,13 +832,13 @@ impl State {
                 Page::Notices => self.notices.len().min(NOTICE_ROWS),
                 _ => 0,
             };
-            let meeting = self.page == Page::Home && self.meeting(now).is_some();
+            let meeting = self.page == Page::Home && list.is_none() && self.meeting(now).is_some();
             let features = self.features;
             let body = Some(Body {
                 page: self.page,
                 items,
                 meeting,
-                track: self.track.is_some(),
+                track: self.track.is_some() && list.is_none(),
                 adjust: self.focus.adjustable(),
                 screens: match self.screens.len() {
                     2.. if self.page == Page::Settings => self.screens.len().min(SCREEN_COUNT),
@@ -834,9 +855,9 @@ impl State {
                     _ => 0,
                 },
                 plain: self.page == Page::Notes && self.notes.plain,
-                list: self.open_list().filter(|_| self.page == Page::Settings),
+                list,
                 calendars: match self.page {
-                    Page::Calendar | Page::Settings => self.calendars.len(),
+                    Page::Calendar => self.calendars.len(),
                     _ => 0,
                 },
                 opened: self.opened.filter(|_| self.page == Page::Notices).map(|_| {
@@ -1504,6 +1525,8 @@ impl State {
     /// Length, visible rows and items in a row.
     fn length(&self) -> (usize, usize, usize) {
         match self.page {
+            _ if self.open_list() == Some(List::Apps) => (self.apps.len(), PROFILE_ROWS, 1),
+            _ if self.open_list().is_some() => (0, 0, 1),
             Page::Shelf => (self.shelf.len(), SHELF_ROWS, SHELF_COLUMNS),
             Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
             Page::Calendar => (self.agenda.len(), EVENT_ROWS, 1),
@@ -1514,7 +1537,6 @@ impl State {
             Page::Notices => (self.notices.len(), NOTICE_ROWS, 1),
             Page::Settings => match self.assistant() {
                 Some(agent) => (self.profiles(agent).count(), PROFILE_ROWS, 1),
-                None if self.open_list() == Some(List::Apps) => (self.apps.len(), PROFILE_ROWS, 1),
                 None => (0, 0, 1),
             },
             _ => (0, 0, 1),
@@ -1527,12 +1549,7 @@ impl State {
     }
 
     fn open_list(&self) -> Option<List> {
-        let feature = |list| match list {
-            List::Apps => Feature::Notifications,
-            List::Calendars => Feature::Meetings,
-        };
-        let on = |list: &List| self.tab == Tab::App && self.features.on(feature(*list));
-        self.list.filter(on)
+        self.list.filter(|l| l.page() == self.page)
     }
 
     /// The app on a visible row.
@@ -1672,7 +1689,6 @@ impl State {
             Action::Tab(tab) => {
                 self.tab = tab;
                 self.assistant = None;
-                self.list = None;
                 self.scroll = 0;
             }
             Action::Assistant(assistant) => {
@@ -1737,9 +1753,8 @@ impl State {
                 return Some(Effect::Save);
             }
             Action::List(list) => {
-                if self.page != Page::Settings {
-                    self.show(Page::Settings);
-                    self.tab = Tab::App;
+                if let Some(page) = list.map(List::page).filter(|p| *p != self.page) {
+                    self.show(page);
                 }
                 self.list = list;
                 self.scroll = 0;
@@ -2577,9 +2592,8 @@ mod tests {
         assert!(matches!(s.shape(100), Shape::Open { .. }));
         let open = s.act(Action::OpenAlert, 200);
         assert_eq!(open, Some(Effect::OpenUrl("shell:AppsFolder\\wa".into())));
-        s.page = Page::Settings;
-        s.act(Action::Tab(Tab::App), 0);
         s.act(Action::List(Some(List::Apps)), 0);
+        assert_eq!(s.page, Page::Notices, "they open in place of their own page");
         assert_eq!(s.act(Action::App(0), 0), Some(Effect::Save));
         s.notify("wa", "Sara", "Hello", None, 300);
         assert!(s.alert().is_none());
@@ -2587,6 +2601,32 @@ mod tests {
         s.meet("mail", "Mail");
         s.notify("mail", "Karim", "Hi", None, 500);
         assert!(s.alert().unwrap().reply.is_some(), "a question stays in front");
+    }
+
+    #[test]
+    fn a_page_opens_its_own_settings() {
+        let mut s = State {
+            track: Some(Track::default()),
+            hovered: true,
+            ..State::default()
+        };
+        let body = |s: &State| match s.shape(0) {
+            Shape::Open { body: Some(b), .. } => b,
+            other => panic!("{other:?}"),
+        };
+        for page in State::pages(s.features).filter(|p| List::of(*p).is_some()) {
+            s.act(Action::Show(page), 0);
+            assert_eq!(body(&s).list, None);
+            s.act(Action::List(List::of(page)), 0);
+            assert_eq!((body(&s).page, body(&s).list), (page, List::of(page)));
+            assert!(!body(&s).track, "the cover does not belong there");
+            s.act(Action::List(None), 0);
+            assert_eq!((body(&s).page, body(&s).list), (page, None));
+        }
+        s.act(Action::List(Some(List::Music)), 0);
+        s.leave();
+        assert_eq!((s.page, body(&s).list), (Page::Home, None), "closed again");
+        assert_eq!(List::of(Page::Focus), None);
     }
 
     #[test]

@@ -395,7 +395,7 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 63] {
+fn scenes() -> [Scene; 66] {
     use serde_json::json;
     [
         |s| {
@@ -542,11 +542,10 @@ fn scenes() -> [Scene; 63] {
             None
         },
         |s| {
-            open(s, Page::Settings);
             for name in ["Teams", "Outlook", "WhatsApp", "Slack"] {
                 s.meet(name, name);
             }
-            s.act(Action::Tab(Tab::App), NOW);
+            open(s, Page::Notices);
             s.act(Action::List(Some(List::Apps)), NOW);
             s.act(Action::App(1), NOW);
             Some(Action::App(2))
@@ -743,6 +742,20 @@ fn scenes() -> [Scene; 63] {
             }
             open(s, Page::Clipboard);
             Some(Action::ClipCopy(0))
+        },
+        |s| {
+            open(s, Page::Clipboard);
+            s.act(Action::List(Some(List::Clips)), NOW);
+            Some(Action::List(None))
+        },
+        |s| {
+            open(s, Page::Home);
+            Some(Action::List(Some(List::Music)))
+        },
+        |s| {
+            open(s, Page::Home);
+            s.act(Action::List(Some(List::Music)), NOW);
+            Some(Action::Choose(Choice::Music, 1))
         },
         |s| {
             open(s, Page::Focus);
