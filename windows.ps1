@@ -66,8 +66,22 @@ Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
 Go '^Open menu$' | Out-Null; Shot 5-showmore
 Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
 Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
-if (-not (Go '^Open file')) { $f=Get-ChildItem "$env:USERPROFILE\Downloads\*" -Include *.exe,*.crdownload | Select -First 1; if ($f.Extension -ne '.exe') { Write-Host 'renaming'; $f=Rename-Item $f.FullName jazeera-notch-0.11.0.exe -PassThru }; Start-Process explorer.exe $f.FullName }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen|Edge'
-Go '^More info' | Out-Null; Shot 8-more; Tree 'SmartScreen|protected|smartscreen'
-Get-Process | Where-Object { $_.Name -match 'smartscreen|jazeera' } | Out-String | Write-Host
-Get-WinEvent -LogName Microsoft-Windows-SmartScreen/Debug -Oldest -MaxEvents 60 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "ev $($_.Id) $($_.ToXml() -replace '.*<EventData>','' -replace '<[^>]+>',' ')" }
-whoami /groups | Select-String 'Mandatory' | Out-String | Write-Host
+Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
+$f=(Get-ChildItem "$env:USERPROFILE\Downloads\*" -Include *.exe,*.crdownload | Select -First 1)
+$file="$env:USERPROFILE\Downloads\jazeera-notch-0.11.0.exe"
+if ($f.FullName -ne $file) { Move-Item $f.FullName $file }
+Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost','HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -ErrorAction SilentlyContinue | Select EnableWebContentEvaluation,PreventOverride,EnableSmartScreen,ShellSmartScreenLevel,SmartScreenEnabled | Format-List | Out-String | Write-Host
+function Look($n) { Shot $n; Tree 'SmartScreen|protected|smartscreen'
+  if (Find '^More info') { Go '^More info' | Out-Null; Shot "$n-more"; Tree 'SmartScreen|protected|smartscreen'; Go "^Don.t run" | Out-Null }
+  Get-Process | Where-Object { $_.Name -match '^smartscreen|jazeera' } | ForEach-Object { Write-Host "   running: $($_.Name)" }
+  Get-Process jazeera* -ErrorAction SilentlyContinue | Stop-Process -Force }
+# As a normal user, not as an administrator.
+$a=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-WindowStyle Hidden -Command `"whoami /groups | Select-String Label | Out-File C:\level.txt; Invoke-Item '$file'; Start-Sleep 60`""
+Register-ScheduledTask -TaskName open -Action $a -Principal (New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Limited) | Out-Null
+Start-ScheduledTask open; Start-Sleep 12; Get-Content C:\level.txt -ErrorAction SilentlyContinue | Write-Host; Look 7-limited
+# As a second, ordinary account.
+$pw=ConvertTo-SecureString 'Shots-only-2026!' -AsPlainText -Force
+New-LocalUser visitor -Password $pw | Out-Null; Add-LocalGroupMember Users visitor -ErrorAction SilentlyContinue
+$pub='C:\Users\Public\Downloads\jazeera-notch-0.11.0.exe'; Copy-Item $file $pub; Get-Content $pub -Stream Zone.Identifier | Write-Host
+Start-Process powershell -Credential (New-Object pscredential visitor,$pw) -WorkingDirectory C:\ -WindowStyle Hidden -ArgumentList "-Command Invoke-Item '$pub'; Start-Sleep 60"
+Start-Sleep 15; Look 8-visitor
