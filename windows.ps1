@@ -38,23 +38,28 @@ Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Syste
 Get-Process | Where-Object { $_.Name -match 'WWAHost|OOBE|CloudExperience|WebExperienceHost|msoobe|FirstLogon' } | ForEach-Object { Write-Host "closing $($_.Name)"; Stop-Process $_ -Force -ErrorAction SilentlyContinue }
 Start-Sleep 2
 (New-Object -ComObject Shell.Application).MinimizeAll()
-Start-Sleep 2; Shot 0-desktop
-Start-Process msedge '--no-first-run --window-size=1000,700 https://jazeera.jellyouness.com/#download'
-Start-Sleep 12; Shot 1-edge
-Start-Process msedge 'https://jazeera.jellyouness.com/download/windows'
-Start-Sleep 10; Shot 2-download
-Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
-$file = "$env:USERPROFILE\Downloads\jazeera-notch-0.10.0.exe"
-Get-ChildItem "$env:USERPROFILE\Downloads" | Out-String | Write-Host
-Invoke-WebRequest https://jazeera.jellyouness.com/download/windows -OutFile $file -UseBasicParsing
-Set-Content $file -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nReferrerUrl=https://jazeera.jellyouness.com/`r`nHostUrl=https://raw.githubusercontent.com/JellYouness/notch-island/updates/jazeera-notch-0.10.0.exe"
-Start-Process explorer.exe $file
-Start-Sleep 10; Shot 3-open
+Get-Process smartscreen,WindowsTerminal,wsl,SystemPropertiesPerformance -ErrorAction SilentlyContinue | Stop-Process -Force
+foreach($k in 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments','HKLM:\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments','HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Associations','HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender','HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy','HKLM:\SOFTWARE\Policies\Microsoft\Edge'){ Write-Host "-- $k"; Get-ItemProperty $k -ErrorAction SilentlyContinue | Out-String | Write-Host }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$root=[System.Windows.Automation.AutomationElement]::RootElement
-function Names { $root.FindAll('Children',[System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -match 'SmartScreen|protected' -or $_.Current.ClassName -match 'Shell_Dialog|Dim|Block' } | ForEach-Object { $_.FindAll('Descendants',[System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object { Write-Host "  ui: $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.BoundingRectangle)" } } }
-Names
-[W]::SetCursorPos(5,5) | Out-Null
-$more=$root.FindFirst('Descendants',(New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty,'More info')))
-if ($more) { $r=$more.Current.BoundingRectangle; [W]::SetCursorPos([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) | Out-Null; [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); [W]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 2; Shot 4-more; Names }
+$A=[System.Windows.Automation.AutomationElement]; $all=[System.Windows.Automation.Condition]::TrueCondition
+function Tree($match) { $A::RootElement.FindAll('Children',$all) | ForEach-Object { $w=$_; if ("$($w.Current.Name)|$($w.Current.ClassName)|$((Get-Process -Id $w.Current.ProcessId).Name)" -match $match) { Write-Host " window '$($w.Current.Name)' $($w.Current.ClassName) $($w.Current.BoundingRectangle)"; $w.FindAll('Descendants',$all) | Where-Object { $_.Current.Name } | Select-Object -First 90 | ForEach-Object { Write-Host "   $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.BoundingRectangle)" } } } }
+function Find($name) { foreach($w in $A::RootElement.FindAll('Children',$all)) { foreach($e in $w.FindAll('Descendants',$all)) { if ($e.Current.Name -match $name -and $e.Current.BoundingRectangle.Width -gt 0 -and -not $e.Current.IsOffscreen) { return $e } } } }
+function Go($name, $click=$true) { $e=Find $name; if (-not $e) { Write-Host "NOT FOUND $name"; return $false }
+  $r=$e.Current.BoundingRectangle; Write-Host "go '$($e.Current.Name)' $r"; [W]::SetCursorPos([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) | Out-Null; Start-Sleep -Milliseconds 500
+  if ($click) { [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 2 }; return $true }
+Start-Sleep 3
+[System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep 1; Shot 0-desktop
+Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
+Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Go '^Download for Windows' | Out-Null
+Start-Sleep 8; Shot 1-download; Tree 'msedge'
+Go 'commonly downloaded|blocked|jazeera-notch.*exe' $false | Out-Null; Start-Sleep 1; Shot 2-hover; Tree 'msedge'
+Go '^More actions|^More options' | Out-Null; Shot 3-actions; Tree 'msedge'
+Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep; Tree 'msedge'
+Go '^Show more' | Out-Null; Shot 5-showmore; Tree 'msedge'
+Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
+Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
+Go '^Open file' | Out-Null; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen'
+Go '^More info' | Out-Null; Shot 8-more; Tree 'SmartScreen|protected|smartscreen'
 Get-Process | Where-Object { $_.Name -match 'smartscreen|jazeera' } | Out-String | Write-Host
