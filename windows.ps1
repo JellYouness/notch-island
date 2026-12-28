@@ -54,23 +54,7 @@ Stop-Process -Name explorer -Force; Start-Sleep 5; if (-not (Get-Process explore
 Start-Sleep 3
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 1; Shot 0-desktop
-$file="$env:USERPROFILE\Downloads\jazeera-notch-0.11.0.exe"
-New-Item -ItemType Directory -Force "$env:USERPROFILE\Downloads" | Out-Null
-Invoke-WebRequest https://jazeera.jellyouness.com/download/windows -OutFile $file -UseBasicParsing
-Set-Content $file -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nReferrerUrl=https://jazeera.jellyouness.com/`r`nHostUrl=https://raw.githubusercontent.com/JellYouness/notch-island/updates/jazeera-notch-0.11.0.exe"
-Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost','HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -ErrorAction SilentlyContinue | Select EnableWebContentEvaluation,PreventOverride,EnableSmartScreen,ShellSmartScreenLevel,SmartScreenEnabled | Format-List | Out-String | Write-Host
-function Look($n) { Shot $n; Tree 'SmartScreen|protected|smartscreen'
-  if (Find '^More info') { Go '^More info' | Out-Null; Shot "$n-more"; Tree 'SmartScreen|protected|smartscreen'; Go "^Don.t run" | Out-Null }
-  Get-Process | Where-Object { $_.Name -match '^smartscreen|jazeera' } | ForEach-Object { Write-Host "   running: $($_.Name)" }
-  Get-Process jazeera* -ErrorAction SilentlyContinue | Stop-Process -Force }
-# As a second, ordinary account.
-$pw=ConvertTo-SecureString 'Shots-only-2026!' -AsPlainText -Force
-New-LocalUser visitor -Password $pw | Out-Null; Add-LocalGroupMember Users visitor -ErrorAction SilentlyContinue
-$pub='C:\Users\Public\Downloads\jazeera-notch-0.11.0.exe'; Copy-Item $file $pub; Get-Content $pub -Stream Zone.Identifier | Write-Host
-Start-Process powershell -Credential (New-Object pscredential visitor,$pw) -WorkingDirectory C:\ -WindowStyle Hidden -ArgumentList "-Command whoami /groups > C:\Users\Public\level.txt; Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer SmartScreenEnabled Warn; Invoke-Item '$pub' 2> C:\Users\Public\err.txt; Start-Sleep 60"
-Start-Sleep 20; Get-Content C:\Users\Public\level.txt,C:\Users\Public\err.txt -ErrorAction SilentlyContinue | Select-String 'Label|error|cannot' | Out-String | Write-Host; Look 8-visitor
-Remove-Item $file -Force -ErrorAction SilentlyContinue
-Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
+Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1010,700 https://jazeera.jellyouness.com/#download'
 Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 3
 foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; if ($try -gt 1) { Start-Process msedge 'https://jazeera.jellyouness.com/download/windows' }; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
