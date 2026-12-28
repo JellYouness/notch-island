@@ -48,6 +48,9 @@ function Find($name) { foreach($w in $A::RootElement.FindAll('Children',$all)) {
 function Go($name, $click=$true) { $e=Find $name; if (-not $e) { Write-Host "NOT FOUND $name"; return $false }
   $r=$e.Current.BoundingRectangle; Write-Host "go '$($e.Current.Name)' $r"; [W]::SetCursorPos([int]($r.X+$r.Width/2),[int]($r.Y+$r.Height/2)) | Out-Null; Start-Sleep -Milliseconds 500
   if ($click) { [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 2 }; return $true }
+wevtutil sl Microsoft-Windows-SmartScreen/Debug /e:true /q:true 2>&1 | Out-Null
+gpupdate /target:computer /force 2>&1 | Out-Null
+Stop-Process -Name explorer -Force; Start-Sleep 5; if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer; Start-Sleep 5 }
 Start-Sleep 3
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 1; Shot 0-desktop
@@ -57,11 +60,14 @@ Start-Sleep 3
 foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
 Shot 1-download
 if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [System.Windows.Forms.SendKeys]::SendWait('^j'); Start-Sleep 2 }
-$row=(Find 'commonly downloaded').Current.BoundingRectangle; At ([int]($row.X+100)) ([int]($row.Y+40)) $false; Go '^More actions' | Out-Null; Shot 3-actions
+function Point($x,$y) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 600 }
+$row=(Find 'commonly downloaded').Current.BoundingRectangle; Point ([int]($row.X+100)) ([int]($row.Y+40)); Go '^More actions' | Out-Null; Shot 3-actions
 Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
 Go '^Open menu$' | Out-Null; Shot 5-showmore
 Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
 Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
-if (-not (Go '^Open file')) { $f=Get-ChildItem "$env:USERPROFILE\Downloads\*" -Include *.exe,*.crdownload | Select -First 1; if ($f.Extension -ne '.exe') { Write-Host 'renaming'; $f=Rename-Item $f.FullName jazeera-notch-0.11.0.exe -PassThru }; (New-Object -ComObject Shell.Application).ShellExecute($f.FullName) }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen|Edge'
+if (-not (Go '^Open file')) { $f=Get-ChildItem "$env:USERPROFILE\Downloads\*" -Include *.exe,*.crdownload | Select -First 1; if ($f.Extension -ne '.exe') { Write-Host 'renaming'; $f=Rename-Item $f.FullName jazeera-notch-0.11.0.exe -PassThru }; Start-Process explorer.exe $f.FullName }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen|Edge'
 Go '^More info' | Out-Null; Shot 8-more; Tree 'SmartScreen|protected|smartscreen'
 Get-Process | Where-Object { $_.Name -match 'smartscreen|jazeera' } | Out-String | Write-Host
+Get-WinEvent -LogName Microsoft-Windows-SmartScreen/Debug -Oldest -MaxEvents 60 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "ev $($_.Id) $($_.ToXml() -replace '.*<EventData>','' -replace '<[^>]+>',' ')" }
+whoami /groups | Select-String 'Mandatory' | Out-String | Write-Host
