@@ -3,6 +3,7 @@ name = "jazeera-notch-linux"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "jazeera-notch"

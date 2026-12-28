@@ -126,3 +126,9 @@ Linux copies read `latest-linux.json` there. Use `./publish-linux.sh` in the sam
 `crates/windows`, `crates/linux` and `crates/mac` hold the window and system events. `crates/mac-music` is the Mac's music helper.
 The Mac workflow starts the app on a Mac at GitHub, uses it with a pretend mouse, and prints the pictures into its log.
 `[try pages]` in the commit message limits that to one part of `crates/mac/test`.
+
+## License
+
+The code is under the [MIT License](LICENSE). The name Jazeera Notch and its logo are not part of that: please give a
+changed version its own. The packages it is built with have their own licenses, listed in
+[THIRD-PARTY.txt](THIRD-PARTY.txt), which `third-party.py` writes.
