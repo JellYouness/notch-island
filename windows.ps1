@@ -54,22 +54,10 @@ Stop-Process -Name explorer -Force; Start-Sleep 5; if (-not (Get-Process explore
 Start-Sleep 3
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 1; Shot 0-desktop
-Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
-Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
-Start-Sleep 3
-foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
-Shot 1-download
-if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [System.Windows.Forms.SendKeys]::SendWait('^j'); Start-Sleep 2 }
-function Point($x,$y) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 600 }
-$row=(Find 'commonly downloaded').Current.BoundingRectangle; Point ([int]($row.X+100)) ([int]($row.Y+40)); Go '^More actions' | Out-Null; Shot 3-actions
-Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
-Go '^Open menu$' | Out-Null; Shot 5-showmore
-Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
-Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
-Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force
-$f=(Get-ChildItem "$env:USERPROFILE\Downloads\*" -Include *.exe,*.crdownload | Select -First 1)
 $file="$env:USERPROFILE\Downloads\jazeera-notch-0.11.0.exe"
-if ($f.FullName -ne $file) { Move-Item $f.FullName $file }
+New-Item -ItemType Directory -Force "$env:USERPROFILE\Downloads" | Out-Null
+Invoke-WebRequest https://jazeera.jellyouness.com/download/windows -OutFile $file -UseBasicParsing
+Set-Content $file -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3`r`nReferrerUrl=https://jazeera.jellyouness.com/`r`nHostUrl=https://raw.githubusercontent.com/JellYouness/notch-island/updates/jazeera-notch-0.11.0.exe"
 Get-ItemProperty 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost','HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -ErrorAction SilentlyContinue | Select EnableWebContentEvaluation,PreventOverride,EnableSmartScreen,ShellSmartScreenLevel,SmartScreenEnabled | Format-List | Out-String | Write-Host
 function Look($n) { Shot $n; Tree 'SmartScreen|protected|smartscreen'
   if (Find '^More info') { Go '^More info' | Out-Null; Shot "$n-more"; Tree 'SmartScreen|protected|smartscreen'; Go "^Don.t run" | Out-Null }
@@ -85,3 +73,16 @@ New-LocalUser visitor -Password $pw | Out-Null; Add-LocalGroupMember Users visit
 $pub='C:\Users\Public\Downloads\jazeera-notch-0.11.0.exe'; Copy-Item $file $pub; Get-Content $pub -Stream Zone.Identifier | Write-Host
 Start-Process powershell -Credential (New-Object pscredential visitor,$pw) -WorkingDirectory C:\ -WindowStyle Hidden -ArgumentList "-Command Invoke-Item '$pub'; Start-Sleep 60"
 Start-Sleep 15; Look 8-visitor
+Remove-Item $file -Force -ErrorAction SilentlyContinue
+Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
+Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+Start-Sleep 3
+foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
+Shot 1-download
+if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [System.Windows.Forms.SendKeys]::SendWait('^j'); Start-Sleep 2 }
+function Point($x,$y) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 600 }
+$row=(Find 'commonly downloaded').Current.BoundingRectangle; Point ([int]($row.X+100)) ([int]($row.Y+40)); Go '^More actions' | Out-Null; Shot 3-actions
+Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
+Go '^Open menu$' | Out-Null; Go '^Keep anyway' $false | Out-Null; Start-Sleep 1; Shot 5-showmore
+Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
+Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
