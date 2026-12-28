@@ -34,7 +34,12 @@ jobs:
         run: for f in shots/*; do echo "FILE $(basename "$f")"; base64 -w 4000 "$f"; done; echo "FILE end"
   mac:
     if: contains(github.event.head_commit.message, '[mac]')
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-latest, macos-15]
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
