@@ -3,6 +3,7 @@ name = "jazeera-notch"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 island-core = { path = "../core" }

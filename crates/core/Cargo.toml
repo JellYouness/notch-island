@@ -3,6 +3,7 @@ name = "island-core"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 # preserve_order keeps the user's Claude settings file in its original order.

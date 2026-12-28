@@ -102,3 +102,9 @@ Linux copies read `latest-linux.json` there. Use `./publish-linux.sh` in the sam
 
 `crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
 `crates/windows` and `crates/linux` hold the window and system events. A Mac app would be another crate on the same core.
+
+## License
+
+The code is under the [MIT License](LICENSE). The name Jazeera Notch and its logo are not part of that: please give a
+changed version its own. The packages it is built with have their own licenses, listed in
+[THIRD-PARTY.txt](THIRD-PARTY.txt), which `third-party.py` writes.
