@@ -62,7 +62,7 @@ Shot 1-download
 if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [System.Windows.Forms.SendKeys]::SendWait('^j'); Start-Sleep 2 }
 function Point($x,$y) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 600 }
 $row=(Find 'commonly downloaded').Current.BoundingRectangle; Point ([int]($row.X+100)) ([int]($row.Y+40)); Go '^More actions' | Out-Null; Shot 3-actions
-Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
+if (-not (Go '^Keep$')) { Point ([int]($row.X+100)) ([int]($row.Y+40)); Go '^More actions' | Out-Null; Go '^Keep$' | Out-Null }; Start-Sleep 1; Shot 4-keep
 foreach($try in 1..4) {
   Get-Process WindowsTerminal,OpenConsole,wsl -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
   $b=(Find '^Open menu$').Current.BoundingRectangle; $x=[int]($b.X+10); $y=[int]($b.Y+10)
