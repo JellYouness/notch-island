@@ -54,7 +54,7 @@ Stop-Process -Name explorer -Force; Start-Sleep 5; if (-not (Get-Process explore
 Start-Sleep 3
 [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 1; Shot 0-desktop
-Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1010,700 https://jazeera.jellyouness.com/#download'
+Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=900,700 https://jazeera.jellyouness.com/#download'
 Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 3
 foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; if ($try -gt 1) { Start-Process msedge 'https://jazeera.jellyouness.com/download/windows' }; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
