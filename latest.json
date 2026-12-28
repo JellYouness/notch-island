@@ -1,6 +1,6 @@
 {
-  "version": "0.10.0",
-  "file": "jazeera-notch-0.10.0.exe",
-  "sha256": "867077ad025295b5c8c38c6a88500e36f9311a42b81eac22677eaed5b0520230",
-  "notes": "A history of notifications, their full text for as long as it takes to read, your own color and three sizes."
+  "version": "0.11.0",
+  "file": "jazeera-notch-0.11.0.exe",
+  "sha256": "9452571a13e513be20482d5b1df63a81732d6582025140bb602d3280645bf06f",
+  "notes": "Settings open right on the page they belong to, with a small icon on music, calendar, notifications and clipboard."
 }
