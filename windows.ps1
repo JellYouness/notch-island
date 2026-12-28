@@ -73,7 +73,7 @@ Remove-Item $file -Force -ErrorAction SilentlyContinue
 Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
 Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
 Start-Sleep 3
-foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
+foreach($try in 1..3) { if (Find 'commonly downloaded') { break }; Go '^Download for Windows' | Out-Null; if ($try -gt 1) { Start-Process msedge 'https://jazeera.jellyouness.com/download/windows' }; foreach($n in 1..8) { Start-Sleep 1; if (Find 'commonly downloaded') { break } } }
 Shot 1-download
 if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [System.Windows.Forms.SendKeys]::SendWait('^j'); Start-Sleep 2 }
 function Point($x,$y) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 600 }
