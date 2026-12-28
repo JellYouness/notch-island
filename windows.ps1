@@ -63,16 +63,12 @@ function Look($n) { Shot $n; Tree 'SmartScreen|protected|smartscreen'
   if (Find '^More info') { Go '^More info' | Out-Null; Shot "$n-more"; Tree 'SmartScreen|protected|smartscreen'; Go "^Don.t run" | Out-Null }
   Get-Process | Where-Object { $_.Name -match '^smartscreen|jazeera' } | ForEach-Object { Write-Host "   running: $($_.Name)" }
   Get-Process jazeera* -ErrorAction SilentlyContinue | Stop-Process -Force }
-# As a normal user, not as an administrator.
-$a=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-WindowStyle Hidden -Command `"whoami /groups | Select-String Label | Out-File C:\level.txt; Invoke-Item '$file'; Start-Sleep 60`""
-Register-ScheduledTask -TaskName open -Action $a -Principal (New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType Interactive -RunLevel Limited) | Out-Null
-Start-ScheduledTask open; Start-Sleep 12; Get-Content C:\level.txt -ErrorAction SilentlyContinue | Write-Host; Look 7-limited
 # As a second, ordinary account.
 $pw=ConvertTo-SecureString 'Shots-only-2026!' -AsPlainText -Force
 New-LocalUser visitor -Password $pw | Out-Null; Add-LocalGroupMember Users visitor -ErrorAction SilentlyContinue
 $pub='C:\Users\Public\Downloads\jazeera-notch-0.11.0.exe'; Copy-Item $file $pub; Get-Content $pub -Stream Zone.Identifier | Write-Host
-Start-Process powershell -Credential (New-Object pscredential visitor,$pw) -WorkingDirectory C:\ -WindowStyle Hidden -ArgumentList "-Command Invoke-Item '$pub'; Start-Sleep 60"
-Start-Sleep 15; Look 8-visitor
+Start-Process powershell -Credential (New-Object pscredential visitor,$pw) -WorkingDirectory C:\ -WindowStyle Hidden -ArgumentList "-Command whoami /groups > C:\Users\Public\level.txt; Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer SmartScreenEnabled Warn; Invoke-Item '$pub' 2> C:\Users\Public\err.txt; Start-Sleep 60"
+Start-Sleep 20; Get-Content C:\Users\Public\level.txt,C:\Users\Public\err.txt -ErrorAction SilentlyContinue | Select-String 'Label|error|cannot' | Out-String | Write-Host; Look 8-visitor
 Remove-Item $file -Force -ErrorAction SilentlyContinue
 Start-Process msedge '--no-first-run --force-renderer-accessibility --window-size=1000,700 https://jazeera.jellyouness.com/#download'
 Start-Sleep 10; [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
