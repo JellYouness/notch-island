@@ -58,7 +58,7 @@ Start-Sleep 8; Shot 1-download; Tree 'msedge'
 function At($x,$y,$click=$true) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 300; if ($click) { [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 80; [W]::mouse_event(4,0,0,0,[IntPtr]::Zero); Start-Sleep 1 } }
 At 855 188; Shot 3-actions; Tree 'msedge'
 Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep; Tree 'msedge'
-Go '^Show more' | Out-Null; Shot 5-showmore; Tree 'msedge'
+Go '^Open menu$' | Out-Null; Shot 5-showmore; Tree 'msedge'
 Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
 Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
 [W]::All(); if (-not (Go '^Open file')) { Start-Process explorer.exe (Get-ChildItem "$env:USERPROFILE\Downloads\jazeera*.exe").FullName }; Start-Sleep 6; Shot 7-open; Tree 'SmartScreen|protected|smartscreen'
