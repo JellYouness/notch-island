@@ -63,6 +63,13 @@ if (-not (Find 'commonly downloaded')) { Write-Host 'open the list again'; [Syst
 function Point($x,$y) { [W]::SetCursorPos($x-3,$y) | Out-Null; Start-Sleep -Milliseconds 200; [W]::SetCursorPos($x,$y) | Out-Null; Start-Sleep -Milliseconds 600 }
 $row=(Find 'commonly downloaded').Current.BoundingRectangle; Point ([int]($row.X+100)) ([int]($row.Y+40)); Go '^More actions' | Out-Null; Shot 3-actions
 Go '^Keep$' | Out-Null; Start-Sleep 1; Shot 4-keep
-Go '^Open menu$' | Out-Null; Go '^Keep anyway' $false | Out-Null; Start-Sleep 1; Shot 5-showmore
+foreach($try in 1..4) {
+  Get-Process WindowsTerminal,OpenConsole,wsl -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+  $b=(Find '^Open menu$').Current.BoundingRectangle; $x=[int]($b.X+10); $y=[int]($b.Y+10)
+  Point $x $y; [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 60; [W]::mouse_event(4,0,0,0,[IntPtr]::Zero)
+  Start-Sleep -Milliseconds 500; [W]::SetCursorPos($x-20,$y+36) | Out-Null; Start-Sleep -Milliseconds 900
+  Shot "5-showmore$try"
+  if (Find '^Keep anyway') { Write-Host "SHOWN $try"; break }
+}
 Go '^Keep anyway' | Out-Null; Start-Sleep 2; Shot 6-kept; Tree 'msedge'
 Get-ChildItem "$env:USERPROFILE\Downloads" | ForEach-Object { Write-Host $_.Name; Get-Content $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue | Write-Host }
