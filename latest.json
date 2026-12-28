@@ -1,6 +1,6 @@
 {
-  "version": "0.8.1",
-  "file": "jazeera-notch-0.8.1.exe",
-  "sha256": "e1a58fc745fe2b52274ad0362becb52c2f5ae1749e8d3ea2588687feca51ff38",
-  "notes": "The new Jazeera Notch icon. Long Arabic titles now keep their beginning."
+  "version": "0.9.0",
+  "file": "jazeera-notch-0.9.0.exe",
+  "sha256": "5ae94b3f953387590ec0a9d82e4be8ccbdb6fb84ee2adc3661224b07d30bd97f",
+  "notes": "Opens on Music each time, or where you left it. Clipboard history and the focus timer come back after a restart."
 }
