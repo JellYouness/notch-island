@@ -1,6 +1,6 @@
 {
-  "version": "0.11.0",
-  "file": "jazeera-notch-0.11.0.exe",
-  "sha256": "9452571a13e513be20482d5b1df63a81732d6582025140bb602d3280645bf06f",
-  "notes": "Settings open right on the page they belong to, with a small icon on music, calendar, notifications and clipboard."
+  "version": "0.11.1",
+  "file": "jazeera-notch-0.11.1.exe",
+  "sha256": "aa272c6eb7d56a4502978d7d5b9e8e35457c35b222094a80b2018b35bc9a3e28",
+  "notes": "The calendar is now marked as beta."
 }
