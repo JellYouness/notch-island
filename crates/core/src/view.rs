@@ -1392,6 +1392,15 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         );
     }
 
+    /// A label behind a text that begins at `x`, for what is still being tried out.
+    fn beta(&mut self, s: &str, x: f32, middle: f32, px: f32, weight: Weight) {
+        let scale = self.frame.scale;
+        let width = self.lines.get(s, px * scale, weight, OPEN_W * scale).w as f32 / scale;
+        let (x, w, h) = (x + width + 7.0, 33.0, 16.0);
+        self.fill(x, middle - h / 2.0, w, h, h / 2.0, RAISED);
+        self.aligned("Beta", x + w / 2.0, middle, 10.5, Weight::Bold, WHITE, w, 0.5);
+    }
+
     /// How strongly the pointer lights this part up, 0 to 1.
     fn glow(&self, action: Action) -> f32 {
         if self.frame.pointer == Some(action) {
@@ -2131,6 +2140,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         if body.calendars == 0 {
             let hint = "Google, Outlook, iCloud and others, all in one list";
             self.empty(Page::Calendar, "No calendar yet", hint, GREY);
+            // Its left edge is the start of an empty text.
+            self.beta("", PAD - 7.0, 15.0, 13.5, Weight::Bold);
             let add = Action::List(Some(List::Calendars));
             return self.button(add_button(), add, "Add a calendar", false);
         }
@@ -2154,7 +2165,9 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 );
             }
         } else {
-            self.text("Next seven days", PAD, 15.0, 13.5, Weight::Bold, WHITE, 200.0);
+            let title = "Next seven days";
+            self.text(title, PAD, 15.0, 13.5, Weight::Bold, WHITE, 200.0);
+            self.beta(title, PAD, 15.0, 13.5, Weight::Bold);
         }
         self.y += filter_height(body.calendars);
         if body.items == 0 {
@@ -2720,6 +2733,9 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                         List::Clips => "Clipboard settings",
                     };
                     self.back(title, Action::List(None));
+                    if list == List::Calendars {
+                        self.beta(title, EDGE + 8.0, BACK_H / 2.0 - 3.0, 13.5, Weight::Bold);
+                    }
                 }
                 Row::App(i) => self.app(i),
                 Row::Calendar(i) => self.calendar_row(i),
@@ -3077,6 +3093,9 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             WHITE,
             220.0,
         );
+        if feature == Feature::Meetings {
+            self.beta(feature.label(), LABEL_X, middle, 13.0, Weight::Regular);
+        }
         self.switch(middle, on, action);
     }
 

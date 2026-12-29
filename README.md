@@ -34,7 +34,7 @@ as Windows' own "Animation effects" setting allows.
     (off deletes the file), and which apps may speak.
   - Windows shows its own pop-up too, which a program cannot prevent; you can turn those off in Windows' settings for
     each app, "Show notification banners".
-- **Calendar:** up to six calendars (Google, Outlook, iCloud or any other iCal link) in one list of the next seven days.
+- **Calendar (beta):** up to six calendars (Google, Outlook, iCloud or any other iCal link) in one list of the next seven days.
   Copy a calendar's private iCal link, then add it in the settings of the calendar page. The buttons above the list show and
   hide each one. Click an event with a meeting link to join. The island only reads, every ten minutes. The links are
   stored encrypted for your Windows account.
