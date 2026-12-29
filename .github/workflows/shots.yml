@@ -16,6 +16,22 @@ jobs:
       - if: always()
         shell: bash
         run: for f in shots/*; do echo "FILE $(basename "$f")"; base64 -w 4000 "$f"; done; echo "FILE end"
+  chrome:
+    if: contains(github.event.head_commit.message, '[chrome]')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-11-arm, windows-2025]
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./chrome.ps1
+        shell: powershell
+      - if: always()
+        shell: bash
+        run: for f in shots/*; do echo "FILE $(basename "$f")"; base64 -w 4000 "$f"; done; echo "FILE end"
   warn:
     if: contains(github.event.head_commit.message, '[warn]')
     strategy:
