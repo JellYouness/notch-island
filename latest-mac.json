@@ -1,6 +1,6 @@
 {
-  "version": "0.8.1",
-  "file": "jazeera-notch-0.8.1-mac.zip",
-  "sha256": "eb51c660989ea31bcaeb2ef88aa689d6bc8ec197a3fe71215af80e4c6cd0bd13",
-  "notes": "The first version for the Mac."
+  "version": "0.8.2",
+  "file": "jazeera-notch-0.8.2-mac.zip",
+  "sha256": "4afa752f57a3240bc509b71994090ca679a7e31c17cbe6461a71bc4f70bf3529",
+  "notes": "The calendar and the focus timer are gone. Calendar links you had added are deleted from this Mac."
 }
