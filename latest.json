@@ -1,6 +1,6 @@
 {
-  "version": "0.12.0",
-  "file": "jazeera-notch-0.12.0.exe",
-  "sha256": "8e3e3f9fc71254cc5a6ce8cd1e0116fd876bd63bc2dad2335fb390acad95e460",
-  "notes": "Write to Claude from the island: your own answer to a question, what to do instead of a request, and your next message when Claude has finished. Alt+R goes to the field."
+  "version": "0.13.0",
+  "file": "jazeera-notch-0.13.0.exe",
+  "sha256": "8225aaee6053c3511bba3c0f6172510c6bad7d506edcf323c0e833e5b7106f6e",
+  "notes": "Notifications show the sender's picture and larger icons. Settings open as a grid. New icons for the shelf, clipboard and notes. The calendar and the focus timer are gone."
 }
