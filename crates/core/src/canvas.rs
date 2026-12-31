@@ -252,22 +252,6 @@ impl<'a> Canvas<'a> {
         });
     }
 
-    /// Part of a ring, clockwise from the top. `share` is 0 to 1.
-    pub fn arc(&mut self, center: (f32, f32), radius: f32, width: f32, share: f32, color: u32, alpha: f32) {
-        let r = radius + width;
-        self.paint(Rect::new(center.0 - r, center.1 - r, r * 2.0, r * 2.0), |x, y| {
-            let (dx, dy) = (x - center.0, y - center.1);
-            let ring = (dx.hypot(dy) - radius).abs() - width / 2.0;
-            let turn = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
-            let past = if share >= 1.0 {
-                -1.0
-            } else {
-                (turn - share * std::f32::consts::TAU) * radius
-            };
-            (color, alpha * coverage(ring.max(past)))
-        });
-    }
-
     /// Fills a convex polygon given clockwise (with y pointing down), grown by
     /// `round` so that its corners are round.
     pub fn polygon(&mut self, points: &[(f32, f32)], round: f32, color: u32, alpha: f32) {
