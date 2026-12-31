@@ -1,6 +1,6 @@
 {
-  "version": "0.8.1",
-  "file": "jazeera-notch-0.8.1-linux-x86_64",
-  "sha256": "5fa2989fa84187a8f61df4bc6af848b5c8c6bd9747ca168f37b0731539952608",
-  "notes": "The first Linux version, as a beta."
+  "version": "0.8.2",
+  "file": "jazeera-notch-0.8.2-linux-x86_64",
+  "sha256": "d036914d72fcdb91c5cb124ea74f0bc6254bf8348243827094d8ed6d3027e43f",
+  "notes": "The calendar and the focus timer are gone. Saved calendar links are deleted from this computer."
 }
