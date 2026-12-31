@@ -1,6 +1,6 @@
 //! The island's window: input, timers, animation and the right-click menu.
 
-use crate::calendar::{self, now, utc_offset_minutes};
+use crate::clock::{now, utc_offset_minutes};
 use crate::screens::{self, Screen};
 use crate::settings::{self, Settings};
 use crate::surface::Surface;
@@ -8,7 +8,6 @@ use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
 use crate::{claude, clipboard, drag, glass, levels, notices, privacy, startup, thumbs};
-use island_core::calendar::Fetched;
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::feature::{Feature, Features};
@@ -56,7 +55,6 @@ const WM_UNFOCUSED: u32 = WM_APP + 6;
 const TIMER_ANIMATE: usize = 1;
 const TIMER_HOVER: usize = 2;
 const TIMER_CHANGE: usize = 3;
-const TIMER_CALENDAR: usize = 4;
 const TIMER_CLIPBOARD: usize = 5;
 const TIMER_WAVE: usize = 6;
 const TIMER_UPDATE: usize = 7;
@@ -89,7 +87,6 @@ const FALLBACK_MS: u32 = 15;
 /// Passing over the island on the way to a window's title bar must not open it.
 const HOVER_DELAY_MS: u32 = 130;
 const HOVER_CHECK_MS: u32 = 120;
-const CALENDAR_MS: u32 = 10 * 60 * 1000;
 /// How often glass follows what is behind it, while there is any on show.
 const GLASS_MS: u32 = 1000;
 /// How soon a question leaves the island after it was answered elsewhere.
@@ -105,7 +102,6 @@ const VOLUME_KEYS: [(VIRTUAL_KEY, levels::Turn); 3] = [
     (VK_VOLUME_UP, levels::Turn::Up),
 ];
 
-const MENU_CALENDAR: usize = 2;
 const MENU_CLEAR: usize = 4;
 const MENU_QUIT: usize = 5;
 const MENU_UPDATE: usize = 6;
@@ -398,7 +394,6 @@ fn start(updated: bool) -> Result<()> {
         state.features = settings.features;
         state.notes.all = settings.notes;
         state.notes.plain = settings.plain;
-        state.focus = settings.focus.resume(now());
         if state.look.reopens() {
             state.page = settings.page;
         }
@@ -406,12 +401,11 @@ fn start(updated: bool) -> Result<()> {
             state.clips = settings::load_clips();
         }
         if state.look.yes(Choice::Notices) {
-            (state.notices, state.icons) = settings::load_notices();
+            settings::load_notices(&mut state);
         }
         state.clear_features();
         let kept = (fingerprint(&state.clips), fingerprint(&state.notices));
         state.apps = settings.apps;
-        state.calendars = settings.calendars;
         let island = Island {
             root: hwnd,
             state,
@@ -604,7 +598,7 @@ impl Island {
     /// The window that has this timer.
     fn timed(&self, id: usize) -> HWND {
         match id {
-            TIMER_CALENDAR | TIMER_CLIPBOARD | TIMER_UPDATE | TIMER_HOOKS => self.root,
+            TIMER_CLIPBOARD | TIMER_UPDATE | TIMER_HOOKS => self.root,
             _ => self.pane.hwnd,
         }
     }
@@ -712,14 +706,6 @@ impl Island {
                 }
             }
         }
-        match change(Feature::Meetings) {
-            Some(true) if !self.state.calendars.is_empty() => {
-                calendar::refresh(notify, None);
-                self.timer(TIMER_CALENDAR, CALENDAR_MS);
-            }
-            Some(false) => self.stop_timer(TIMER_CALENDAR),
-            _ => {}
-        }
         match change(Feature::Privacy) {
             Some(true) => {
                 self.privacy = Some(privacy::Watch::new(hwnd));
@@ -768,15 +754,17 @@ impl Island {
     }
 
     fn hear(&mut self, all: Vec<notices::Heard>) -> Option<Later> {
+        // The clocks may have changed since the start.
+        self.state.utc_offset_minutes = utc_offset_minutes();
         let mut new = false;
         let ids: Vec<u32> = all.iter().map(|h| h.id).collect();
         for h in all {
             new |= self.state.meet(&h.app, &h.name);
             if h.fresh && !self.heard.contains(&h.id) {
                 if h.quiet {
-                    self.state.remember(&h.app, &h.title, &h.text, h.icon, now());
+                    self.state.remember(&h.app, &h.title, &h.text, h.pictures, now());
                 } else {
-                    self.state.notify(&h.app, &h.title, &h.text, h.icon, now());
+                    self.state.notify(&h.app, &h.title, &h.text, h.pictures, now());
                 }
             }
         }
@@ -1522,7 +1510,7 @@ impl Island {
         if kept == self.kept.1 {
             return None;
         }
-        match settings::save_notices(notices, &self.state.icons) {
+        match settings::save_notices(notices, &self.state) {
             Ok(()) => self.kept.1 = kept,
             Err(error) if notices.is_empty() => {
                 return Some(Later::Message(format!(
@@ -1551,7 +1539,6 @@ impl Island {
         self.left_on = self.state.page;
         let settings = Settings {
             shelf: self.state.shelf.clone(),
-            calendars: self.state.calendars.clone(),
             look: self.state.look,
             picture: self.picture.clone(),
             screens: self.chosen.clone(),
@@ -1559,7 +1546,6 @@ impl Island {
             features: self.state.features,
             notes: self.state.notes.all.clone(),
             plain: self.state.notes.plain,
-            focus: self.state.focus.clone(),
             page: self.state.page,
             apps: self.state.apps.clone(),
         };
@@ -1587,10 +1573,6 @@ impl Island {
                 self.stop_timer(TIMER_CLIPBOARD);
                 self.read_clipboard();
             }
-            TIMER_CALENDAR => {
-                self.state.utc_offset_minutes = utc_offset_minutes();
-                calendar::refresh(Notify::new(self.root), None);
-            }
             TIMER_UPDATE => update::look(Notify::new(self.root), false),
             TIMER_HOVER if self.busy || self.dragging.is_some() => {}
             TIMER_HOVER => {
@@ -1611,12 +1593,8 @@ impl Island {
     }
 
     fn read_clipboard(&mut self) {
-        let is_calendar = |text: &str| {
-            let link = calendar::clean_link(text);
-            link.is_some_and(|link| self.state.calendars.iter().any(|c| c.link == link))
-        };
         match clipboard::read(self.pane.hwnd, false) {
-            Ok(Some(text)) if !is_calendar(&text) => {
+            Ok(Some(text)) => {
                 self.state.add_clip(text);
                 self.keep_clips();
                 self.update();
@@ -1651,7 +1629,6 @@ impl Island {
             UiEvent::DeviceConnected { .. }
             | UiEvent::DeviceDisconnected { .. }
             | UiEvent::DeviceLow { .. } => Some(Feature::Devices),
-            UiEvent::Meetings { .. } => Some(Feature::Meetings),
             UiEvent::Thumb { .. } => Some(Feature::Shelf),
             UiEvent::Heard { .. } => {
                 again = self.listening.take() == Some(true);
@@ -1732,17 +1709,6 @@ impl Island {
             UiEvent::DeviceConnected { name, battery } => self.state.device_connected(&name, battery, now()),
             UiEvent::DeviceDisconnected { name } => self.state.device_disconnected(&name, now()),
             UiEvent::DeviceLow { name, battery } => self.state.device_low(&name, battery, now()),
-            UiEvent::Meetings {
-                result: Ok(all),
-                asked,
-            } => later = self.take_calendars(all, asked),
-            UiEvent::Meetings {
-                result: Err(reason),
-                asked: Some(id),
-            } => {
-                later = self.take_calendars(vec![(id, Err(reason))], Some(id));
-            }
-            UiEvent::Meetings { .. } => {}
             UiEvent::Update {
                 result: Ok(Some(offer)),
                 asked,
@@ -1776,64 +1742,6 @@ impl Island {
         }
         self.update();
         later
-    }
-
-    fn add_calendar(&mut self, link: String) -> Option<Later> {
-        // The link is a secret, so it does not belong in the history.
-        self.state
-            .clips
-            .retain(|c| calendar::clean_link(c).as_ref() != Some(&link));
-        let id = match self.state.add_calendar(link, now()) {
-            Ok(id) => id,
-            Err(reason) => return Some(Later::Message(reason)),
-        };
-        // Somebody who adds a calendar wants to see it.
-        if !self.state.features.on(Feature::Meetings) {
-            self.state.features.toggle(Feature::Meetings);
-            self.running.toggle(Feature::Meetings);
-        }
-        self.timer(TIMER_CALENDAR, CALENDAR_MS);
-        // The download reads the link from the settings.
-        let failed = self.save();
-        if failed.is_none() {
-            calendar::refresh(Notify::new(self.root), Some(id));
-        }
-        self.update();
-        failed
-    }
-
-    fn forget_calendar(&mut self, id: u64) -> Option<Later> {
-        self.state.forget_calendar(id);
-        if self.state.calendars.is_empty() {
-            self.stop_timer(TIMER_CALENDAR);
-        }
-        self.update();
-        self.save()
-    }
-
-    /// Takes what was downloaded. `asked` is a calendar that was just added.
-    fn take_calendars(&mut self, all: Vec<Fetched>, asked: Option<u64>) -> Option<Later> {
-        let mut later = None;
-        let mut renamed = false;
-        for (id, result) in all {
-            match result {
-                Ok(feed) => {
-                    renamed |= self.state.set_feed(id, feed);
-                    if asked == Some(id) {
-                        self.state.calendar_added(id, now());
-                    }
-                }
-                Err(reason) if asked == Some(id) => {
-                    later = self.forget_calendar(id);
-                    later = later.or(Some(Later::Message(format!(
-                        "The calendar could not be read: {reason}\n\nThe link was not kept."
-                    ))));
-                }
-                // Without a network the last known events are still the best guess.
-                Err(_) => self.state.feed_failed(id),
-            }
-        }
-        if renamed { self.save().or(later) } else { later }
     }
 
     /// Another window has gone full screen, or no longer is.
@@ -1930,8 +1838,6 @@ fn run_later(hwnd: HWND, later: Later) {
                 .flatten();
             }
         }
-        Later::Do(Effect::AddCalendar) => next = use_calendar(hwnd),
-        Later::Do(Effect::ForgetCalendar(id)) => next = remove_calendar(hwnd, id),
         Later::Do(effect) => do_effect(hwnd, effect),
         Later::DragOut(path) => {
             // SAFETY: gives the mouse back before the drag takes it.
@@ -1962,8 +1868,8 @@ fn offer_update(hwnd: HWND) {
         return;
     };
     let question = format!(
-        "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Your shelf, calendars and \
-         connections stay. Clipboard history and a running focus timer start over.",
+        "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Everything you set \
+         and saved stays.",
         offer.version, offer.notes
     );
     // The answer can take a while, so look again before starting.
@@ -2012,8 +1918,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
             thumbs::choose_picture(Notify::new(root()));
         }
         // Handled before it gets here.
-        Effect::Connect(..) | Effect::ForgetProfile(..) | Effect::AddCalendar | Effect::ForgetCalendar(_) => {
-        }
+        Effect::Connect(..) | Effect::ForgetProfile(..) => {}
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save | Effect::Startup => {}
     }
 }
@@ -2060,7 +1965,6 @@ fn menu(hwnd: HWND) -> Option<Later> {
         let add = |id: usize, text: PCWSTR| {
             let _ = AppendMenuW(menu, MF_STRING, id, text);
         };
-        add(MENU_CALENDAR, w!("Add the calendar link I copied"));
         add(MENU_CLEAR, w!("Clear clipboard history"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let state = if updating { MF_GRAYED } else { MF_ENABLED };
@@ -2075,7 +1979,6 @@ fn menu(hwnd: HWND) -> Option<Later> {
         chosen.0 as usize
     };
     match chosen {
-        MENU_CALENDAR => use_calendar(hwnd),
         MENU_CLEAR => with(|i| {
             i.state.clear_clips();
             i.update();
@@ -2096,27 +1999,6 @@ fn menu(hwnd: HWND) -> Option<Later> {
         }
         _ => None,
     }
-}
-
-/// Adds the calendar whose link was copied.
-fn use_calendar(hwnd: HWND) -> Option<Later> {
-    let link = clipboard::read(hwnd, true).ok().flatten();
-    let Some(link) = link.as_deref().and_then(calendar::clean_link) else {
-        return Some(Later::Message(
-            "Copy your calendar's private iCal link first, then come back and add it here.\n\n\
-             Google Calendar: Settings, your calendar, \"Secret address in iCal format\".\n\
-             Outlook: Settings, Shared calendars, Publish a calendar, the ICS link.\n\
-             iCloud: share the calendar as a public calendar, then copy its link."
-                .into(),
-        ));
-    };
-    with(|i| i.add_calendar(link)).flatten()
-}
-
-fn remove_calendar(hwnd: HWND, id: u64) -> Option<Later> {
-    let name = with(|i| i.state.calendar(id).map(|c| c.name.clone())).flatten()?;
-    let sure = confirm(hwnd, &format!("Remove \"{name}\" from the island?"));
-    sure.then(|| with(|i| i.forget_calendar(id)).flatten()).flatten()
 }
 
 /// Connects or disconnects a profile. The settings show the result, so there is only

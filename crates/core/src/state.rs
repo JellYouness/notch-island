@@ -2,7 +2,6 @@
 //! Every time is Unix time in milliseconds and is passed in.
 
 use crate::ask::{Answer, Ask, Question};
-use crate::calendar::{CALENDARS, Calendar, Feed, Meeting, day_name, name_of};
 use crate::canvas::Image;
 use crate::claude::{Agent, Event, Kind};
 use crate::feature::{Feature, Features};
@@ -22,15 +21,6 @@ const SETTLE: u64 = 500;
 /// How long an alert stays open for a session whose window is already in front. Several sessions can
 /// share one window, so it still opens.
 const GLANCE_FOR: u64 = 3 * SECOND;
-/// How long before a meeting the island opens.
-const REMIND_BEFORE: u64 = 5 * MINUTE;
-/// How long before a meeting the closed island mentions it.
-const MENTION_BEFORE: u64 = 15 * MINUTE;
-/// How long the "join" reminders stay useful after a meeting has started.
-const JOIN_AFTER: u64 = 2 * MINUTE;
-/// How far ahead the next meeting is mentioned outside the agenda.
-const NEXT_WITHIN: u64 = 36 * 60 * MINUTE;
-const BREAK_MINUTES: u64 = 5;
 /// How long the volume stays on show after it changed.
 const LEVEL_FOR: u64 = 1_600;
 
@@ -40,6 +30,7 @@ const APP_COUNT: usize = 60;
 const NOTICE_COUNT: usize = 50;
 const NOTICE_AGE: u64 = 7 * 24 * 60 * MINUTE;
 const ICON_COUNT: usize = 12;
+const PORTRAIT_COUNT: usize = 12;
 /// How much longer a notification stays while the pointer is on it.
 const HOLD: u64 = 20 * SECOND;
 /// How long Claude waits for a message when it has finished. Until then its session
@@ -56,7 +47,6 @@ const SHELF_COUNT: usize = 40;
 pub const SHELF_ROWS: usize = 2;
 pub const SHELF_COLUMNS: usize = 4;
 pub const CLIP_ROWS: usize = 5;
-pub const EVENT_ROWS: usize = 5;
 pub const NOTICE_ROWS: usize = 5;
 /// Lines of one notification that are visible at once.
 pub const NOTICE_LINES: usize = 13;
@@ -116,16 +106,12 @@ pub enum Tone {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
     Claude(Event),
-    Meeting(Option<String>),
-    Focus,
     Power,
     Device(String),
     /// A newer version of the island.
     Update,
     /// A profile of this assistant was connected.
     Connection(Agent),
-    /// A calendar was added.
-    Calendar,
     /// A notification of the app with this name in Windows.
     App(String),
     /// A program began to use one of these.
@@ -182,6 +168,8 @@ pub struct Alert {
     pub expires: Option<u64>,
     /// How far an answer from here has come, if one is possible.
     pub reply: Option<Reply>,
+    /// Which of the pictures shows whoever wrote it.
+    pub portrait: Option<u64>,
     /// All of the text, until it is laid out. Only if all of it should show.
     pub text: Option<String>,
     pub laid: Laid,
@@ -203,6 +191,16 @@ pub struct Notice {
     pub title: String,
     pub text: String,
     pub at: u64,
+    /// Which of the pictures shows whoever wrote it.
+    pub portrait: Option<u64>,
+}
+
+/// What a notification can show beside its text.
+#[derive(Default)]
+pub struct Pictures {
+    pub icon: Option<Image>,
+    /// Whoever wrote it.
+    pub portrait: Option<Image>,
 }
 
 /// An answer in the making.
@@ -320,11 +318,9 @@ impl Alert {
 pub enum Page {
     #[default]
     Home,
-    Calendar,
     Shelf,
     Clipboard,
     Notes,
-    Focus,
     Settings,
     /// The notifications that came before.
     Notices,
@@ -335,11 +331,9 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Home => "Music",
-            Page::Calendar => "Calendar",
             Page::Shelf => "Shelf",
             Page::Clipboard => "Clipboard",
             Page::Notes => "Notes",
-            Page::Focus => "Focus",
             Page::Settings => "Settings",
             Page::Notices => "Notifications",
         }
@@ -348,11 +342,9 @@ impl Page {
     pub fn named(name: &str) -> Option<Self> {
         let all = [
             Page::Home,
-            Page::Calendar,
             Page::Shelf,
             Page::Clipboard,
             Page::Notes,
-            Page::Focus,
             Page::Settings,
             Page::Notices,
         ];
@@ -361,21 +353,21 @@ impl Page {
 }
 
 /// A part of the settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tab {
-    #[default]
     Look,
     Place,
     Features,
     Claude,
-    App,
+    /// How the island starts and opens.
+    General,
+    Updates,
 }
 
 /// The settings that belong to one page, which are shown in its place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum List {
     Music,
-    Calendars,
     /// The notifications, with the apps that send them.
     Apps,
     Clips,
@@ -385,7 +377,6 @@ impl List {
     pub fn page(self) -> Page {
         match self {
             List::Music => Page::Home,
-            List::Calendars => Page::Calendar,
             List::Apps => Page::Notices,
             List::Clips => Page::Clipboard,
         }
@@ -393,7 +384,7 @@ impl List {
 
     /// The settings of a page, if it has any.
     pub fn of(page: Page) -> Option<Self> {
-        let all = [List::Music, List::Calendars, List::Apps, List::Clips];
+        let all = [List::Music, List::Apps, List::Clips];
         all.into_iter().find(|l| l.page() == page)
     }
 }
@@ -447,22 +438,18 @@ pub enum Action {
     Next,
     OpenAlert,
     DismissAlert,
-    Join,
     Show(Page),
     /// Rows and tiles are counted from the first visible one.
     ShelfOpen(usize),
     ShelfRemove(usize),
     ClipCopy(usize),
-    FocusToggle,
-    FocusReset,
-    FocusShorter,
-    FocusLonger,
     Style(Style),
     /// The number of the answer.
     Choose(Choice, usize),
     /// Counted from the left.
     Screen(usize),
-    Tab(Tab),
+    /// Show a part of the settings, or nothing to go back to all of them.
+    Tab(Option<Tab>),
     /// Show the profiles of an assistant, or nothing to go back.
     Assistant(Option<Agent>),
     /// Connect or disconnect this one of the visible profiles.
@@ -471,12 +458,6 @@ pub enum Action {
     ForgetProfile(usize),
     /// Look for a profile that is not in the list.
     FindProfile,
-    AddCalendar,
-    /// Shows or hides the events of one, counted from the first.
-    ShowCalendar(usize),
-    ForgetCalendar(usize),
-    /// Joins the meeting on this row.
-    Event(usize),
     ForgetClips,
     /// Shows the notes, or the things to do.
     PlainNotes(bool),
@@ -563,10 +544,6 @@ pub enum Effect {
     FindProfile,
     /// Start with Windows, or no longer.
     Startup,
-    /// Use the copied link.
-    AddCalendar,
-    /// The one with this id.
-    ForgetCalendar(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -574,15 +551,12 @@ pub struct Body {
     pub page: Page,
     /// List rows or shelf tiles shown, or 0 when the page has none.
     pub items: usize,
-    pub meeting: bool,
     /// Something is playing or paused.
     pub track: bool,
-    /// The focus timer's length can be changed.
-    pub adjust: bool,
     /// Screens to choose from, or 0 when there is only one.
     pub screens: usize,
-    /// The part of the settings on show.
-    pub tab: Tab,
+    /// The part of the settings on show. Without one, they all are, to choose from.
+    pub tab: Option<Tab>,
     /// The settings show the profiles of this assistant.
     pub assistant: Option<Agent>,
     /// Which of the visible profiles can be taken off the list, one bit for each.
@@ -592,8 +566,6 @@ pub struct Body {
     pub plain: bool,
     /// The settings show this list.
     pub list: Option<List>,
-    /// On the pages that show them, how many there are.
-    pub calendars: usize,
     /// The title's and the text's visible lines of the past notification on show.
     pub opened: Option<(usize, usize)>,
     /// The person's own colour can be chosen.
@@ -640,8 +612,6 @@ pub enum Shape {
     /// The cover and a moving wave.
     MusicChip,
     AlertChip,
-    MeetingChip,
-    FocusChip,
     /// The volume or brightness just changed.
     Level,
     /// The microphone, the camera or both are in use.
@@ -654,85 +624,6 @@ pub enum Shape {
         alert: Option<Card>,
         body: Option<Body>,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Run {
-    Stopped,
-    Running { ends: u64 },
-    Paused { left: u64 },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Focus {
-    pub on_break: bool,
-    pub minutes: u64,
-    pub run: Run,
-}
-
-impl Default for Focus {
-    fn default() -> Self {
-        Self {
-            on_break: false,
-            minutes: 25,
-            run: Run::Stopped,
-        }
-    }
-}
-
-impl Focus {
-    pub fn length(&self) -> u64 {
-        MINUTE
-            * if self.on_break {
-                BREAK_MINUTES
-            } else {
-                self.minutes
-            }
-    }
-
-    pub fn left(&self, now: u64) -> u64 {
-        match self.run {
-            Run::Stopped => self.length(),
-            Run::Running { ends } => ends.saturating_sub(now),
-            Run::Paused { left } => left,
-        }
-    }
-
-    /// How it goes on after a restart. The time went on meanwhile, and if it ran out
-    /// there is nobody left to tell.
-    pub fn resume(self, now: u64) -> Self {
-        let minutes = self.minutes.clamp(5, 120);
-        let longest = MINUTE * minutes.max(BREAK_MINUTES);
-        match self.run {
-            Run::Running { ends } if ends <= now || ends > now + longest => Self {
-                minutes,
-                ..Default::default()
-            },
-            Run::Paused { left } => Self {
-                minutes,
-                run: Run::Paused {
-                    left: left.min(longest),
-                },
-                ..self
-            },
-            _ => Self { minutes, ..self },
-        }
-    }
-
-    fn adjustable(&self) -> bool {
-        self.run == Run::Stopped && !self.on_break
-    }
-
-    fn toggle(&mut self, now: u64) {
-        self.run = match self.run {
-            Run::Running { ends } => Run::Paused {
-                left: ends.saturating_sub(now),
-            },
-            _ => Run::Running {
-                ends: now + self.left(now),
-            },
-        };
-    }
 }
 
 #[derive(Default)]
@@ -752,7 +643,7 @@ pub struct State {
     pub accent: Option<u32>,
     pub alerts: Vec<Alert>,
     pub page: Page,
-    pub tab: Tab,
+    pub tab: Option<Tab>,
     /// The assistant whose profiles the settings show.
     pub assistant: Option<Agent>,
     pub links: Links,
@@ -769,6 +660,8 @@ pub struct State {
     pub apps: Vec<App>,
     /// The pictures of the apps that sent some lately, by their names in Windows.
     pub icons: Vec<(String, Image)>,
+    /// The people who wrote lately, by a number made from the picture.
+    pub portraits: Vec<(u64, Image)>,
     /// What came before, the latest first.
     pub notices: Vec<Notice>,
     /// How many of those nobody has seen in the list.
@@ -777,7 +670,6 @@ pub struct State {
     pub opened: Option<usize>,
     pub laid: Laid,
     pub list: Option<List>,
-    pub focus: Focus,
     pub features: Features,
     /// Which of `KEYS` work right now, one bit for each.
     pub keys: u16,
@@ -789,13 +681,6 @@ pub struct State {
     pub power: Option<(u8, bool)>,
     /// This computer's offset from UTC, for showing times.
     pub utc_offset_minutes: i64,
-    pub calendars: Vec<Calendar>,
-    /// What each calendar holds, by its id.
-    fetched: Vec<(u64, Vec<Meeting>)>,
-    /// What is still to come in those on show, soonest first.
-    pub agenda: Vec<Meeting>,
-    /// Meetings already announced, by start time and title.
-    announced: Vec<(u64, String)>,
     scroll: usize,
     open_until: u64,
     /// A key has opened the card, even if cards should stay closed.
@@ -888,15 +773,6 @@ impl State {
         sessions.len()
     }
 
-    /// The next meeting that is still worth showing.
-    pub fn meeting(&self, now: u64) -> Option<&Meeting> {
-        // Someone in a long meeting cares about the one after it.
-        let current = |m: &&Meeting| {
-            !m.all_day && now < m.end && now < m.start + 15 * MINUTE && m.start < now + NEXT_WITHIN
-        };
-        self.agenda.iter().find(current)
-    }
-
     pub fn shape(&self, now: u64) -> Shape {
         let alert = self.alert().map(Alert::card);
         let tall = alert.is_some_and(|c| c != Card::Plain);
@@ -916,18 +792,14 @@ impl State {
                 Page::Clipboard => self.clips.len().min(CLIP_ROWS),
                 Page::Notes => self.notes.listed().count().min(NOTE_ROWS),
                 Page::Settings => self.length().0.min(PROFILE_ROWS),
-                Page::Calendar => self.agenda.len().min(EVENT_ROWS),
                 Page::Notices => self.notices.len().min(NOTICE_ROWS),
                 _ => 0,
             };
-            let meeting = self.page == Page::Home && list.is_none() && self.meeting(now).is_some();
             let features = self.features;
             let body = Some(Body {
                 page: self.page,
                 items,
-                meeting,
                 track: self.track.is_some() && list.is_none(),
-                adjust: self.focus.adjustable(),
                 screens: match self.screens.len() {
                     2.. if self.page == Page::Settings => self.screens.len().min(SCREEN_COUNT),
                     _ => 0,
@@ -944,10 +816,6 @@ impl State {
                 },
                 plain: self.page == Page::Notes && self.notes.plain,
                 list,
-                calendars: match self.page {
-                    Page::Calendar => self.calendars.len(),
-                    _ => 0,
-                },
                 opened: self.opened.filter(|_| self.page == Page::Notices).map(|_| {
                     let lines = self.laid.lines.len() - self.laid.heads;
                     (self.laid.heads, lines.min(NOTICE_LINES))
@@ -969,7 +837,6 @@ impl State {
                     | Source::Device(_)
                     | Source::Update
                     | Source::Connection(_)
-                    | Source::Calendar
                     | Source::Privacy(_)
             );
             return match open {
@@ -977,13 +844,6 @@ impl State {
                 true => Shape::Open { alert, body: None },
                 false => Shape::AlertChip,
             };
-        }
-        if matches!(self.focus.run, Run::Running { .. }) {
-            return Shape::FocusChip;
-        }
-        let soon = |m: &Meeting| now + MENTION_BEFORE >= m.start && now < m.start + JOIN_AFTER;
-        if self.meeting(now).is_some_and(soon) {
-            return Shape::MeetingChip;
         }
         match &self.sensors {
             [None, None] => {}
@@ -1113,6 +973,7 @@ impl State {
             tone,
             expires,
             reply,
+            portrait: None,
             text: None,
             laid: Laid::default(),
             source: Source::Claude(event),
@@ -1130,6 +991,7 @@ impl State {
             tone,
             expires: Some(now + lasts),
             reply: None,
+            portrait: None,
             text: None,
             laid: Laid::default(),
         };
@@ -1222,12 +1084,10 @@ impl State {
         let on = move |f| features.on(f);
         let all = [
             (Page::Home, on(Feature::Music)),
-            (Page::Calendar, on(Feature::Meetings)),
             (Page::Notices, on(Feature::Notifications)),
             (Page::Shelf, on(Feature::Shelf)),
             (Page::Clipboard, on(Feature::Clipboard)),
             (Page::Notes, on(Feature::Notes)),
-            (Page::Focus, on(Feature::Focus)),
             (Page::Settings, true),
         ];
         all.into_iter().filter(|p| p.1).map(|p| p.0)
@@ -1241,17 +1101,6 @@ impl State {
         }
         if off(Feature::Clipboard) {
             self.clips = Vec::new();
-        }
-        if off(Feature::Meetings) {
-            (self.fetched, self.agenda) = (Vec::new(), Vec::new());
-            self.alerts.retain(|a| !matches!(a.source, Source::Meeting(_)));
-        }
-        if off(Feature::Focus) {
-            self.focus = Focus {
-                minutes: self.focus.minutes,
-                ..Default::default()
-            };
-            self.alerts.retain(|a| a.source != Source::Focus);
         }
         if off(Feature::Devices) {
             self.power = None;
@@ -1271,7 +1120,7 @@ impl State {
             self.thumbs = Vec::new();
         }
         if off(Feature::Notifications) {
-            (self.icons, self.notices) = (Vec::new(), Vec::new());
+            (self.icons, self.portraits, self.notices) = (Vec::new(), Vec::new(), Vec::new());
             self.alerts.retain(|a| !matches!(a.source, Source::App(_)));
         }
         if off(Feature::Notes) {
@@ -1326,13 +1175,6 @@ impl State {
         self.notice(Source::Update, title, version, Tone::Info, now, 12 * SECOND);
     }
 
-    pub fn calendar_added(&mut self, id: u64, now: u64) {
-        if let Some(name) = self.calendar(id).map(|c| c.name.clone()) {
-            let title = "Calendar added".into();
-            self.notice(Source::Calendar, title, &name, Tone::Good, now, 4 * SECOND);
-        }
-    }
-
     pub fn connected(&mut self, agent: Agent, profile: &str, now: u64) {
         let title = format!("{} connected", agent.product());
         self.notice(
@@ -1365,7 +1207,7 @@ impl State {
 
     /// Keeps a notification for later, unless its app is turned off. Returns whether
     /// it was kept.
-    pub fn remember(&mut self, id: &str, title: &str, text: &str, icon: Option<Image>, now: u64) -> bool {
+    pub fn remember(&mut self, id: &str, title: &str, text: &str, pictures: Pictures, now: u64) -> bool {
         let Some(app) = self.apps.iter().find(|a| a.id == id && !a.muted) else {
             return false;
         };
@@ -1375,11 +1217,17 @@ impl State {
             title: if title.is_empty() { &app.name } else { title }.into(),
             text: text.into(),
             at: now,
+            portrait: pictures.portrait.as_ref().map(Image::number),
         };
-        if let Some(icon) = icon {
+        if let Some(icon) = pictures.icon {
             self.icons.retain(|i| i.0 != id);
             self.icons.insert(0, (id.into(), icon));
             self.icons.truncate(ICON_COUNT);
+        }
+        if let (Some(number), Some(portrait)) = (notice.portrait, pictures.portrait) {
+            self.portraits.retain(|p| p.0 != number);
+            self.portraits.insert(0, (number, portrait));
+            self.portraits.truncate(PORTRAIT_COUNT);
         }
         self.notices.insert(0, notice);
         self.notices.truncate(NOTICE_COUNT);
@@ -1392,6 +1240,11 @@ impl State {
     /// The picture of an app, if it has sent something lately.
     pub fn icon(&self, id: &str) -> Option<&Image> {
         self.icons.iter().find(|i| i.0 == id).map(|i| &i.1)
+    }
+
+    /// The picture of whoever wrote a notification.
+    pub fn portrait(&self, number: Option<u64>) -> Option<&Image> {
+        self.portraits.iter().find(|p| Some(p.0) == number).map(|p| &p.1)
     }
 
     /// The past notification on a visible row.
@@ -1420,8 +1273,8 @@ impl State {
     }
 
     /// Keeps and shows a notification, unless its app is turned off.
-    pub fn notify(&mut self, id: &str, title: &str, text: &str, icon: Option<Image>, now: u64) {
-        if !self.remember(id, title, text, icon, now) {
+    pub fn notify(&mut self, id: &str, title: &str, text: &str, pictures: Pictures, now: u64) {
+        if !self.remember(id, title, text, pictures, now) {
             return;
         }
         let Notice { name, title, .. } = self.notices[0].clone();
@@ -1444,6 +1297,7 @@ impl State {
             tone: Tone::Info,
             expires: Some(now + lasts),
             reply: None,
+            portrait: self.notices[0].portrait,
             text: full.then_some(text),
             laid: Laid::default(),
         };
@@ -1453,119 +1307,6 @@ impl State {
     pub fn updated(&mut self, version: &str, now: u64) {
         let title = "Jazeera Notch updated".into();
         self.notice(Source::Update, title, version, Tone::Good, now, 6 * SECOND);
-    }
-
-    /// Adds a calendar and returns its id, which has to be new.
-    pub fn add_calendar(&mut self, link: String, id: u64) -> Result<u64, String> {
-        if let Some(known) = self.calendars.iter().find(|c| c.link == link) {
-            return Err(format!("\"{}\" is already here.", known.name));
-        }
-        let free = |n: &usize| self.calendars.iter().all(|c| c.color != *n);
-        let Some(color) = (0..CALENDARS).find(free) else {
-            return Err(format!(
-                "There is room for {CALENDARS} calendars. Remove one first."
-            ));
-        };
-        self.calendars.push(Calendar {
-            id,
-            name: name_of(&link).into(),
-            link,
-            color,
-            ..Default::default()
-        });
-        Ok(id)
-    }
-
-    pub fn forget_calendar(&mut self, id: u64) {
-        self.calendars.retain(|c| c.id != id);
-        self.fetched.retain(|f| f.0 != id);
-        self.arrange();
-    }
-
-    /// Takes what a calendar holds now. Returns whether its name changed.
-    pub fn set_feed(&mut self, id: u64, mut feed: Feed) -> bool {
-        // It may have been removed meanwhile.
-        let Some(calendar) = self.calendars.iter_mut().find(|c| c.id == id) else {
-            return false;
-        };
-        calendar.stale = false;
-        let renamed = !feed.name.is_empty() && calendar.name != feed.name;
-        if renamed {
-            calendar.name = feed.name;
-        }
-        self.fetched.retain(|f| f.0 != id);
-        feed.meetings.iter_mut().for_each(|m| m.calendar = id);
-        self.fetched.push((id, feed.meetings));
-        let known = |a: &(u64, String)| {
-            let mut all = self.fetched.iter().flat_map(|f| &f.1);
-            all.any(|m| m.start == a.0 && m.title == a.1)
-        };
-        self.announced.retain(known);
-        self.arrange();
-        renamed
-    }
-
-    /// A calendar could not be read. What it held last stays.
-    pub fn feed_failed(&mut self, id: u64) {
-        if let Some(calendar) = self.calendars.iter_mut().find(|c| c.id == id) {
-            calendar.stale = true;
-        }
-    }
-
-    /// Whether an event may be missing because its calendar has not been read.
-    pub fn incomplete(&self) -> bool {
-        let read = |c: &Calendar| !c.stale && self.fetched.iter().any(|f| f.0 == c.id);
-        self.calendars.iter().any(|c| !c.hidden && !read(c))
-    }
-
-    pub fn calendar(&self, id: u64) -> Option<&Calendar> {
-        self.calendars.iter().find(|c| c.id == id)
-    }
-
-    /// Puts the calendars on show together.
-    fn arrange(&mut self) {
-        let shown = |id| self.calendar(id).is_some_and(|c| !c.hidden);
-        let all = self.fetched.iter().filter(|f| shown(f.0));
-        let mut agenda: Vec<Meeting> = all.flat_map(|f| f.1.iter().cloned()).collect();
-        // Of the same meeting in two calendars, the one with a link is kept.
-        let order = |m: &Meeting| (m.start, !m.all_day, m.end, m.title.clone(), m.link.is_none());
-        agenda.sort_by_cached_key(order);
-        agenda.dedup_by(|a, b| (a.start, a.end, &a.title) == (b.start, b.end, &b.title));
-        self.agenda = agenda;
-    }
-
-    /// The event on a visible row.
-    pub fn event(&self, row: usize) -> Option<&Meeting> {
-        self.agenda.get(self.first_item() + row)
-    }
-
-    /// The day of the event on a visible row, if the row above does not say it already.
-    pub fn day(&self, row: usize, now: u64) -> Option<String> {
-        let today = (now as i64 / MINUTE as i64 + self.utc_offset_minutes).div_euclid(1440);
-        let day = |row| self.event(row).map(|m| m.day().max(today));
-        let this = day(row)?;
-        if row > 0 && day(row - 1) == Some(this) {
-            return None;
-        }
-        Some(match this - today {
-            0 => "Today".into(),
-            1 => "Tomorrow".into(),
-            _ => day_name(this),
-        })
-    }
-
-    /// When an event is, as short as possible.
-    pub fn hours(&self, m: &Meeting, now: u64) -> String {
-        match m {
-            Meeting { all_day: true, .. } => "All day".into(),
-            _ if m.start <= now => format!("Now, until {}", time_of_day(m.end, m.offset)),
-            _ if m.end == m.start => time_of_day(m.start, m.offset),
-            _ => format!(
-                "{} – {}",
-                time_of_day(m.start, m.offset),
-                time_of_day(m.end, m.offset)
-            ),
-        }
     }
 
     pub fn add_clip(&mut self, text: String) {
@@ -1612,6 +1353,7 @@ impl State {
 
     pub fn show(&mut self, page: Page) {
         self.page = page;
+        self.tab = None;
         self.assistant = None;
         self.list = None;
         self.close_notice();
@@ -1637,7 +1379,6 @@ impl State {
             _ if self.open_list().is_some() => (0, 0, 1),
             Page::Shelf => (self.shelf.len(), SHELF_ROWS, SHELF_COLUMNS),
             Page::Clipboard => (self.clips.len(), CLIP_ROWS, 1),
-            Page::Calendar => (self.agenda.len(), EVENT_ROWS, 1),
             Page::Notes => (self.notes.listed().count(), NOTE_ROWS, 1),
             Page::Notices if self.opened.is_some() => {
                 (self.laid.lines.len() - self.laid.heads, NOTICE_LINES, 1)
@@ -1653,7 +1394,7 @@ impl State {
 
     /// The assistant whose profiles are on show.
     fn assistant(&self) -> Option<Agent> {
-        self.assistant.filter(|_| self.tab == Tab::Claude)
+        self.assistant.filter(|_| self.tab == Some(Tab::Claude))
     }
 
     fn open_list(&self) -> Option<List> {
@@ -1800,17 +1541,11 @@ impl State {
                 let Alert { source, tone, .. } = self.put_away()?;
                 match source {
                     Source::Claude(e) if e.window != 0 => return Some(Effect::ShowWindow(e.window)),
-                    Source::Meeting(link) => return link.map(Effect::OpenUrl),
                     Source::App(id) => return Some(open_app(&id)),
-                    Source::Focus => {
-                        self.focus.toggle(now);
-                        return Some(Effect::Save);
-                    }
                     Source::Update if tone == Tone::Info => return Some(Effect::Update),
                     _ => {}
                 }
             }
-            Action::Join => return self.meeting(now)?.link.clone().map(Effect::OpenUrl),
             Action::Show(page) => {
                 let effect = self.stop_writing();
                 self.show(page);
@@ -1861,17 +1596,6 @@ impl State {
                 return Some(Effect::ForgetProfile(profile.agent, profile.file.clone()));
             }
             Action::FindProfile => return Some(Effect::FindProfile),
-            Action::AddCalendar => return Some(Effect::AddCalendar),
-            Action::ShowCalendar(i) => {
-                let calendar = self.calendars.get_mut(i)?;
-                calendar.hidden = !calendar.hidden;
-                self.arrange();
-                return Some(Effect::Save);
-            }
-            Action::ForgetCalendar(i) => {
-                return self.calendars.get(i).map(|c| Effect::ForgetCalendar(c.id));
-            }
-            Action::Event(row) => return self.event(row)?.link.clone().map(Effect::OpenUrl),
             Action::ForgetClips => {
                 self.clear_clips();
                 return Some(Effect::Save);
@@ -1905,7 +1629,7 @@ impl State {
                 return Some(Effect::Save);
             }
             Action::ForgetNotices => {
-                self.notices = Vec::new();
+                (self.notices, self.portraits) = (Vec::new(), Vec::new());
                 self.close_notice();
                 return Some(Effect::Save);
             }
@@ -1973,27 +1697,6 @@ impl State {
                     return None;
                 }
                 *chosen = !*chosen;
-                return Some(Effect::Save);
-            }
-            Action::FocusToggle => {
-                self.focus.toggle(now);
-                return Some(Effect::Save);
-            }
-            Action::FocusReset => {
-                self.focus = Focus {
-                    minutes: self.focus.minutes,
-                    ..Default::default()
-                };
-                return Some(Effect::Save);
-            }
-            // The length can only be set while its buttons are on show.
-            Action::FocusShorter | Action::FocusLonger if !self.focus.adjustable() => {}
-            Action::FocusShorter => {
-                self.focus.minutes = self.focus.minutes.saturating_sub(5).max(5);
-                return Some(Effect::Save);
-            }
-            Action::FocusLonger => {
-                self.focus.minutes = (self.focus.minutes + 5).min(120);
                 return Some(Effect::Save);
             }
         }
@@ -2096,34 +1799,6 @@ impl State {
 
     /// Applies everything that is due. Call it before drawing.
     pub fn tick(&mut self, now: u64) {
-        if matches!(self.focus.run, Run::Running { ends } if ends <= now) {
-            self.focus.run = Run::Stopped;
-            self.focus.on_break = !self.focus.on_break;
-            let (title, detail) = if self.focus.on_break {
-                ("Focus time is up", "Click to start a 5 minute break")
-            } else {
-                ("Break is over", "Click to start focusing again")
-            };
-            self.notice(Source::Focus, title.into(), detail, Tone::Good, now, 30 * SECOND);
-        }
-        self.agenda.retain(|m| now < m.end.max(m.start + MINUTE));
-        let due = |m: &&Meeting| !m.all_day && now + REMIND_BEFORE >= m.start && now < m.start + JOIN_AFTER;
-        let new = |m: &&Meeting| !self.announced.iter().any(|a| a.0 == m.start && a.1 == m.title);
-        if let Some(m) = self.agenda.iter().filter(due).find(new).cloned() {
-            self.announced.push((m.start, m.title.clone()));
-            let detail = match m.link {
-                Some(_) => format!("Starts {} · click to join", starts_in(m.start, now)),
-                None => format!("Starts {}", starts_in(m.start, now)),
-            };
-            self.notice(
-                Source::Meeting(m.link),
-                m.title,
-                &detail,
-                Tone::Info,
-                now,
-                20 * SECOND,
-            );
-        }
         let hovered = self.hovered;
         // Nobody should have it taken away while they read.
         let hold = |a: &Alert| match a.source {
@@ -2167,23 +1842,6 @@ impl State {
         }
         times.extend(self.level.map(|l| l.1));
         let shape = self.shape(now);
-        let focus_page = matches!(
-            shape,
-            Shape::Open {
-                body: Some(Body {
-                    page: Page::Focus,
-                    ..
-                }),
-                ..
-            }
-        );
-        if let Run::Running { ends } = self.focus.run {
-            times.push(ends);
-            if focus_page || shape == Shape::FocusChip {
-                let left = ends.saturating_sub(now);
-                times.push(ends - (left.max(1) - 1) / SECOND * SECOND);
-            }
-        }
         if let Some(track) = self.track.as_ref().filter(|t| t.playing) {
             let shown = matches!(
                 shape,
@@ -2196,55 +1854,13 @@ impl State {
                 times.push(now + SECOND - track.position_at(now) % SECOND);
             }
         }
-        for m in &self.agenda {
-            times.push(m.end.max(m.start + MINUTE));
-            if m.all_day {
-                continue;
-            }
-            let marks = [MENTION_BEFORE, REMIND_BEFORE, 0].map(|before| m.start.saturating_sub(before));
-            times.extend(marks);
-            times.extend([m.start + JOIN_AFTER, m.start + 15 * MINUTE]);
-        }
-        let shows_meeting = shape == Shape::MeetingChip
-            || matches!(
-                shape,
-                Shape::Open {
-                    body: Some(Body { meeting: true, .. }),
-                    ..
-                }
-            );
-        if let Some(m) = self.meeting(now).filter(|m| shows_meeting && m.start > now) {
-            times.push(m.start - (m.start - now - 1) / MINUTE * MINUTE);
-        }
         times.into_iter().filter(|t| *t > now).min()
-    }
-
-    /// "in 12 min", or the time of day when it is further away.
-    pub fn when(&self, m: &Meeting, now: u64) -> String {
-        if m.start > now + 60 * MINUTE {
-            let today = (now as i64 / MINUTE as i64 + self.utc_offset_minutes).div_euclid(1440);
-            let day = if m.day() > today { "tomorrow at" } else { "at" };
-            return format!("{day} {}", time_of_day(m.start, m.offset));
-        }
-        starts_in(m.start, now)
     }
 }
 
 fn time_of_day(at: u64, offset: i64) -> String {
     let minutes = (at as i64 / MINUTE as i64 + offset).rem_euclid(1440);
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
-fn starts_in(start: u64, now: u64) -> String {
-    match start.saturating_sub(now).div_ceil(MINUTE) {
-        0 => "now".into(),
-        n => format!("in {n} min"),
-    }
-}
-
-/// "24:59", rounded up, so that a timer ends when it reads zero.
-pub fn countdown(left: u64) -> String {
-    clock(left.div_ceil(SECOND))
 }
 
 /// "3:07" or "1:02:03"
@@ -2544,126 +2160,6 @@ mod tests {
     }
 
     #[test]
-    fn meetings_are_mentioned_announced_once_and_joined() {
-        let start = 100 * MINUTE;
-        let link = Some("https://meet.google.com/a".to_string());
-        let m = Meeting {
-            start,
-            end: start + 30 * MINUTE,
-            title: "Sync".into(),
-            link: link.clone(),
-            ..Default::default()
-        };
-        let feed = Feed {
-            meetings: vec![m],
-            ..Default::default()
-        };
-        let mut s = State::default();
-        s.add_calendar("https://a/".into(), 1).unwrap();
-        s.set_feed(1, feed.clone());
-        assert_eq!(s.next_change(0), Some(85 * MINUTE));
-        assert_eq!(s.shape(85 * MINUTE), Shape::MeetingChip);
-        assert_eq!(s.next_change(85 * MINUTE), Some(86 * MINUTE));
-
-        s.tick(95 * MINUTE);
-        assert_eq!(s.alert().unwrap().detail, "Starts in 5 min · click to join");
-        assert_eq!(s.act(Action::OpenAlert, 95 * MINUTE), link.map(Effect::OpenUrl));
-        s.set_feed(1, feed);
-        s.tick(96 * MINUTE);
-        assert!(s.alerts.is_empty(), "a refresh does not announce it again");
-        assert!(s.meeting(start + 16 * MINUTE).is_none());
-    }
-
-    #[test]
-    fn times_of_day_use_the_local_offset() {
-        let s = State {
-            utc_offset_minutes: 60,
-            ..Default::default()
-        };
-        let hour = 60 * MINUTE;
-        let when = |start| {
-            let m = Meeting {
-                start,
-                offset: 60,
-                ..Default::default()
-            };
-            s.when(&m, 8 * hour)
-        };
-        assert_eq!(when(14 * hour + 30 * MINUTE), "at 15:30");
-        assert_eq!(when(23 * hour + 5 * MINUTE), "tomorrow at 00:05");
-        assert_eq!(when(8 * hour), "now");
-    }
-
-    #[test]
-    fn calendars_make_one_agenda_and_can_be_hidden() {
-        let hour = 60 * MINUTE;
-        let event = |start: u64, title: &str, link: Option<&str>| Meeting {
-            start: start * hour,
-            end: (start + 1) * hour,
-            title: title.into(),
-            link: link.map(String::from),
-            ..Default::default()
-        };
-        let feed = |name: &str, meetings| Feed {
-            name: name.into(),
-            meetings,
-        };
-        let mut s = State::default();
-        s.show(Page::Calendar);
-        s.add_calendar("https://calendar.google.com/a".into(), 1).unwrap();
-        s.add_calendar("https://outlook.live.com/b".into(), 2).unwrap();
-        assert!(s.add_calendar("https://outlook.live.com/b".into(), 3).is_err());
-        assert_eq!(
-            (s.calendars[1].name.as_str(), s.calendars[1].color),
-            ("Outlook", 1)
-        );
-        let holiday = Meeting {
-            end: 48 * hour,
-            all_day: true,
-            ..event(24, "Holiday", None)
-        };
-        let private = vec![event(10, "Sync", None), event(30, "Dentist", None), holiday];
-        assert!(s.set_feed(1, feed("Me", private)));
-        assert!(!s.set_feed(2, feed("", vec![event(10, "Sync", Some("https://zoom.us/j/1"))])));
-        assert!(!s.incomplete());
-        s.feed_failed(2);
-        assert!(
-            s.incomplete() && s.agenda.len() == 3,
-            "the last known events stay"
-        );
-        assert!(!s.set_feed(9, feed("Gone", vec![event(11, "No", None)])));
-        s.tick(8 * hour);
-        let titles = |s: &State| s.agenda.iter().map(|m| m.title.clone()).collect::<Vec<_>>();
-        assert_eq!(
-            titles(&s),
-            ["Sync", "Holiday", "Dentist"],
-            "the same one shows once"
-        );
-        assert!(s.act(Action::Event(0), 0).is_some(), "with the link");
-        let days: Vec<_> = (0..4).map(|i| s.day(i, 8 * hour)).collect();
-        assert_eq!(days, [Some("Today".into()), Some("Tomorrow".into()), None, None]);
-        assert_eq!(s.hours(&s.agenda[0], 8 * hour), "10:00 – 11:00");
-        assert_eq!(s.hours(&s.agenda[1], 8 * hour), "All day");
-
-        assert_eq!(s.act(Action::ShowCalendar(0), 0), Some(Effect::Save));
-        assert_eq!(titles(&s), ["Sync"]);
-        s.act(Action::ShowCalendar(0), 0);
-        s.tick(23 * hour + 59 * MINUTE);
-        assert_eq!(titles(&s), ["Holiday", "Dentist"]);
-        assert!(s.alert().is_none(), "a whole day is not announced");
-        assert_eq!(s.meeting(24 * hour).unwrap().title, "Dentist");
-        assert_eq!(
-            s.act(Action::ForgetCalendar(0), 0),
-            Some(Effect::ForgetCalendar(1))
-        );
-        s.forget_calendar(1);
-        s.tick(24 * hour);
-        assert!(s.agenda.is_empty());
-        s.add_calendar("https://c/".into(), 4).unwrap();
-        assert_eq!(s.calendars[1].color, 0, "a colour comes free again");
-    }
-
-    #[test]
     fn the_battery_speaks_only_when_something_changed() {
         let mut s = State::default();
         s.set_power(Some((21, false)), 0);
@@ -2675,31 +2171,6 @@ mod tests {
         s.set_power(Some((19, true)), 0);
         assert_eq!(s.alerts.len(), 1, "charging replaces the warning");
         assert_eq!(s.alert().unwrap().title, "Charging");
-    }
-
-    #[test]
-    fn the_timer_runs_pauses_and_offers_a_break() {
-        let mut s = State::default();
-        s.act(Action::FocusShorter, 0);
-        s.act(Action::FocusToggle, 0);
-        assert_eq!(s.shape(1), Shape::FocusChip);
-        assert_eq!(s.next_change(0), Some(SECOND));
-        s.act(Action::FocusToggle, MINUTE);
-        assert_eq!(s.focus.run, Run::Paused { left: 19 * MINUTE });
-        s.act(Action::FocusToggle, 5 * MINUTE);
-        s.show(Page::Focus);
-        s.hovered = true;
-        assert_eq!(
-            s.next_change(5 * MINUTE),
-            Some(5 * MINUTE + SECOND),
-            "the page counts seconds"
-        );
-
-        s.tick(24 * MINUTE);
-        assert_eq!(s.alert().unwrap().title, "Focus time is up");
-        s.act(Action::OpenAlert, 24 * MINUTE);
-        assert_eq!(s.focus.run, Run::Running { ends: 29 * MINUTE });
-        assert_eq!(countdown(61 * SECOND), "1:01");
     }
 
     #[test]
@@ -2840,12 +2311,7 @@ mod tests {
         assert_eq!(s.shape(0), Shape::Notice);
         s.tick(5_000);
         assert_eq!(s.shape(5_000), Shape::Privacy { both: false });
-        for f in [
-            Feature::Clipboard,
-            Feature::Privacy,
-            Feature::Music,
-            Feature::Meetings,
-        ] {
+        for f in [Feature::Clipboard, Feature::Privacy, Feature::Music] {
             s.act(Action::Feature(f), 5_000);
         }
         s.tick(5_000);
@@ -2857,10 +2323,10 @@ mod tests {
     #[test]
     fn only_chosen_apps_may_speak() {
         let mut s = State::default();
-        s.notify("wa", "Sara", "Hello", None, 0);
+        s.notify("wa", "Sara", "Hello", Pictures::default(), 0);
         assert!(s.alert().is_none(), "nobody knows this app");
         assert!(s.meet("wa", "WhatsApp") && !s.meet("wa", "WhatsApp"));
-        s.notify("wa", "Sara", "Hello", None, 0);
+        s.notify("wa", "Sara", "Hello", Pictures::default(), 0);
         assert_eq!(s.alert().unwrap().detail, "WhatsApp · Hello");
         assert!(matches!(s.shape(100), Shape::Open { .. }));
         let open = s.act(Action::OpenAlert, 200);
@@ -2868,11 +2334,11 @@ mod tests {
         s.act(Action::List(Some(List::Apps)), 0);
         assert_eq!(s.page, Page::Notices, "they open in place of their own page");
         assert_eq!(s.act(Action::App(0), 0), Some(Effect::Save));
-        s.notify("wa", "Sara", "Hello", None, 300);
+        s.notify("wa", "Sara", "Hello", Pictures::default(), 300);
         assert!(s.alert().is_none());
         s.claude(asking(5, permit()), 400, false);
         s.meet("mail", "Mail");
-        s.notify("mail", "Karim", "Hi", None, 500);
+        s.notify("mail", "Karim", "Hi", Pictures::default(), 500);
         assert!(s.alert().unwrap().reply.is_some(), "a question stays in front");
     }
 
@@ -2899,7 +2365,33 @@ mod tests {
         s.act(Action::List(Some(List::Music)), 0);
         s.leave();
         assert_eq!((s.page, body(&s).list), (Page::Home, None), "closed again");
-        assert_eq!(List::of(Page::Focus), None);
+        assert_eq!(List::of(Page::Notes), None);
+    }
+
+    #[test]
+    fn people_keep_their_own_pictures() {
+        let mut s = State::default();
+        s.meet("wa", "WhatsApp");
+        let from = |s: &mut State, color: Option<u32>| {
+            let portrait = color.map(|c| Image {
+                w: 1,
+                h: 1,
+                px: vec![c],
+            });
+            s.notify("wa", "x", "y", Pictures { icon: None, portrait }, 0);
+        };
+        from(&mut s, Some(1));
+        from(&mut s, Some(2));
+        from(&mut s, Some(1));
+        from(&mut s, None);
+        assert_eq!(s.portraits.len(), 2, "the same one is kept once");
+        let shown = |i: usize| s.portrait(s.notices[i].portrait).map(|p| p.px[0]);
+        assert_eq!([0, 1, 2, 3].map(shown), [None, Some(1), Some(2), Some(1)]);
+        assert_eq!(s.alert().unwrap().portrait, None);
+        (0..99).for_each(|c| from(&mut s, Some(c)));
+        assert_eq!(s.portraits.len(), PORTRAIT_COUNT);
+        s.act(Action::ForgetNotices, 0);
+        assert!(s.portraits.is_empty());
     }
 
     #[test]
@@ -2907,8 +2399,8 @@ mod tests {
         let day = 24 * 60 * MINUTE;
         let mut s = State::default();
         s.meet("wa", "WhatsApp");
-        s.notify("wa", "Sara", "one\ntwo", None, day);
-        s.notify("wa", "", "three", None, day + MINUTE);
+        s.notify("wa", "Sara", "one\ntwo", Pictures::default(), day);
+        s.notify("wa", "", "three", Pictures::default(), day + MINUTE);
         assert_eq!((s.notices.len(), s.unseen), (2, 2));
         assert_eq!(s.alerts.len(), 1, "the newer one takes the place of the older");
         s.act(Action::DismissAlert, day + MINUTE);
@@ -2922,7 +2414,7 @@ mod tests {
                 .is_some_and(|n| n.0 == "Sara" && n.1 == "one\ntwo" && !n.2)
         );
         // Another one arrives, and this one stays open.
-        assert!(s.remember("wa", "Ali", "four", None, 2 * day));
+        assert!(s.remember("wa", "Ali", "four", Pictures::default(), 2 * day));
         let copied = s.act(Action::NoticeCopy, 2 * day);
         assert_eq!(copied, Some(Effect::Copy("Sara\none\ntwo".into())));
         assert_eq!(s.came_exactly(day, 2 * day), "Yesterday, 00:00");
@@ -2939,7 +2431,7 @@ mod tests {
             let mut s = State::default();
             s.look.choose(Choice::Text, !full as usize);
             s.meet("wa", "WhatsApp");
-            s.notify("wa", "Sara", text, None, 0);
+            s.notify("wa", "Sara", text, Pictures::default(), 0);
             s.alerts[0].expires.unwrap()
         };
         let long = "word ".repeat(40);
@@ -2950,7 +2442,7 @@ mod tests {
         // While somebody reads it, it stays.
         let mut s = State::default();
         s.meet("wa", "WhatsApp");
-        s.notify("wa", "Sara", "Hi", None, 0);
+        s.notify("wa", "Sara", "Hi", Pictures::default(), 0);
         s.hovered = true;
         s.tick(10 * SECOND);
         assert_eq!(s.next_change(10 * SECOND), Some(25 * SECOND));
@@ -3003,26 +2495,11 @@ mod tests {
         s.leave();
         assert_eq!(s.page, Page::Home);
         s.act(Action::Choose(Choice::Opens, 1), 0);
-        s.show(Page::Focus);
+        s.show(Page::Shelf);
         s.leave();
-        assert_eq!(s.page, Page::Focus);
+        assert_eq!(s.page, Page::Shelf);
         for page in State::pages(Features::default()) {
             assert_eq!(Page::named(page.name()), Some(page));
         }
-    }
-
-    #[test]
-    fn a_timer_goes_on_after_a_restart() {
-        let mut focus = Focus {
-            minutes: 50,
-            ..Default::default()
-        };
-        focus.toggle(MINUTE);
-        assert_eq!(focus.clone().resume(11 * MINUTE).left(11 * MINUTE), 40 * MINUTE);
-        // It ran out while the computer was off.
-        let over = focus.clone().resume(60 * MINUTE);
-        assert_eq!((over.run, over.minutes), (Run::Stopped, 50));
-        focus.toggle(11 * MINUTE);
-        assert_eq!(focus.clone().resume(900 * MINUTE), focus);
     }
 }

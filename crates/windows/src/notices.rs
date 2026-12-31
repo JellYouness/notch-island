@@ -2,15 +2,15 @@
 //! for them, but it changes one of its own internal states with each one. Reading
 //! them takes a lot of memory, so that happens in a separate process.
 
-use crate::calendar::now;
+use crate::clock::now;
+use crate::portraits;
 use crate::settings::{read_image, write_image};
-use crate::system::{Notify, UiEvent, decode};
+use crate::system::{Notify, UiEvent};
 use crate::web;
-use island_core::canvas::Image;
+use island_core::state::Pictures;
 use serde_json::{Value, json};
 use std::ffi::c_void;
 use std::time::Duration;
-use windows::Foundation::Size;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -26,7 +26,6 @@ pub const WM_NOTICE: u32 = WM_APP + 5;
 
 /// What counts as having just arrived, in milliseconds.
 const FRESH: u64 = 10_000;
-const ICON_SIDE: u32 = 72;
 /// Letters of one text. Windows shows far fewer itself.
 const LENGTH: usize = 2_000;
 
@@ -126,7 +125,7 @@ pub struct Heard {
     pub name: String,
     pub title: String,
     pub text: String,
-    pub icon: Option<Image>,
+    pub pictures: Pictures,
     /// It has just arrived.
     pub fresh: bool,
     /// Somebody asked for silence.
@@ -151,7 +150,10 @@ fn parse(line: &str) -> Option<Heard> {
         name: text("name"),
         title: text("title"),
         text: text("text"),
-        icon: read_image(&v),
+        pictures: Pictures {
+            icon: read_image(&v["icon"]),
+            portrait: read_image(&v["portrait"]),
+        },
         fresh: v["fresh"].as_bool().unwrap_or(false),
         quiet: v["quiet"].as_bool().unwrap_or(false),
     })
@@ -224,13 +226,14 @@ fn describe(one: &UserNotification, first: bool, quiet: bool) -> Result<(String,
         let mut texts = texts.into_iter();
         v["title"] = texts.next().unwrap_or_default().into();
         v["text"] = texts.collect::<Vec<_>>().join("\n").into();
-        let side = Size {
-            Width: 48.0,
-            Height: 48.0,
-        };
-        let logo = shown.GetLogo(side).and_then(|l| l.OpenReadAsync()?.join());
-        if let Ok(icon) = logo.and_then(|l| decode(&l, ICON_SIDE)) {
-            write_image(&mut v, &icon);
+        let id = app.AppUserModelId()?.to_string_lossy();
+        for (key, image) in [
+            ("icon", portraits::icon(&id, &shown)),
+            ("portrait", portraits::sender(one.Id()?, &id)),
+        ] {
+            if let Some(image) = image {
+                write_image(&mut v[key], &image);
+            }
         }
     }
     Ok((v.to_string(), fresh))

@@ -15,6 +15,7 @@ windows-core = "0.101"
 version = "0.101"
 features = [
     "ApplicationModel",
+    "Data_Xml_Dom",
     "Devices_Bluetooth",
     "Devices_Enumeration",
     "Foundation",

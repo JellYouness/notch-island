@@ -1,6 +1,7 @@
 //! A small software painter. Pixels are premultiplied 0xAARRGGBB, which is what
 //! a layered window on Windows and a CGImage on macOS both accept.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -68,9 +69,83 @@ impl Image {
         Self { w, h, px }
     }
 
+    /// The picture without the empty space around it, as a square. Apps often come with
+    /// a small icon in the middle of a large nothing.
+    pub fn trimmed(self) -> Self {
+        let solid = |x: usize, y: usize| self.px[y * self.w + x] >> 24 > 24;
+        let rows: Vec<usize> = (0..self.h)
+            .filter(|y| (0..self.w).any(|x| solid(x, *y)))
+            .collect();
+        let columns: Vec<usize> = (0..self.w)
+            .filter(|x| (0..self.h).any(|y| solid(*x, y)))
+            .collect();
+        let (Some((top, bottom)), Some((left, right))) = (ends(&rows), ends(&columns)) else {
+            return self;
+        };
+        let (w, h) = (right - left + 1, bottom - top + 1);
+        let side = w.max(h);
+        let (dx, dy) = ((side - w) / 2, (side - h) / 2);
+        let mut px = vec![0; side * side];
+        for y in 0..h {
+            let from = (top + y) * self.w + left;
+            let to = (dy + y) * side + dx;
+            px[to..to + w].copy_from_slice(&self.px[from..from + w]);
+        }
+        Self { w: side, h: side, px }
+    }
+
+    /// The middle of the picture as a square of at most this size.
+    pub fn shrunk(self, side: usize) -> Self {
+        let short = self.w.min(self.h);
+        if short == 0 || (short <= side && self.w == self.h) {
+            return self;
+        }
+        let side = side.min(short);
+        let (left, top) = ((self.w - short) / 2, (self.h - short) / 2);
+        let part = |i: usize| i * short / side..((i + 1) * short).div_ceil(side);
+        let average = |i: usize| {
+            let (columns, rows) = (part(i % side), part(i / side));
+            let count = (columns.len() * rows.len()) as u32;
+            let mut sum = [count / 2; 4];
+            for y in rows {
+                for x in columns.clone() {
+                    let p = self.px[(top + y) * self.w + left + x];
+                    sum.iter_mut()
+                        .zip(p.to_le_bytes())
+                        .for_each(|(s, b)| *s += b as u32);
+                }
+            }
+            u32::from_le_bytes(sum.map(|s| (s / count) as u8))
+        };
+        let px = (0..side * side).map(average).collect();
+        Self { w: side, h: side, px }
+    }
+
+    /// Cuts a square picture to a circle.
+    pub fn round(mut self) -> Self {
+        let r = Rect::new(0.0, 0.0, self.w as f32, self.h as f32);
+        for (i, p) in self.px.iter_mut().enumerate() {
+            let (x, y) = ((i % self.w) as f32 + 0.5, (i / self.w) as f32 + 0.5);
+            let cover = coverage(rounded_distance(r, r.w / 2.0, x, y));
+            *p = mul(*p, byte(cover));
+        }
+        self
+    }
+
+    /// The same for equal pictures.
+    pub fn number(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (self.w, &self.px).hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub fn opaque(&self) -> bool {
         self.px.iter().all(|p| p >> 24 == 255)
     }
+}
+
+fn ends(all: &[usize]) -> Option<(usize, usize)> {
+    Some((*all.first()?, *all.last()?))
 }
 
 /// How much of each pixel a piece of text covers.
@@ -703,6 +778,38 @@ mod tests {
         let mut px = vec![0; w * h];
         f(&mut Canvas::new(w, h, &mut px));
         px
+    }
+
+    #[test]
+    fn an_icon_loses_its_empty_edge_and_a_photo_its_corners() {
+        let mut px = vec![0; 40 * 40];
+        (12..20).for_each(|y| px[y * 40 + 10..y * 40 + 26].fill(0xffff_0000));
+        let icon = Image { w: 40, h: 40, px }.trimmed();
+        assert_eq!((icon.w, icon.h), (16, 16), "as wide as what is in it");
+        assert_eq!(
+            [icon.px[0], icon.px[4 * 16]],
+            [0, 0xffff_0000],
+            "and in the middle"
+        );
+        let icon = icon.shrunk(8);
+        assert_eq!((icon.w, icon.px[0], icon.px[3 * 8 + 3]), (8, 0, 0xffff_0000));
+        let empty = Image {
+            w: 3,
+            h: 3,
+            px: vec![0; 9],
+        }
+        .trimmed();
+        assert_eq!(empty.w, 3);
+
+        let photo = Image {
+            w: 30,
+            h: 20,
+            px: vec![0xff11_2233; 600],
+        };
+        let photo = photo.shrunk(72);
+        assert_eq!((photo.w, photo.h), (20, 20), "never larger than it came");
+        let photo = photo.round();
+        assert_eq!((photo.px[0], photo.px[10 * 20 + 10]), (0, 0xff11_2233));
     }
 
     #[test]

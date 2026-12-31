@@ -5,14 +5,15 @@
 //! The apps draw text with the system's own tools, so letters look a little different there.
 
 use fontdue::Font;
-use island_core::calendar::{Feed, Meeting};
 use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::feature::Feature;
 use island_core::look::{Choice, Look, Style};
 use island_core::motion::{Feel, Spring};
 use island_core::notes::Edit;
-use island_core::state::{Action, Level, List, Media, Page, Profile, Shape, State, Tab, Track, Updates};
+use island_core::state::{
+    Action, Level, List, Media, Page, Pictures, Profile, Shape, State, Tab, Track, Updates,
+};
 use island_core::view::{
     BACKDROP, Frame, Lines, Rasterize, Transition, Weight, art_spot, draw, lay_out, size,
 };
@@ -329,58 +330,21 @@ fn question(multi: bool) -> serde_json::Value {
     ]})
 }
 
-/// An event some minutes from now, or a whole day some days from now.
-fn event(at: i64, minutes: u64, title: &str, link: bool) -> Meeting {
-    let start = NOW.saturating_add_signed(at * MINUTE as i64);
-    Meeting {
-        start,
-        end: start + minutes * MINUTE,
-        title: title.into(),
-        link: link.then(|| "https://meet.google.com/abc".into()),
-        ..Default::default()
+/// Something like an app's icon.
+fn sign() -> Image {
+    let px = (0..72 * 72).map(|_| 0xff25_d366).collect();
+    Image { w: 72, h: 72, px }
+}
+
+/// Something like a photo, cut to a circle.
+fn face() -> Image {
+    let px = (0..72 * 72u32).map(|i| 0xff80_5040 + (i / 72) * 0x01_0101 + (i % 72));
+    Image {
+        w: 72,
+        h: 72,
+        px: px.collect(),
     }
-}
-
-fn calendar(s: &mut State, name: &str, meetings: Vec<Meeting>) {
-    let id = s.calendars.len() as u64 + 1;
-    s.add_calendar(format!("https://a/{id}"), id).unwrap();
-    let name = name.into();
-    s.set_feed(id, Feed { name, meetings });
-}
-
-fn meeting(s: &mut State, minutes: i64) {
-    calendar(s, "Work", vec![event(minutes, 30, "Weekly design review", true)]);
-}
-
-/// Three calendars with a busy day.
-fn calendars(s: &mut State) {
-    let day = 24 * 60;
-    let holiday = Meeting {
-        start: (NOW / MINUTE / 1440 + 1) * 1440 * MINUTE,
-        end: (NOW / MINUTE / 1440 + 2) * 1440 * MINUTE,
-        all_day: true,
-        ..event(0, 0, "New Year's Day", false)
-    };
-    let work = vec![
-        event(-10, 40, "Weekly design review", true),
-        event(
-            95,
-            30,
-            "Call with the printing company about the new prices",
-            true,
-        ),
-        event(day + 60, 60, "Planning", true),
-    ];
-    calendar(s, "Work", work);
-    calendar(
-        s,
-        "Personal",
-        vec![
-            event(170, 45, "Dentist", false),
-            event(3 * day, 90, "Dinner", false),
-        ],
-    );
-    calendar(s, "Public holidays", vec![holiday]);
+    .round()
 }
 
 fn open(s: &mut State, page: Page) {
@@ -409,9 +373,46 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 72] {
+fn scenes() -> [Scene; 68] {
     use serde_json::json;
     [
+        |s| {
+            messages(s);
+            open(s, Page::Notices);
+            None
+        },
+        |s| {
+            messages(s);
+            let (icon, portrait) = (Some(sign()), Some(face()));
+            let text = "Are we still on for tomorrow? I can bring the plans.";
+            s.notify("WhatsApp", "Sara", text, Pictures { icon, portrait }, NOW);
+            None
+        },
+        |s| {
+            messages(s);
+            let icon = Some(sign());
+            s.notify("WhatsApp", "Sara", "Hi", Pictures { icon, portrait: None }, NOW);
+            None
+        },
+        |s| {
+            open(s, Page::Settings);
+            s.links.updates = Updates::Found("0.13.0".into());
+            Some(Action::Tab(Some(Tab::Place)))
+        },
+        |s| {
+            open(s, Page::Settings);
+            s.act(Action::Tab(Some(Tab::Updates)), NOW);
+            Some(Action::Tab(None))
+        },
+        |s| {
+            open(s, Page::Settings);
+            s.act(Action::Tab(Some(Tab::Features)), NOW);
+            None
+        },
+        |s| {
+            open(s, Page::Shelf);
+            None
+        },
         |s| {
             finished(s, SHORT);
             None
@@ -449,43 +450,9 @@ fn scenes() -> [Scene; 72] {
             None
         },
         |s| {
-            s.tab = Tab::Claude;
             s.links.profiles = profiles();
             open(s, Page::Settings);
-            None
-        },
-        |s| {
-            calendars(s);
-            open(s, Page::Calendar);
-            Some(Action::Event(1))
-        },
-        |s| {
-            calendars(s);
-            open(s, Page::Calendar);
-            s.act(Action::ShowCalendar(0), NOW);
-            Some(Action::ShowCalendar(1))
-        },
-        |s| {
-            open(s, Page::Calendar);
-            None
-        },
-        |s| {
-            calendar(s, "Work", vec![]);
-            open(s, Page::Calendar);
-            None
-        },
-        |s| {
-            calendars(s);
-            open(s, Page::Settings);
-            s.act(Action::Tab(Tab::App), NOW);
-            s.act(Action::List(Some(List::Calendars)), NOW);
-            s.act(Action::ShowCalendar(2), NOW);
-            s.feed_failed(2);
-            Some(Action::ForgetCalendar(1))
-        },
-        |s| {
-            meeting(s, 200);
-            s.calendar_added(1, NOW);
+            s.tab = Some(Tab::Claude);
             None
         },
         |s| {
@@ -529,7 +496,7 @@ fn scenes() -> [Scene; 72] {
                 "wa",
                 "Sara",
                 "Are you coming tonight? We start at eight.",
-                None,
+                Pictures::default(),
                 NOW,
             );
             None
@@ -560,6 +527,7 @@ fn scenes() -> [Scene; 72] {
         |s| {
             s.look.style = Style::Own;
             open(s, Page::Settings);
+            s.tab = Some(Tab::Look);
             None
         },
         |s| {
@@ -567,6 +535,7 @@ fn scenes() -> [Scene; 72] {
             s.look.hue = 42;
             s.look.choose(Choice::Finish, 1);
             open(s, Page::Settings);
+            s.tab = Some(Tab::Look);
             None
         },
         |s| {
@@ -578,23 +547,32 @@ fn scenes() -> [Scene; 72] {
         },
         |s| {
             s.look.style = Style::Aurora;
-            open(s, Page::Focus);
+            messages(s);
+            open(s, Page::Notices);
             None
         },
         |s| {
             s.look.style = Style::Ocean;
-            open(s, Page::Focus);
+            messages(s);
+            open(s, Page::Notices);
             None
         },
         |s| {
             s.look.style = Style::Rose;
-            open(s, Page::Focus);
+            messages(s);
+            open(s, Page::Notices);
             None
         },
         |s| {
             s.meet("mail", "Mail");
             let icon = s.art.take();
-            s.notify("mail", "Karim", "The contract is signed", icon, NOW);
+            s.notify(
+                "mail",
+                "Karim",
+                "The contract is signed",
+                Pictures { icon, portrait: None },
+                NOW,
+            );
             None
         },
         |s| {
@@ -608,7 +586,7 @@ fn scenes() -> [Scene; 72] {
         },
         |s| {
             open(s, Page::Settings);
-            s.act(Action::Tab(Tab::Features), NOW);
+            s.act(Action::Tab(Some(Tab::Features)), NOW);
             for f in [Feature::Clipboard, Feature::Devices] {
                 s.act(Action::Feature(f), NOW);
             }
@@ -617,7 +595,7 @@ fn scenes() -> [Scene; 72] {
         |s| {
             open(s, Page::Settings);
             s.links.startup = true;
-            s.act(Action::Tab(Tab::App), NOW);
+            s.act(Action::Tab(Some(Tab::General)), NOW);
             None
         },
         |s| {
@@ -638,29 +616,29 @@ fn scenes() -> [Scene; 72] {
         },
         |s| {
             s.links.profiles = profiles();
-            s.tab = Tab::Claude;
             open(s, Page::Settings);
+            s.tab = Some(Tab::Claude);
             Some(Action::Assistant(Some(Agent::Claude)))
         },
         |s| {
             s.links.profiles = profiles();
             open(s, Page::Settings);
-            s.act(Action::Tab(Tab::Claude), NOW);
+            s.act(Action::Tab(Some(Tab::Claude)), NOW);
             s.act(Action::Assistant(Some(Agent::Claude)), NOW);
             Some(Action::Connect(1))
         },
         |s| {
             s.links.profiles = profiles();
             open(s, Page::Settings);
-            s.act(Action::Tab(Tab::Claude), NOW);
+            s.act(Action::Tab(Some(Tab::Claude)), NOW);
             s.act(Action::Assistant(Some(Agent::Codex)), NOW);
             None
         },
         |s| {
             s.links.updates = Updates::Found("0.6.1".into());
             s.add_clip("npm run dev".into());
-            s.tab = Tab::App;
             open(s, Page::Settings);
+            s.tab = Some(Tab::General);
             None
         },
         |s| {
@@ -733,14 +711,6 @@ fn scenes() -> [Scene; 72] {
             None
         },
         |s| {
-            meeting(s, 12);
-            None
-        },
-        |s| {
-            s.act(Action::FocusToggle, NOW - 7 * MINUTE);
-            None
-        },
-        |s| {
             s.set_power(Some((54, true)), NOW);
             None
         },
@@ -755,11 +725,6 @@ fn scenes() -> [Scene; 72] {
         |s| {
             claude(s, "a", NOW);
             None
-        },
-        |s| {
-            meeting(s, 200);
-            open(s, Page::Home);
-            Some(Action::PlayPause)
         },
         |s| {
             claude(s, "a", NOW);
@@ -814,15 +779,6 @@ fn scenes() -> [Scene; 72] {
             Some(Action::Choose(Choice::Music, 1))
         },
         |s| {
-            open(s, Page::Focus);
-            None
-        },
-        |s| {
-            s.act(Action::FocusToggle, NOW - 7 * MINUTE - 12_000);
-            open(s, Page::Focus);
-            Some(Action::FocusReset)
-        },
-        |s| {
             s.set_art(None);
             open(s, Page::Home);
             None
@@ -834,6 +790,7 @@ fn scenes() -> [Scene; 72] {
         |s| {
             s.look.style = Style::Frosted;
             open(s, Page::Settings);
+            s.tab = Some(Tab::Look);
             Some(Action::Style(Style::Plum))
         },
         |s| {
@@ -845,10 +802,10 @@ fn scenes() -> [Scene; 72] {
             s.look.style = Style::Plum;
             s.screens = vec![16.0 / 9.0, 1.6, 0.5625];
             s.chosen = vec![true, true, false];
-            s.tab = Tab::Place;
             s.look.choose(Choice::Place, 3);
             s.look.choose(Choice::Shape, 1);
             open(s, Page::Settings);
+            s.tab = Some(Tab::Place);
             None
         },
         |s| {
@@ -874,15 +831,21 @@ fn messages(s: &mut State) {
         s.meet(app, app);
     }
     let code = "Your sign-in code is 482 913. It works for ten minutes. Never share it with anybody.";
-    s.notify("Bank", "Atlas Bank", code, None, NOW - 700 * MINUTE);
+    s.notify(
+        "Bank",
+        "Atlas Bank",
+        code,
+        Pictures::default(),
+        NOW - 700 * MINUTE,
+    );
     let build = "The build on main has finished";
-    s.notify("Slack", "deploys", build, None, NOW - 90 * MINUTE);
+    s.notify("Slack", "deploys", build, Pictures::default(), NOW - 90 * MINUTE);
     let long = "Good morning everyone, a short summary of yesterday:\nThe client liked the second design and wants the first version in March. They also asked for a price before the end of this week, so please send me your hours today.\nThank you!";
     s.notify(
         "Outlook",
         "Karim Bennani: Notes from the meeting with the client in Casablanca",
         long,
-        icon,
+        Pictures { icon, portrait: None },
         NOW,
     );
 }

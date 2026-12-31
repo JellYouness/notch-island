@@ -1,14 +1,13 @@
-//! What survives a restart: the paths on the shelf, the look and the calendars.
+//! What survives a restart: the paths on the shelf, the look and the notes.
 //! Their links give read access to them, so these are stored encrypted for
 //! this Windows account. So are the clipboard history and the past notifications,
 //! each in a file of its own, which is there only while the person wants it kept.
 
-use island_core::calendar::{CALENDARS, Calendar, name_of};
 use island_core::canvas::Image;
 use island_core::feature::Features;
 use island_core::look::Look;
 use island_core::notes::Note;
-use island_core::state::{App, Focus, Notice, Page, Run};
+use island_core::state::{App, Notice, Page, State};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -18,7 +17,6 @@ use windows::core::PCWSTR;
 #[derive(Default)]
 pub struct Settings {
     pub shelf: Vec<String>,
-    pub calendars: Vec<Calendar>,
     pub look: Look,
     /// The picture behind the island, for the style that shows one.
     pub picture: Option<String>,
@@ -30,7 +28,6 @@ pub struct Settings {
     pub notes: Vec<Note>,
     /// The notes were on show, not the things to do.
     pub plain: bool,
-    pub focus: Focus,
     /// The page the island was left on.
     pub page: Page,
     /// The apps that have sent notifications.
@@ -83,42 +80,10 @@ impl Settings {
                 muted: v["off"].as_bool()?,
             })
         };
-        let calendar = |v: Value| {
-            Some(Calendar {
-                id: v["id"].as_u64()?,
-                name: v["name"].as_str()?.into(),
-                link: decrypt(v["link"].as_str()?)?,
-                color: v["color"].as_u64()? as usize % CALENDARS,
-                hidden: v["off"].as_bool()?,
-                ..Default::default()
-            })
-        };
-        let f = &v["focus"];
-        let focus = Focus {
-            on_break: f["break"].as_bool().unwrap_or_default(),
-            minutes: f["minutes"].as_u64().unwrap_or(Focus::default().minutes),
-            run: match (f["ends"].as_u64(), f["left"].as_u64()) {
-                (Some(ends), _) => Run::Running { ends },
-                (_, Some(left)) => Run::Paused { left },
-                _ => Run::Stopped,
-            },
-        };
-        // Up to 0.7 there was only one, without a name.
-        let first = v["calendar"].as_str().and_then(decrypt).map(|link| Calendar {
-            id: 1,
-            name: name_of(&link).into(),
-            link,
-            ..Default::default()
-        });
         // Up to 0.4 there was only one.
         let one = v["screen"].as_str().map(String::from);
         Self {
             shelf: strings(&v["shelf"]),
-            calendars: list(&v["calendars"])
-                .into_iter()
-                .filter_map(calendar)
-                .chain(first)
-                .collect(),
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
             screens: strings(&v["screens"]).into_iter().chain(one).collect(),
@@ -126,7 +91,6 @@ impl Settings {
             features: Features::decode(&strings(&v["off"])),
             notes: list(&v["notes"]).into_iter().filter_map(note).collect(),
             plain: v["plain"].as_bool().unwrap_or_default(),
-            focus,
             page: v["page"].as_str().and_then(Page::named).unwrap_or_default(),
             apps: list(&v["apps"]).into_iter().filter_map(app).collect(),
         }
@@ -134,17 +98,10 @@ impl Settings {
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = path(SETTINGS)?;
-        let (ends, left) = match self.focus.run {
-            Run::Running { ends } => (Some(ends), None),
-            Run::Paused { left } => (None, Some(left)),
-            Run::Stopped => (None, None),
-        };
-        let calendar = |c: &Calendar| json!({ "id": c.id, "name": c.name, "color": c.color, "off": c.hidden, "link": encrypt(&c.link) });
         let note = |n: &Note| json!({ "text": n.text, "done": n.done });
         let app = |a: &App| json!({ "id": a.id, "name": a.name, "off": a.muted });
         let v = json!({
             "shelf": self.shelf,
-            "calendars": self.calendars.iter().map(calendar).collect::<Vec<_>>(),
             "look": self.look.encode(),
             "picture": self.picture,
             "screens": self.screens,
@@ -152,7 +109,6 @@ impl Settings {
             "off": self.features.encode(),
             "notes": self.notes.iter().map(note).collect::<Vec<_>>(),
             "plain": self.plain,
-            "focus": { "minutes": self.focus.minutes, "break": self.focus.on_break, "ends": ends, "left": left },
             "page": self.page.name(),
             "apps": self.apps.iter().map(app).collect::<Vec<_>>(),
         });
@@ -171,7 +127,7 @@ pub fn save_clips(clips: &[String]) -> std::io::Result<()> {
 }
 
 /// The past notifications, and the pictures of their apps.
-pub fn load_notices() -> (Vec<Notice>, Vec<(String, Image)>) {
+pub fn load_notices(state: &mut State) {
     let v: Value = serde_json::from_slice(&load_secret(NOTICES)).unwrap_or_default();
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let notice = |v: Value| {
@@ -182,29 +138,40 @@ pub fn load_notices() -> (Vec<Notice>, Vec<(String, Image)>) {
             title: text("title")?,
             text: text("text")?,
             at: v["at"].as_u64()?,
+            portrait: v["portrait"].as_u64(),
         })
     };
     let icon = |v: Value| Some((v["app"].as_str()?.into(), read_image(&v)?));
-    (
-        list(&v["all"]).into_iter().filter_map(notice).collect(),
-        list(&v["icons"]).into_iter().filter_map(icon).collect(),
-    )
+    let portrait = |v: Value| Some((v["number"].as_u64()?, read_image(&v)?));
+    state.notices = list(&v["all"]).into_iter().filter_map(notice).collect();
+    state.icons = list(&v["icons"]).into_iter().filter_map(icon).collect();
+    state.portraits = list(&v["portraits"]).into_iter().filter_map(portrait).collect();
 }
 
 /// Without any the file goes away too.
-pub fn save_notices(notices: &[Notice], icons: &[(String, Image)]) -> std::io::Result<()> {
-    let notice =
-        |n: &Notice| json!({ "app": n.app, "name": n.name, "title": n.title, "text": n.text, "at": n.at });
+pub fn save_notices(notices: &[Notice], state: &State) -> std::io::Result<()> {
+    let notice = |n: &Notice| json!({ "app": n.app, "name": n.name, "title": n.title, "text": n.text, "at": n.at, "portrait": n.portrait });
     let icon = |(app, image): &(String, Image)| {
         let mut v = json!({ "app": app });
         write_image(&mut v, image);
         v
     };
-    let used = icons.iter().filter(|i| notices.iter().any(|n| n.app == i.0));
+    let portrait = |(number, image): &(u64, Image)| {
+        let mut v = json!({ "number": number });
+        write_image(&mut v, image);
+        v
+    };
+    let seen = state.portraits.iter();
+    let seen = seen.filter(|p| notices.iter().any(|n| n.portrait == Some(p.0)));
+    let used = state
+        .icons
+        .iter()
+        .filter(|i| notices.iter().any(|n| n.app == i.0));
     let all = || {
         json!({
             "all": notices.iter().map(notice).collect::<Vec<_>>(),
             "icons": used.map(icon).collect::<Vec<_>>(),
+            "portraits": seen.map(portrait).collect::<Vec<_>>(),
         })
     };
     save_secret(NOTICES, (!notices.is_empty()).then(all))
@@ -273,15 +240,4 @@ fn unprotect(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     // SAFETY: as in `protect`.
     unsafe { CryptUnprotectData(&input, None, None, None, None, 0, &mut out).ok()? };
     Some(take(out))
-}
-
-fn encrypt(text: &str) -> Option<String> {
-    let bytes = protect(text.as_bytes())?;
-    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn decrypt(hex: &str) -> Option<String> {
-    let byte = |i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
-    let bytes = (0..hex.len()).step_by(2).map(byte).collect::<Option<_>>()?;
-    String::from_utf8(unprotect(bytes)?).ok()
 }

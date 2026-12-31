@@ -3,7 +3,6 @@
 
 use crate::notices::Heard;
 use crate::update::Offer;
-use island_core::calendar::Fetched;
 use island_core::canvas::Image;
 use island_core::state::{Media, Track};
 use std::collections::HashMap;
@@ -60,11 +59,6 @@ pub enum UiEvent {
     DeviceLow {
         name: String,
         battery: u8,
-    },
-    Meetings {
-        result: std::result::Result<Vec<Fetched>, String>,
-        /// The calendar that was just added.
-        asked: Option<u64>,
     },
     /// The notifications there are.
     Heard {
@@ -319,7 +313,7 @@ fn read_timeline(session: &Session) -> Result<(u64, u64, u64)> {
     let as_of = if as_of > 0 {
         as_of as u64
     } else {
-        crate::calendar::now()
+        crate::clock::now()
     };
     Ok((
         ms(t.EndTime()?.duration - start),
@@ -335,13 +329,37 @@ fn read_art(properties: &GlobalSystemMediaTransportControlsSessionMediaPropertie
 
 /// Decodes a picture so that its shorter side has the given length.
 pub fn decode(stream: &IRandomAccessStreamWithContentType, short_side: u32) -> Result<Image> {
-    // SAFETY: COM calls on this thread's apartment, with buffers sized to match.
+    // SAFETY: COM calls on this thread's apartment.
     unsafe {
         let stream: IStream = CreateStreamOverRandomAccessStream(stream)?;
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let factory = imaging()?;
         let decoder =
             factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        first_frame(&factory, &decoder, short_side)
+    }
+}
+
+/// The same for the content of a file.
+pub fn decode_bytes(bytes: &[u8], short_side: u32) -> Result<Image> {
+    // SAFETY: as above. The bytes outlive the stream that reads them.
+    unsafe {
+        let factory = imaging()?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let options = WICDecodeMetadataCacheOnDemand;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), options)?;
+        first_frame(&factory, &decoder, short_side)
+    }
+}
+
+fn imaging() -> Result<IWICImagingFactory> {
+    // SAFETY: plain COM call.
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+}
+
+fn first_frame(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, short_side: u32) -> Result<Image> {
+    // SAFETY: COM calls on this thread's apartment, with buffers sized to match.
+    unsafe {
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;

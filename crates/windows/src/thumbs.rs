@@ -23,7 +23,7 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Larger than any picture we ask for.
 const MAX_SIDE: usize = 1024;
 
-fn picture(path: &str, w: i32, h: i32) -> Result<Image> {
+pub fn picture(path: &str, w: i32, h: i32) -> Result<Image> {
     // SAFETY: COM calls on this thread's apartment. The bitmap is freed after its
     // pixels were copied into a buffer of its exact size.
     unsafe {
