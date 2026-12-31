@@ -61,8 +61,8 @@ impl Sensor {
         }
     }
 
-    /// The program that uses it, the latest one if there are several.
-    fn user(&self, booted: u64) -> Option<String> {
+    /// The programs that use it, the latest one first.
+    fn users(&self, booted: u64) -> Vec<String> {
         let desktop = Key::open(self.key.0, "NonPackaged", KEY_READ);
         let using = |parent: &Key| -> Vec<(u64, String)> {
             let one = |name: String| {
@@ -76,7 +76,8 @@ impl Sensor {
         };
         let mut all = using(&self.key);
         all.extend(desktop.iter().flat_map(using));
-        all.into_iter().max().map(|(_, name)| name)
+        all.sort_unstable();
+        all.into_iter().rev().map(|(_, name)| name).collect()
     }
 }
 
@@ -109,11 +110,13 @@ impl Watch {
         }
     }
 
-    pub fn users(&self) -> [Option<String>; 2] {
+    pub fn users(&self) -> [Vec<String>; 2] {
         // SAFETY: plain calls.
         let (now, up) = unsafe { (GetSystemTimeAsFileTime(), GetTickCount64()) };
         let now = (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64;
         let booted = now.saturating_sub(up * 10_000);
-        self.sensors.each_ref().map(|s| s.as_ref()?.user(booted))
+        self.sensors
+            .each_ref()
+            .map(|s| s.as_ref().map(|s| s.users(booted)).unwrap_or_default())
     }
 }

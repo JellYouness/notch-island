@@ -2,15 +2,16 @@
 //! screen's scale when drawn.
 
 use crate::ask::{Ask, Question};
+use crate::call::{Person, dots};
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
 use crate::claude::{Agent, Event};
-use crate::feature::{FEATURES, Feature, Features};
+use crate::feature::{FEATURES, Feature};
 use crate::look::{Choice, HUES, STYLES, Style, hue};
 use crate::motion::smooth;
 use crate::notes::Field;
 use crate::state::{
     Action, Alert, Body, Card, KEYS, Laid, Level, List, Media, NOTICE_LINES, Page, Part, Reply, SCREEN_COUNT,
-    SHELF_COLUMNS, Sensor, Shape, Source, State, Tab, Tone, Updates, clock,
+    SHELF_COLUMNS, Sensor, Shape, Source, State, Tab, Talk, Tone, Updates, clock,
 };
 
 const OPEN_W: f32 = 360.0;
@@ -28,6 +29,12 @@ const GAP: f32 = 8.0;
 const TABS_H: f32 = 44.0;
 const PLAYER_H: f32 = 142.0;
 const SILENCE_H: f32 = 72.0;
+const CALL_H: f32 = 130.0;
+/// The room of each person in a call, and the size of the picture.
+const PERSON_W: f32 = 58.0;
+const PERSON: f32 = 42.0;
+/// Between the dots of its timer.
+const DOT: f32 = 2.5;
 const EMPTY_H: f32 = 104.0;
 /// The past notifications: a line above the list, and its rows.
 const HEAD_H: f32 = 36.0;
@@ -114,7 +121,7 @@ fn feature_color(feature: Feature) -> u32 {
         Feature::Shelf | Feature::Levels => BLUE,
         Feature::Clipboard => ORANGE,
         Feature::Notes => 0xffff_cc00,
-        Feature::Devices => GREEN,
+        Feature::Devices | Feature::Calls => GREEN,
         Feature::Assistants => CLAUDE,
         Feature::Shortcuts => CODEX_TILE,
         Feature::Privacy => 0xffbf_5af2,
@@ -471,6 +478,7 @@ fn body_height(body: Body) -> f32 {
                     SILENCE_H
                 }
             }
+            Page::Call => CALL_H,
             Page::Settings if body.tab.is_none() => {
                 let rows = TABS.len().div_ceil(TAB_COLUMNS) as f32;
                 rows * (TAB_TILE_H + GAP) - GAP + 13.0
@@ -492,6 +500,19 @@ fn body_height(body: Body) -> f32 {
             Page::Shelf => body.items.div_ceil(SHELF_COLUMNS) as f32 * TILE_H + LIST_PAD,
             Page::Clipboard => HEAD_H + body.items as f32 * ROW_H + LIST_PAD,
         }
+}
+
+/// The buttons in a call, side by side.
+fn call_buttons(talk: Talk) -> Vec<(Rect, Action)> {
+    let all = [
+        (true, Action::Mute),
+        (talk.deafens, Action::Deafen),
+        (talk.leaves, Action::Leave),
+    ];
+    let all: Vec<Action> = all.into_iter().filter(|a| a.0).map(|a| a.1).collect();
+    let w = (OPEN_W - PAD * 2.0 + GAP) / all.len() as f32;
+    let place = |i: usize| Rect::new(PAD + w * i as f32, 78.0, w - GAP, BUTTON_H);
+    all.into_iter().enumerate().map(|(i, a)| (place(i), a)).collect()
 }
 
 /// Where the buttons below a past notification are, all together.
@@ -527,6 +548,7 @@ pub fn size(shape: Shape) -> (f32, f32) {
         Shape::Notice => (100.0, CHIP_H),
         Shape::Level => (164.0, 26.0),
         Shape::Privacy { both } => (if both { 50.0 } else { 34.0 }, CHIP_H),
+        Shape::Call { camera } => (if camera { 92.0 } else { 74.0 }, CHIP_H),
         Shape::Open { alert, body } => (
             OPEN_W,
             alert.map_or(0.0, card_height) + body.map_or(0.0, body_height),
@@ -582,7 +604,7 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
         top = card_height(card);
     }
     let Some(body) = body else { return out };
-    for (i, page) in State::pages(body.features).enumerate() {
+    for (i, page) in State::pages(body.features, body.call.is_some()).enumerate() {
         out.push((
             Rect::new(12.0 + TAB_W * i as f32, top + 6.0, TAB_W, 34.0),
             Action::Show(page),
@@ -599,6 +621,11 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                 for (action, x) in MEDIA {
                     out.push((Rect::new(x - 28.0, top + 88.0, 56.0, 46.0), action));
                 }
+            }
+        }
+        Page::Call => {
+            for (r, action) in body.call.map(call_buttons).unwrap_or_default() {
+                out.push((Rect { y: r.y + top, ..r }, action));
             }
         }
         Page::Settings => {
@@ -1215,6 +1242,7 @@ fn content<R: Rasterize>(
         Shape::Notice => p.notice(),
         Shape::Level => p.level(),
         Shape::Privacy { .. } => p.privacy(),
+        Shape::Call { camera } => p.call_chip(camera),
         Shape::Open { alert, body } => {
             if let Some(card) = alert {
                 p.alert(body.is_some());
@@ -1222,12 +1250,13 @@ fn content<R: Rasterize>(
                 p.y += card_height(card);
             }
             if let Some(body) = body {
-                p.tabs(body.page, body.features);
+                p.tabs(body);
                 p.y += TABS_H;
                 p.page_settings(body);
                 match body.page {
                     _ if body.list.is_some() => p.settings_lines(body),
                     Page::Home => p.home(body),
+                    Page::Call => p.call(body),
                     Page::Shelf => p.shelf(body.items),
                     Page::Clipboard => p.clipboard(body.items),
                     Page::Notes => p.notes(body),
@@ -2004,7 +2033,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.text(detail, x, middle + 9.0, 11.5, Weight::Regular, GREY, room);
     }
 
-    fn tabs(&mut self, current: Page, features: Features) {
+    fn tabs(&mut self, body: Body) {
+        let current = body.page;
         self.fill(
             14.0 + TAB_W * self.frame.tab,
             9.0,
@@ -2013,7 +2043,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             14.0,
             RAISED,
         );
-        for (i, page) in State::pages(features).enumerate() {
+        for (i, page) in State::pages(body.features, body.call.is_some()).enumerate() {
             let x = 12.0 + TAB_W * (i as f32 + 0.5);
             let color = if page == current {
                 WHITE
@@ -2026,6 +2056,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                         self.fill(x - 6.6 + 3.8 * n as f32, 23.0 - h / 2.0, 1.9, h, 0.95, color);
                     }
                 }
+                Page::Call => self.phone(x, 23.0, 0.95, 0.0, color),
                 Page::Shelf => self.folder(x, 23.0, 0.95, color),
                 Page::Clipboard => self.clipboard_icon(x, 23.0, 0.95, color),
                 Page::Notes => self.note_icon(x, 23.0, 0.95, color),
@@ -2050,6 +2081,184 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 GREY,
                 60.0,
                 1.0,
+            );
+        }
+    }
+
+    fn call(&mut self, body: Body) {
+        let Some(call) = &self.state.call else { return };
+        let (people, more) = call.shown();
+        if people.is_empty() {
+            let app = self.state.apps.iter().find(|a| a.name.contains(&call.app));
+            let id = app.map_or(&call.app, |a| &a.id);
+            self.app_icon(id, &call.app, PAD + 22.0, 32.0, 44.0);
+            self.text(&call.app, 76.0, 23.0, 15.0, Weight::Bold, WHITE, 160.0);
+            let (state, color) = match (call.muted, call.deaf) {
+                (_, Some(true)) => ("You are deafened", RED),
+                (true, _) => ("You are muted", RED),
+                _ => ("On a call", GREY),
+            };
+            self.text(state, 76.0, 43.0, 13.0, Weight::Regular, color, 160.0);
+        }
+        for (i, person) in people.iter().enumerate() {
+            self.person(person, PAD + PERSON_W * (i as f32 + 0.5) - 4.0);
+        }
+        if more > 0 {
+            let x = PAD + PERSON_W * (people.len() as f32 + 0.5) - 4.0;
+            self.circle(x, 26.0, PERSON / 2.0, TILE, 1.0);
+            let label = format!("+{more}");
+            self.aligned(&label, x, 26.0, 13.0, Weight::Bold, GREY, PERSON, 0.5);
+        }
+        let time = clock(call.lasts(self.frame.now));
+        self.dotted(&format!("{time:0>5}"), OPEN_W - PAD, 27.0);
+        for (r, action) in body.call.map(call_buttons).unwrap_or_default() {
+            let (label, on) = match action {
+                Action::Mute if call.muted => ("Unmute", true),
+                Action::Mute => ("Mute", false),
+                Action::Deafen if call.deaf == Some(true) => ("Undeafen", true),
+                Action::Deafen => ("Deafen", false),
+                _ => ("Leave", false),
+            };
+            let leaves = action == Action::Leave;
+            let (ground, ink) = match (leaves, on) {
+                (true, _) => (RED, WHITE),
+                // What is switched off stands out, so that nobody talks to themselves.
+                (_, true) => (WHITE, BLACK),
+                _ => (RAISED, WHITE),
+            };
+            let shrink = (1.0 - self.press(action)) * 14.0;
+            let (x, y) = (r.x + shrink, r.y + shrink / 2.0);
+            let (w, h) = (r.w - shrink * 2.0, r.h - shrink);
+            self.fill(x, y, w, h, h / 2.0, ground);
+            self.tint(x, y, w, h, h / 2.0, WHITE, 0.12 * self.glow(action));
+            let width = self.lines.raster.width(label, 13.0, Weight::Bold);
+            let (x, y) = (r.x + (r.w - width - 20.0) / 2.0, r.y + r.h / 2.0);
+            match action {
+                Action::Mute => {
+                    self.sensor(Sensor::Microphone, x + 6.0, y, 0.95, ink);
+                    if on {
+                        self.line((x, y - 6.0), (x + 12.0, y + 6.0), 1.6, RED);
+                    }
+                }
+                Action::Deafen => self.headphones(x + 6.0, y, 0.95, ink),
+                _ => self.phone(x + 6.0, y, 0.95, 1.0, ink),
+            }
+            let room = r.x + r.w - x - 26.0;
+            self.text(label, x + 20.0, y, 13.0, Weight::Bold, ink, room);
+        }
+    }
+
+    /// Somebody in a call, with a ring while they talk.
+    fn person(&mut self, person: &Person, x: f32) {
+        let (y, side) = (26.0, PERSON);
+        match &person.picture {
+            Some(picture) => {
+                let (at, scale) = (self.at((x, y)), self.frame.scale);
+                let r = (side / 2.0 * scale).round();
+                let r = Rect::new((at.0 - r).round(), (at.1 - r).round(), r * 2.0, r * 2.0);
+                let alpha = if person.speaks { 1.0 } else { 0.55 };
+                self.canvas.image(picture, r, r.w / 2.0, alpha);
+            }
+            None => {
+                let color = person.name.bytes().fold(0, |n, b| (n * 31 + b as usize) % 997);
+                let alpha = if person.speaks { 1.0 } else { 0.55 };
+                self.circle(x, y, side / 2.0, APP_COLORS[color % APP_COLORS.len()], alpha);
+                let letter: String = person.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                self.aligned(&letter, x, y, 18.0, Weight::Bold, WHITE, side, 0.5);
+            }
+        }
+        if person.speaks {
+            let r = side / 2.0 + 3.0;
+            self.outline(x - r, y - r, r * 2.0, r * 2.0, r, 2.2, GREEN);
+        }
+        let (weight, color) = if person.speaks {
+            (Weight::Bold, WHITE)
+        } else {
+            (Weight::Regular, GREY)
+        };
+        self.aligned(&person.name, x, 61.0, 12.0, weight, color, PERSON_W - 6.0, 0.5);
+    }
+
+    /// A time in dots, ending at `right`.
+    fn dotted(&mut self, time: &str, right: f32, middle: f32) {
+        let width = |c: char| if c == ':' { 2.0 } else { 6.0 } * DOT;
+        let mut x = right - time.chars().map(width).sum::<f32>() + DOT * 1.5;
+        for c in time.chars() {
+            let rows = match c.to_digit(10) {
+                Some(digit) => dots(digit as u8),
+                None => [0, 0, 0x10, 0, 0x10, 0, 0],
+            };
+            for (j, row) in rows.into_iter().enumerate() {
+                for i in (0..5).filter(|i| row >> (4 - i) & 1 == 1) {
+                    let y = middle + DOT * (j as f32 - 3.0);
+                    self.circle(x + DOT * i as f32, y, 1.0, WHITE, 1.0);
+                }
+            }
+            x += width(c);
+        }
+    }
+
+    fn call_chip(&mut self, camera: bool) {
+        let Some(call) = &self.state.call else { return };
+        if call.muted {
+            self.sensor(Sensor::Microphone, 16.0, 11.0, 0.75, RED);
+            self.line((11.0, 6.5), (21.0, 15.5), 1.4, RED);
+        } else {
+            self.phone(16.0, 11.0, 0.75, 0.0, GREEN);
+        }
+        let time = clock(call.lasts(self.frame.now));
+        self.text(&time, 28.0, 11.0, 11.5, Weight::Bold, WHITE, 40.0);
+        if camera {
+            self.sensor(Sensor::Camera, 78.0, 11.0, 0.7, GREEN);
+        }
+    }
+
+    /// A telephone's receiver, held upright, or put down with `down` as 1.
+    fn phone(&mut self, x: f32, y: f32, u: f32, down: f32, color: u32) {
+        // A quarter circle with thick ends, turned to where it points.
+        let turn = std::f32::consts::PI * -0.75 * (1.0 - down);
+        let (sin, cos) = turn.sin_cos();
+        let at = |px: f32, py: f32| (x + (px * cos - py * sin) * u, y + (px * sin + py * cos) * u);
+        let mut all: Vec<Point> = Vec::new();
+        for (px, py) in [
+            (-7.0, 0.6),
+            (-6.0, -2.0),
+            (-3.4, -3.8),
+            (0.0, -4.4),
+            (3.4, -3.8),
+            (6.0, -2.0),
+            (7.0, 0.6),
+            (6.4, 2.6),
+            (3.2, 1.8),
+            (2.6, -0.6),
+            (0.0, -1.1),
+            (-2.6, -0.6),
+            (-3.2, 1.8),
+            (-6.4, 2.6),
+        ] {
+            all.push(at(px, py));
+        }
+        self.polygon(&all, 0.9 * u, color);
+    }
+
+    fn headphones(&mut self, x: f32, y: f32, u: f32, color: u32) {
+        let band: Vec<Point> = (0..=12)
+            .map(|i| {
+                let (sin, cos) = (std::f32::consts::PI * i as f32 / 12.0).sin_cos();
+                (x - 5.6 * cos * u, y + (0.6 - 6.0 * sin) * u)
+            })
+            .collect();
+        for pair in band.windows(2) {
+            self.line(pair[0], pair[1], 1.5 * u, color);
+        }
+        for side in [-5.0, 5.0] {
+            self.fill(
+                x + (side - 1.7) * u,
+                y + 0.6 * u,
+                3.4 * u,
+                5.6 * u,
+                1.5 * u,
+                color,
             );
         }
     }
@@ -2936,6 +3145,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 }
             }
             Feature::Shelf => self.folder(x, y, 0.95, color),
+            Feature::Calls => self.phone(x, y, 0.95, 0.0, color),
             Feature::Clipboard => self.clipboard_icon(x, y, 0.95, color),
             Feature::Notes => self.note_icon(x, y, 0.95, color),
             Feature::Devices => self.source_icon(&Source::Power, x, y, 0.95, color),
@@ -3038,6 +3248,7 @@ fn file_color(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feature::Features;
     use crate::state::{NOTICE_ROWS, PROFILE_ROWS};
 
     struct Blocks;
@@ -3068,6 +3279,10 @@ mod tests {
             list: None,
             opened: None,
             own: false,
+            call: (page == Page::Call).then_some(Talk {
+                deafens: true,
+                leaves: true,
+            }),
             features: Features::default(),
         };
         Shape::Open {
@@ -3251,6 +3466,8 @@ mod tests {
             open(false, Page::Notes, 0),
             Shape::Level,
             Shape::Privacy { both: true },
+            Shape::Call { camera: true },
+            open(true, Page::Call, 0),
             settings(Tab::Features),
             settings(Tab::Look),
             settings(Tab::Place),
@@ -3340,6 +3557,8 @@ mod tests {
             open(false, Page::Notes, 0),
             Shape::Level,
             Shape::Privacy { both: true },
+            Shape::Call { camera: true },
+            open(true, Page::Call, 0),
             settings(Tab::Features),
             settings(Tab::Look),
             settings(Tab::Place),

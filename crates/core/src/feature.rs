@@ -19,11 +19,13 @@ pub enum Feature {
     Notes,
     /// The notifications of other programs.
     Notifications,
+    Calls,
 }
 
 /// In the order of the settings.
-pub const FEATURES: [Feature; 10] = [
+pub const FEATURES: [Feature; 11] = [
     Feature::Music,
+    Feature::Calls,
     Feature::Notes,
     Feature::Notifications,
     Feature::Assistants,
@@ -49,6 +51,7 @@ impl Feature {
             Feature::Privacy => "Mic & camera",
             Feature::Notes => "Notes",
             Feature::Notifications => "Notifications",
+            Feature::Calls => "Calls",
         }
     }
 
@@ -63,7 +66,7 @@ impl Feature {
             Feature::Levels => "Volume and brightness",
             Feature::Privacy => "Microphone and camera",
             Feature::Devices => "Battery and Bluetooth",
-            Feature::Music => self.name(),
+            Feature::Music | Feature::Calls => self.name(),
         }
     }
 

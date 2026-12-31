@@ -8,6 +8,7 @@ use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
 use crate::{claude, clipboard, drag, glass, levels, notices, privacy, startup, thumbs};
+use island_core::call::is_call_app;
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
 use island_core::feature::{Feature, Features};
@@ -264,6 +265,8 @@ struct Island {
     dimmer: Vec<HPOWERNOTIFY>,
     brightness: Option<u8>,
     privacy: Option<privacy::Watch>,
+    /// The microphone was silenced from here.
+    silenced: bool,
     notices: Option<notices::Watch>,
     /// The notifications are being read, and whether another one came meanwhile.
     listening: Option<bool>,
@@ -419,6 +422,7 @@ fn start(updated: bool) -> Result<()> {
             dimmer: Vec::new(),
             brightness: None,
             privacy: None,
+            silenced: false,
             notices: None,
             listening: None,
             heard: Vec::new(),
@@ -706,13 +710,13 @@ impl Island {
                 }
             }
         }
-        match change(Feature::Privacy) {
-            Some(true) => {
+        if change(Feature::Privacy).or(change(Feature::Calls)).is_some() {
+            if !now.on(Feature::Privacy) && !now.on(Feature::Calls) {
+                self.privacy = None;
+            } else if self.privacy.is_none() {
                 self.privacy = Some(privacy::Watch::new(hwnd));
-                self.look_at_sensors(None);
             }
-            Some(false) => self.privacy = None,
-            None => {}
+            self.look_at_sensors(None);
         }
         match change(Feature::Notifications) {
             Some(true) => {
@@ -734,11 +738,43 @@ impl Island {
 
     /// Looks who uses the microphone and camera, after a change of one of them.
     fn look_at_sensors(&mut self, changed: Option<usize>) {
-        let Some(watch) = &self.privacy else { return };
-        if let Some(sensor) = changed {
+        if let (Some(sensor), Some(watch)) = (changed, &self.privacy) {
             watch.again(sensor);
         }
-        self.state.set_sensors(watch.users(), now());
+        let users = self
+            .privacy
+            .as_ref()
+            .map(privacy::Watch::users)
+            .unwrap_or_default();
+        let call = users[0].iter().find(|name| is_call_app(name)).cloned();
+        if self.state.features.on(Feature::Privacy) {
+            self.state
+                .set_sensors(users.map(|all| all.into_iter().next()), now());
+        }
+        self.state.set_call(call, now());
+        self.look_at_microphone();
+    }
+
+    /// Looks whether the microphone is silenced during a call. After one that was
+    /// silenced from here, it is let through again, or the next one begins in silence.
+    fn look_at_microphone(&mut self) {
+        match &mut self.state.call {
+            Some(call) => call.muted = levels::is_silenced().unwrap_or(call.muted),
+            None => {
+                if std::mem::take(&mut self.silenced) {
+                    let _ = levels::silence(false);
+                }
+            }
+        }
+    }
+
+    fn mute(&mut self) {
+        let Some(call) = &mut self.state.call else { return };
+        if levels::silence(!call.muted).is_ok() {
+            call.muted = !call.muted;
+            self.silenced = call.muted;
+        }
+        self.update();
     }
 
     /// Reads the notifications, or once more after the reading that is under way.
@@ -901,7 +937,7 @@ impl Island {
             self.change_shape(shape);
             self.set_pointer(self.pointer_position().and_then(|p| self.action_at(p)));
         }
-        self.pane.motion.tab.target = State::pages(self.state.features)
+        self.pane.motion.tab.target = State::pages(self.state.features, self.state.call.is_some())
             .position(|p| p == self.state.page)
             .unwrap_or(0) as f32;
         if !matches!(shape, Shape::Open { body: Some(_), .. }) {
@@ -1332,6 +1368,7 @@ impl Island {
         self.state.hovered = hovered;
         if hovered {
             self.timer(TIMER_HOVER, HOVER_CHECK_MS);
+            self.look_at_microphone();
         } else {
             self.stop_timer(TIMER_HOVER);
             self.pane.pointer = None;
@@ -1457,6 +1494,7 @@ impl Island {
             Effect::PlayPause => self.request(Request::PlayPause),
             Effect::Next => self.request(Request::Next),
             Effect::Save => return self.save(),
+            Effect::Mute => self.mute(),
             Effect::Startup => {
                 let result = startup::set(!self.state.links.startup);
                 self.state.links.startup = startup::on();
@@ -1527,6 +1565,9 @@ impl Island {
         let written = self.state.stop_writing().is_some();
         if written || self.moved_on() {
             self.save();
+        }
+        if std::mem::take(&mut self.silenced) {
+            let _ = levels::silence(false);
         }
     }
 
@@ -1920,6 +1961,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
         // Handled before it gets here.
         Effect::Connect(..) | Effect::ForgetProfile(..) => {}
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save | Effect::Startup => {}
+        Effect::Mute | Effect::Deafen | Effect::Leave => {}
     }
 }
 

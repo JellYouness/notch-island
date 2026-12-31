@@ -5,6 +5,7 @@
 //! The apps draw text with the system's own tools, so letters look a little different there.
 
 use fontdue::Font;
+use island_core::call::Person;
 use island_core::canvas::{Canvas, Image, Mask};
 use island_core::claude::{Agent, Event, Kind, parse_hook};
 use island_core::feature::Feature;
@@ -160,7 +161,7 @@ fn frame(shape: Shape, pointer: Option<Action>, page: Page) -> Frame {
         Shape::Open { body: Some(body), .. } => body.features,
         _ => Default::default(),
     };
-    let tab = State::pages(features).position(|p| p == page);
+    let tab = State::pages(features, page == Page::Call).position(|p| p == page);
     Frame {
         shape,
         size: size(shape),
@@ -352,6 +353,20 @@ fn open(s: &mut State, page: Page) {
     s.hovered = true;
 }
 
+/// A call with these people, of whom the first one talks.
+fn call(s: &mut State, app: &str, names: &[&str]) {
+    s.set_call(Some(app.into()), NOW - 5_000);
+    let call = s.call.as_mut().unwrap();
+    let person = |(i, name): (usize, &&str)| Person {
+        name: name.to_string(),
+        picture: (i % 2 == 0).then(face),
+        speaks: i == 0,
+    };
+    call.people = names.iter().enumerate().map(person).collect();
+    (call.deaf, call.leaves) = (Some(false), true);
+    open(s, Page::Call);
+}
+
 type Scene = fn(&mut State) -> Option<Action>;
 
 fn profiles() -> Vec<Profile> {
@@ -373,7 +388,7 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 68] {
+fn scenes() -> [Scene; 73] {
     use serde_json::json;
     [
         |s| {
@@ -811,6 +826,34 @@ fn scenes() -> [Scene; 68] {
         |s| {
             s.look.style = Style::Frosted;
             s.look.choose(Choice::Shape, 1);
+            None
+        },
+        |s| {
+            call(s, "Discord", &["mia", "yuki", "leo", "sam"]);
+            Some(Action::Mute)
+        },
+        |s| {
+            call(s, "WhatsApp", &[]);
+            let call = s.call.as_mut().unwrap();
+            (call.deaf, call.leaves, call.muted) = (None, false, true);
+            call.since = NOW - 3_725_000;
+            None
+        },
+        |s| {
+            call(s, "Discord", &["mia", "yuki", "leo", "sam", "ann", "bo"]);
+            s.call.as_mut().unwrap().muted = true;
+            None
+        },
+        |s| {
+            call(s, "Zoom", &[]);
+            s.hovered = false;
+            None
+        },
+        |s| {
+            call(s, "Zoom", &[]);
+            s.hovered = false;
+            s.sensors[1] = Some("Zoom".into());
+            s.call.as_mut().unwrap().muted = true;
             None
         },
         |s| {

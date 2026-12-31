@@ -3,6 +3,7 @@
 //! crate supplies the window, the text rasteriser and the system events.
 
 pub mod ask;
+pub mod call;
 pub mod canvas;
 pub mod claude;
 pub mod feature;

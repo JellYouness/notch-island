@@ -2,6 +2,7 @@
 //! Every time is Unix time in milliseconds and is passed in.
 
 use crate::ask::{Answer, Ask, Question};
+use crate::call::{Call, Ended};
 use crate::canvas::Image;
 use crate::claude::{Agent, Event, Kind};
 use crate::feature::{Feature, Features};
@@ -318,6 +319,8 @@ impl Alert {
 pub enum Page {
     #[default]
     Home,
+    /// Only there during a call.
+    Call,
     Shelf,
     Clipboard,
     Notes,
@@ -331,6 +334,7 @@ impl Page {
     pub fn name(self) -> &'static str {
         match self {
             Page::Home => "Music",
+            Page::Call => "Call",
             Page::Shelf => "Shelf",
             Page::Clipboard => "Clipboard",
             Page::Notes => "Notes",
@@ -438,6 +442,10 @@ pub enum Action {
     Next,
     OpenAlert,
     DismissAlert,
+    /// What can be done in a call.
+    Mute,
+    Deafen,
+    Leave,
     Show(Page),
     /// Rows and tiles are counted from the first visible one.
     ShelfOpen(usize),
@@ -521,6 +529,10 @@ pub enum Effect {
     Previous,
     PlayPause,
     Next,
+    Mute,
+    Deafen,
+    /// End the call.
+    Leave,
     ShowWindow(u64),
     /// Tell the waiting hook the answer.
     Answer {
@@ -570,7 +582,15 @@ pub struct Body {
     pub opened: Option<(usize, usize)>,
     /// The person's own colour can be chosen.
     pub own: bool,
+    pub call: Option<Talk>,
     pub features: Features,
+}
+
+/// What there is to show of a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Talk {
+    pub deafens: bool,
+    pub leaves: bool,
 }
 
 /// The alert at the top of the open island.
@@ -617,6 +637,10 @@ pub enum Shape {
     /// The microphone, the camera or both are in use.
     Privacy {
         both: bool,
+    },
+    /// A call is under way.
+    Call {
+        camera: bool,
     },
     /// Small news, such as the battery's charge after plugging in.
     Notice,
@@ -677,6 +701,9 @@ pub struct State {
     pub level: Option<(Level, u64)>,
     /// The programs that use the microphone and the camera.
     pub sensors: [Option<String>; 2],
+    pub call: Option<Call>,
+    /// The one before, which may only have paused.
+    ended: Ended,
     /// Battery charge in percent and whether it is plugged in, on a computer with a battery.
     pub power: Option<(u8, bool)>,
     /// This computer's offset from UTC, for showing times.
@@ -821,6 +848,10 @@ impl State {
                     (self.laid.heads, lines.min(NOTICE_LINES))
                 }),
                 own: self.page == Page::Settings && self.look.style == Style::Own,
+                call: self.call.as_ref().map(|c| Talk {
+                    deafens: c.deaf.is_some(),
+                    leaves: c.leaves,
+                }),
                 features,
             });
             return Shape::Open { alert, body };
@@ -844,6 +875,10 @@ impl State {
                 true => Shape::Open { alert, body: None },
                 false => Shape::AlertChip,
             };
+        }
+        if self.call.is_some() {
+            let camera = self.sensors[Sensor::Camera as usize].is_some();
+            return Shape::Call { camera };
         }
         match &self.sensors {
             [None, None] => {}
@@ -1079,10 +1114,33 @@ impl State {
         }
     }
 
+    /// Takes the program that uses the microphone for a call, or that none does.
+    pub fn set_call(&mut self, app: Option<String>, now: u64) {
+        let app = app.filter(|_| self.features.on(Feature::Calls));
+        if self.call.as_ref().map(|c| &c.app) == app.as_ref() {
+            return;
+        }
+        if let Some(call) = self.call.take() {
+            self.ended = call.end(now);
+        }
+        if let Some(app) = app {
+            self.call = Some(Call::begin(app, &self.ended, now));
+            // The call itself says that the microphone is in use.
+            let news = Source::Privacy(Sensor::Microphone);
+            self.alerts.retain(|a| a.source != news);
+            if !self.hovered {
+                self.show(Page::Call);
+            }
+        } else if self.page == Page::Call {
+            self.show(Page::Home);
+        }
+    }
+
     /// The pages there are, in their order.
-    pub fn pages(features: Features) -> impl Iterator<Item = Page> {
+    pub fn pages(features: Features, call: bool) -> impl Iterator<Item = Page> {
         let on = move |f| features.on(f);
         let all = [
+            (Page::Call, call),
             (Page::Home, on(Feature::Music)),
             (Page::Notices, on(Feature::Notifications)),
             (Page::Shelf, on(Feature::Shelf)),
@@ -1111,6 +1169,9 @@ impl State {
         }
         if off(Feature::Levels) {
             self.level = None;
+        }
+        if off(Feature::Calls) {
+            self.call = None;
         }
         if off(Feature::Privacy) {
             self.sensors = [None, None];
@@ -1367,7 +1428,9 @@ impl State {
     /// The pointer has left, and the island closes. Next time it opens on the music,
     /// unless the person wants it back as it was.
     pub fn leave(&mut self) {
-        if !self.look.reopens() {
+        if self.call.is_some() {
+            self.show(Page::Call);
+        } else if !self.look.reopens() {
             self.show(Page::Home);
         }
     }
@@ -1517,6 +1580,9 @@ impl State {
             Action::Previous => return Some(Effect::Previous),
             Action::PlayPause => return Some(Effect::PlayPause),
             Action::Next => return Some(Effect::Next),
+            Action::Mute => return Some(Effect::Mute),
+            Action::Deafen => return Some(Effect::Deafen),
+            Action::Leave => return Some(Effect::Leave),
             Action::DismissAlert => {
                 self.put_away();
             }
@@ -1821,8 +1887,8 @@ impl State {
             self.close_notice();
         }
         self.level = self.level.filter(|(_, until)| now < *until);
-        if !Self::pages(self.features).any(|p| p == self.page) {
-            let first = Self::pages(self.features).next();
+        if !Self::pages(self.features, self.call.is_some()).any(|p| p == self.page) {
+            let first = Self::pages(self.features, self.call.is_some()).next();
             self.show(first.unwrap_or(Page::Settings));
         }
         self.face(now);
@@ -1852,6 +1918,16 @@ impl State {
             );
             if shown && track.duration > 0 {
                 times.push(now + SECOND - track.position_at(now) % SECOND);
+            }
+        }
+        if let Some(call) = &self.call {
+            let shown = match shape {
+                Shape::Call { .. } => true,
+                Shape::Open { body: Some(body), .. } => body.page == Page::Call,
+                _ => false,
+            };
+            if shown {
+                times.push(now + SECOND - now.saturating_sub(call.since) % SECOND);
             }
         }
         times.into_iter().filter(|t| *t > now).min()
@@ -2353,7 +2429,7 @@ mod tests {
             Shape::Open { body: Some(b), .. } => b,
             other => panic!("{other:?}"),
         };
-        for page in State::pages(s.features).filter(|p| List::of(*p).is_some()) {
+        for page in State::pages(s.features, false).filter(|p| List::of(*p).is_some()) {
             s.act(Action::Show(page), 0);
             assert_eq!(body(&s).list, None);
             s.act(Action::List(List::of(page)), 0);
@@ -2489,6 +2565,34 @@ mod tests {
     }
 
     #[test]
+    fn a_call_takes_the_first_page_until_it_ends() {
+        let mut s = State::default();
+        let zoom = || Some("Zoom".to_string());
+        s.set_sensors([zoom(), None], 1_000);
+        s.set_call(zoom(), 1_000);
+        s.tick(1_000);
+        assert_eq!(s.shape(1_000), Shape::Call { camera: false }, "no news beside it");
+        assert_eq!(s.next_change(1_300), Some(2_000), "the timer moves");
+        s.hovered = true;
+        assert_eq!(s.page, Page::Call);
+        assert_eq!(s.act(Action::Mute, 0), Some(Effect::Mute));
+        s.show(Page::Shelf);
+        s.leave();
+        assert_eq!(s.page, Page::Call);
+
+        s.set_call(None, 60_000);
+        s.tick(60_000);
+        assert_eq!(s.page, Page::Home);
+        s.set_call(zoom(), 65_000);
+        assert_eq!(s.call.as_ref().unwrap().lasts(65_000), 64, "it only paused");
+        s.set_call(Some("Teams".into()), 66_000);
+        assert_eq!(s.call.as_ref().unwrap().lasts(66_000), 0);
+        s.act(Action::Feature(Feature::Calls), 0);
+        s.set_call(zoom(), 67_000);
+        assert!(s.call.is_none());
+    }
+
+    #[test]
     fn it_opens_on_the_music_or_where_it_was_left() {
         let mut s = State::default();
         s.show(Page::Notes);
@@ -2498,7 +2602,7 @@ mod tests {
         s.show(Page::Shelf);
         s.leave();
         assert_eq!(s.page, Page::Shelf);
-        for page in State::pages(Features::default()) {
+        for page in State::pages(Features::default(), false) {
             assert_eq!(Page::named(page.name()), Some(page));
         }
     }

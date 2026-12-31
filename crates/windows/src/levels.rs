@@ -1,7 +1,9 @@
 //! The volume of whatever plays the sound right now.
 
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
+use windows::Win32::Media::Audio::{
+    IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications, eMultimedia, eRender,
+};
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{GUID, Result};
 
@@ -41,4 +43,27 @@ pub fn turn(turn: Turn) -> Result<(u8, bool)> {
         }
         Ok(((level * 100.0).round() as u8, volume.GetMute()?.as_bool()))
     }
+}
+
+/// The microphone that calls use.
+fn microphone() -> Result<IAudioEndpointVolume> {
+    // SAFETY: COM calls on the window's own thread, which has COM.
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDefaultAudioEndpoint(eCapture, eCommunications)?;
+        device.Activate(CLSCTX_ALL, None)
+    }
+}
+
+/// Whether Windows lets nothing through from the microphone.
+pub fn is_silenced() -> Result<bool> {
+    // SAFETY: plain COM call.
+    unsafe { Ok(microphone()?.GetMute()?.as_bool()) }
+}
+
+/// Silences the microphone for every program, or no longer.
+pub fn silence(on: bool) -> Result<()> {
+    let who = GUID::zeroed();
+    // SAFETY: the GUID outlives the call.
+    unsafe { microphone()?.SetMute(on, &who) }
 }
