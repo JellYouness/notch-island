@@ -1,7 +1,7 @@
 //! The island as a whole: what happens after input, news and time, and what is drawn.
 
 use crate::bus::Bus;
-use crate::calendar::{self, now, utc_offset_minutes};
+use crate::clock::now;
 use crate::devices::{self, Devices};
 use crate::dialog::{Dialog, Kind, Then};
 use crate::display::{Area, Display, Id, Input, Key, Place, Screen};
@@ -18,7 +18,6 @@ use crate::update::{self, Offer};
 use crate::wayland::Wayland;
 use crate::x11::X11;
 use crate::{claude, files, startup};
-use island_core::calendar::Fetched;
 use island_core::canvas::{Canvas, Image, Rect};
 use island_core::claude::Agent;
 use island_core::feature::{Feature, Features};
@@ -49,7 +48,6 @@ const WRITING: Duration = ms(6000);
 const AFTER_DROP: Duration = ms(1500);
 /// How long a menu stays after the pointer has left it.
 const MENU_DELAY: Duration = ms(700);
-const CALENDARS: Duration = ms(10 * 60 * 1000);
 const UPDATES: Duration = ms(24 * 60 * 60 * 1000);
 /// How often glass follows what is behind it, while there is any on show.
 const GLASS: Duration = ms(1000);
@@ -132,7 +130,6 @@ struct App {
     /// Where the cover on show came from.
     art: String,
 
-    calendars_due: Option<Instant>,
     updates_due: Instant,
     /// Shelf files whose picture was asked for, and for which scale.
     pictured: (Vec<String>, f32),
@@ -150,8 +147,6 @@ struct App {
     /// A new version is being downloaded.
     updating: bool,
     end: Option<End>,
-    /// The clipboard was asked for to get a calendar's link out of it.
-    linking: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -289,7 +284,6 @@ impl App {
     fn new(display: Box<dyn Display>, notify: Notify, hooks: Option<claude::Hooks>) -> Self {
         let settings = Settings::load();
         let mut state = State::default();
-        state.utc_offset_minutes = utc_offset_minutes();
         state.shelf = settings.shelf;
         state.look = settings.look;
         state.has_picture = settings.picture.is_some();
@@ -297,7 +291,6 @@ impl App {
         state.keyless = !display.shares_keys();
         state.notes.all = settings.notes;
         state.apps = settings.apps;
-        state.calendars = settings.calendars;
         Self {
             display,
             notify,
@@ -323,7 +316,6 @@ impl App {
             microphone: None,
             hooks,
             art: String::new(),
-            calendars_due: None,
             updates_due: Instant::now(),
             pictured: (Vec::new(), 0.0),
             pointer: Default::default(),
@@ -334,7 +326,6 @@ impl App {
             offer: None,
             updating: false,
             end: None,
-            linking: false,
         }
     }
 
@@ -469,7 +460,6 @@ impl App {
         });
         let all = panes.chain([
             self.display.due(),
-            self.calendars_due,
             Some(self.updates_due),
             self.camera,
             self.writing_ends(),
@@ -522,11 +512,6 @@ impl App {
         }
         if due(&mut self.camera) {
             self.look_at_sensors();
-        }
-        if due(&mut self.calendars_due) {
-            self.calendars_due = Some(time + CALENDARS);
-            self.state.utc_offset_minutes = utc_offset_minutes();
-            calendar::refresh(&self.notify, None);
         }
         if self.updates_due <= time {
             self.updates_due = time + UPDATES;
@@ -1103,8 +1088,6 @@ impl App {
         if !hovered {
             p.core.point(None);
             p.core.pressed = None;
-        } else {
-            self.state.utc_offset_minutes = utc_offset_minutes();
         }
         self.update();
     }
@@ -1158,10 +1141,6 @@ impl App {
     }
 
     fn clipboard(&mut self, text: String, asked: bool) {
-        let link = calendar::clean_link(&text);
-        if asked && std::mem::take(&mut self.linking) {
-            return self.use_calendar(link);
-        }
         if asked {
             if self.state.notes.writing {
                 self.state.write(&text);
@@ -1169,8 +1148,7 @@ impl App {
             }
             return;
         }
-        let known = link.is_some_and(|link| self.state.calendars.iter().any(|c| c.link == link));
-        if self.state.features.on(Feature::Clipboard) && !known {
+        if self.state.features.on(Feature::Clipboard) {
             self.state.add_clip(text);
             self.update();
         }
@@ -1232,11 +1210,6 @@ impl App {
             }
             Some(false) => (self.cameras, self.camera) = (None, None),
             None => {}
-        }
-        match change(Feature::Meetings) {
-            Some(true) if !self.state.calendars.is_empty() => self.calendars_due = Some(Instant::now()),
-            Some(false) => self.calendars_due = None,
-            _ => {}
         }
         match change(Feature::Notifications) {
             Some(true) => {
@@ -1373,7 +1346,6 @@ impl App {
         // Something that was still on its way when its feature went off.
         let needs = match &event {
             Event::Art(..) => Some(Feature::Music),
-            Event::Meetings { .. } => Some(Feature::Meetings),
             Event::Thumb { .. } => Some(Feature::Shelf),
             Event::Heard(_) => Some(Feature::Notifications),
             Event::Volume(..) => Some(Feature::Levels),
@@ -1451,15 +1423,6 @@ impl App {
                     self.dropped(paths);
                 }
             }
-            Event::Meetings {
-                result: Ok(all),
-                asked,
-            } => self.take_calendars(all, asked),
-            Event::Meetings {
-                result: Err(reason),
-                asked: Some(id),
-            } => self.take_calendars(vec![(id, Err(reason))], Some(id)),
-            Event::Meetings { .. } => {}
             Event::Update {
                 result: Ok(Some(offer)),
                 asked,
@@ -1558,13 +1521,6 @@ impl App {
                     self.tell(&format!("This could not be changed.\n\n{reason}"));
                 }
             }
-            Effect::AddCalendar => self.ask_for_link(),
-            Effect::ForgetCalendar(id) => {
-                if let Some(name) = self.state.calendar(id).map(|c| c.name.clone()) {
-                    let question = format!("Remove \"{name}\" from the island?");
-                    self.ask(question, "Remove", Then::RemoveCalendar(id));
-                }
-            }
             // Done already.
             Effect::Answer { .. } => {}
         }
@@ -1585,7 +1541,6 @@ impl App {
     fn save(&mut self) {
         let settings = Settings {
             shelf: self.state.shelf.clone(),
-            calendars: self.state.calendars.clone(),
             look: self.state.look,
             picture: self.picture.clone(),
             screens: self.chosen.clone(),
@@ -1599,7 +1554,7 @@ impl App {
         }
     }
 
-    // Assistants and calendars.
+    // Assistants.
 
     /// Looks up which assistants are connected and whether the island starts by
     /// itself, for the settings to show.
@@ -1646,83 +1601,6 @@ impl App {
         self.save();
     }
 
-    /// Gets the link that the person has copied.
-    fn ask_for_link(&mut self) {
-        self.linking = true;
-        self.display.paste();
-        // An empty clipboard gives no answer.
-        let notify = self.notify.clone();
-        let late = move || {
-            std::thread::sleep(ms(600));
-            Event::Clipboard(String::new(), true)
-        };
-        notify.later(late);
-    }
-
-    fn use_calendar(&mut self, link: Option<String>) {
-        let Some(link) = link else {
-            return self.tell(
-                "Copy your calendar's private iCal link first, then come back and add it here.\n\n\
-                 Google Calendar: Settings, your calendar, \"Secret address in iCal format\".\n\
-                 Outlook: Settings, Shared calendars, Publish a calendar, the ICS link.\n\
-                 iCloud: share the calendar as a public calendar, then copy its link.",
-            );
-        };
-        // The link is a secret, so it does not belong in the history.
-        self.state
-            .clips
-            .retain(|c| calendar::clean_link(c).as_ref() != Some(&link));
-        let id = match self.state.add_calendar(link, now()) {
-            Ok(id) => id,
-            Err(reason) => return self.tell(&reason),
-        };
-        // Somebody who adds a calendar wants to see it.
-        if !self.state.features.on(Feature::Meetings) {
-            self.state.features.toggle(Feature::Meetings);
-            self.running.toggle(Feature::Meetings);
-        }
-        self.calendars_due = Some(Instant::now() + CALENDARS);
-        // The download reads the link from the settings.
-        self.save();
-        calendar::refresh(&self.notify, Some(id));
-        self.update();
-    }
-
-    fn forget_calendar(&mut self, id: u64) {
-        self.state.forget_calendar(id);
-        if self.state.calendars.is_empty() {
-            self.calendars_due = None;
-        }
-        self.update();
-        self.save();
-    }
-
-    /// Takes what was downloaded. `asked` is a calendar that was just added.
-    fn take_calendars(&mut self, all: Vec<Fetched>, asked: Option<u64>) {
-        let mut renamed = false;
-        for (id, result) in all {
-            match result {
-                Ok(feed) => {
-                    renamed |= self.state.set_feed(id, feed);
-                    if asked == Some(id) {
-                        self.state.calendar_added(id, now());
-                    }
-                }
-                Err(reason) if asked == Some(id) => {
-                    self.forget_calendar(id);
-                    self.tell(&format!(
-                        "The calendar could not be read: {reason}\n\nThe link was not kept."
-                    ));
-                }
-                // Without a network the last known events are still the best guess.
-                Err(_) => self.state.feed_failed(id),
-            }
-        }
-        if renamed {
-            self.save();
-        }
-    }
-
     // Menu, messages and questions.
 
     fn tell(&mut self, text: &str) {
@@ -1738,8 +1616,8 @@ impl App {
             return;
         };
         let question = format!(
-            "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Your shelf, calendars and \
-             connections stay. Clipboard history and a running focus timer start over.",
+            "Install version {}?\n\n{}\n\nJazeera Notch restarts by itself. Your shelf, notes and \
+             connections stay. Clipboard history starts over.",
             offer.version, offer.notes
         );
         self.ask(question, "Install", Then::Install);
@@ -1755,7 +1633,6 @@ impl App {
             ),
         };
         let rows = vec![
-            ("Add the calendar link I copied".into(), Then::UseCalendar),
             ("Clear clipboard history".into(), Then::ClearClips),
             update,
             ("Quit Jazeera Notch".into(), Then::Quit),
@@ -1831,7 +1708,6 @@ impl App {
     fn agreed(&mut self, then: Then) {
         match then {
             Then::Nothing => {}
-            Then::UseCalendar => self.ask_for_link(),
             Then::ClearClips => {
                 self.state.clear_clips();
                 self.update();
@@ -1844,7 +1720,6 @@ impl App {
                     self.update();
                 }
             }
-            Then::RemoveCalendar(id) => self.forget_calendar(id),
             Then::Quit => self.end = Some(End::Quit),
         }
     }

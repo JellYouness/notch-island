@@ -2,8 +2,8 @@
 
 mod app;
 mod bus;
-mod calendar;
 mod claude;
+mod clock;
 mod devices;
 mod dialog;
 mod display;
@@ -25,8 +25,8 @@ mod wayland;
 mod web;
 mod x11;
 
-/// The same program has several jobs. Hooks, calendar downloads, pictures and updates
-/// run as separate processes that end when they are done, so that what they need never
+/// The same program has several jobs. Hooks, pictures and updates run
+/// as separate processes that end when they are done, so that what they need never
 /// stays in the island's memory.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,7 +36,6 @@ fn main() {
             claude::run_hook(rest.first().map(String::as_str));
             0
         }
-        Some(calendar::ARG) => calendar::run(),
         Some(files::ARG) => files::run(rest),
         Some(update::ARG) => update::run(rest),
         Some("--version") => {

@@ -22,12 +22,10 @@ const BUTTON: (f32, f32) = (96.0, 30.0);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Then {
     Nothing,
-    UseCalendar,
     ClearClips,
     LookForUpdate,
     OfferUpdate,
     Install,
-    RemoveCalendar(u64),
     Quit,
 }
 

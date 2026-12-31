@@ -1,8 +1,6 @@
-//! What survives a restart: the paths on the shelf, the look, notes and the calendars.
-//! The file is only readable for the person whose it is, because a calendar's link
-//! gives access to it. Clipboard history is never written to disk.
+//! What survives a restart: the paths on the shelf, the look and notes.
+//! The file is only readable for the person whose it is. Clipboard history is never written to disk.
 
-use island_core::calendar::{CALENDARS, Calendar};
 use island_core::feature::Features;
 use island_core::look::Look;
 use island_core::notes::Note;
@@ -15,7 +13,6 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct Settings {
     pub shelf: Vec<String>,
-    pub calendars: Vec<Calendar>,
     pub look: Look,
     /// The picture behind the island, for the style that shows one.
     pub picture: Option<String>,
@@ -69,7 +66,13 @@ pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
 
 impl Settings {
     pub fn load() -> Self {
-        Self::read(&std::fs::read_to_string(path()).unwrap_or_default())
+        let text = std::fs::read_to_string(path()).unwrap_or_default();
+        let settings = Self::read(&text);
+        // Up to version 0.8.1 there was a calendar. Its private links should not stay behind.
+        if serde_json::from_str::<Value>(&text).is_ok_and(|v| v.get("calendars").is_some()) {
+            let _ = settings.save();
+        }
+        settings
     }
 
     fn read(text: &str) -> Self {
@@ -92,19 +95,8 @@ impl Settings {
                 muted: v["off"].as_bool()?,
             })
         };
-        let calendar = |v: Value| {
-            Some(Calendar {
-                id: v["id"].as_u64()?,
-                name: v["name"].as_str()?.into(),
-                link: v["link"].as_str()?.into(),
-                color: v["color"].as_u64()? as usize % CALENDARS,
-                hidden: v["off"].as_bool()?,
-                ..Default::default()
-            })
-        };
         Self {
             shelf: strings(&v["shelf"]),
-            calendars: list(&v["calendars"]).into_iter().filter_map(calendar).collect(),
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
             screens: strings(&v["screens"]),
@@ -116,12 +108,10 @@ impl Settings {
     }
 
     fn write(&self) -> String {
-        let calendar = |c: &Calendar| json!({ "id": c.id, "name": c.name, "color": c.color, "off": c.hidden, "link": c.link });
         let note = |n: &Note| json!({ "text": n.text, "done": n.done });
         let app = |a: &App| json!({ "id": a.id, "name": a.name, "off": a.muted });
         let v = json!({
             "shelf": self.shelf,
-            "calendars": self.calendars.iter().map(calendar).collect::<Vec<_>>(),
             "look": self.look.encode(),
             "picture": self.picture,
             "screens": self.screens,
@@ -146,14 +136,6 @@ mod tests {
     fn settings_survive_saving() {
         let settings = Settings {
             shelf: vec!["/a b".into()],
-            calendars: vec![Calendar {
-                id: 7,
-                name: "Work".into(),
-                link: "https://x.test/a.ics".into(),
-                color: 2,
-                hidden: true,
-                ..Default::default()
-            }],
             notes: vec![Note {
                 text: "é\n2".into(),
                 done: Some(true),

@@ -2,7 +2,6 @@
 
 use crate::portal::For;
 use crate::update::Offer;
-use island_core::calendar::Fetched;
 use island_core::canvas::Image;
 use rustix::event::{EventfdFlags, eventfd};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -18,11 +17,6 @@ pub enum Event {
     Backdrop(String, Option<Image>),
     /// The picture behind the island, toned already.
     Picture(Option<Image>),
-    Meetings {
-        result: Result<Vec<Fetched>, String>,
-        /// The calendar that was just added.
-        asked: Option<u64>,
-    },
     /// Another program's notification.
     Heard(Heard),
     Update {

@@ -3,7 +3,7 @@
 //! Reference: https://specifications.freedesktop.org/mpris-spec/latest/
 
 use crate::bus::{Bus, Kind, Message, Value};
-use crate::calendar::now;
+use crate::clock::now;
 use island_core::state::{Media, Track};
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";

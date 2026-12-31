@@ -1,7 +1,7 @@
 # Jazeera Notch
 
 A small island at the top of the screen: now playing with controls, a file shelf, clipboard history,
-the next meeting, battery and Bluetooth alerts, a focus timer, notes and things to do, the notifications of the apps
+battery and Bluetooth alerts, notes and things to do, the notifications of the apps
 you choose, volume and brightness, a sign while the microphone or camera is in use, and cards to answer Claude Code and Codex.
 Native Rust with no browser engine inside.
 
@@ -13,8 +13,7 @@ Start `jazeera-notch.exe`. A copy from before the new name keeps its file name, 
 updates itself. A thin handle appears at the top middle of the main screen. It moves only as much
 as Windows' own "Animation effects" setting allows.
 
-- **Point at it** to open it. The icons are home, shelf, clipboard, notes, focus timer and
-  settings.
+- **Point at it** to open it. The icons are home, shelf, clipboard, notes and settings.
 - **Shelf:** drop files on the handle. They show the same previews and icons as in Explorer. Click one to open it,
   or drag it out. Files are never moved.
 - **Clipboard:** click a line to copy it again. History holds text only, lives in memory and is gone after
@@ -27,10 +26,6 @@ as Windows' own "Animation effects" setting allows.
   Settings, App, Notifications. Windows shows its own pop-up too, which a program cannot prevent; you can turn those
   off in Windows' settings for each app, "Show notification banners". Nothing shows while Do Not Disturb is on. The
   texts are not kept.
-- **Calendar:** up to six calendars (Google, Outlook, iCloud or any other iCal link) in one list of the next seven days.
-  Copy a calendar's private iCal link, then add it under Settings, App, Calendars. The buttons above the list show and
-  hide each one. Click an event with a meeting link to join. The island only reads, every ten minutes. The links are
-  stored encrypted for your Windows account.
 - **Claude Code and Codex:** under Settings, Claude, open one of the two and click the profiles to connect. If yours
   is missing, choose "Add a profile..." and pick its settings file. When a session on this PC wants to run
   something, a card shows what it is, with Deny, Allow and, where Claude offers it, Always allow. Questions with
@@ -54,7 +49,7 @@ as Windows' own "Animation effects" setting allows.
   - *Place:* left, middle, right or dragged anywhere; on which screens, one or several.
   - *Features:* every part of the island, each with a switch. One that is off does no work.
   - *Claude:* the connections, and whether requests open a card or only show an icon.
-  - *App:* version and updates, starting with Windows, notifications, calendars, clipboard history.
+  - *App:* version and updates, starting with Windows, notifications, clipboard history.
 - **Updates:** the island looks for a new version when it starts and once a day, and shows a small notice when
   there is one. Update or check yourself under Settings, App, or by right-clicking the island. It downloads the new version, checks it against
   the published SHA-256, swaps the file and restarts. The check only reads a public file.
@@ -78,8 +73,6 @@ What differs from Windows:
 - **Glass** shows what is behind the island in an X11 session, and the wallpaper on Wayland.
 - **Pop-ups:** the desktop's own volume and notification pop-ups still show.
 - **Writing** works with keyboard layouts and dead keys, not with input methods such as those for Chinese.
-- **Calendar links** are in `~/.config/jazeera-notch/settings.json`, which only your account can read. They are not
-  encrypted.
 - **Choosing a file** needs `xdg-desktop-portal`, which most desktops have.
 
 ## Publish an update
@@ -100,7 +93,7 @@ Linux copies read `latest-linux.json` there. Use `./publish-linux.sh` in the sam
     cargo test -p island-core
     cargo run -p island-core --example preview -- regular.ttf bold.ttf preview.ppm   # every view in one picture
 
-`crates/core` holds everything that does not depend on the system: state, drawing, hook and calendar rules.
+`crates/core` holds everything that does not depend on the system: state, drawing and hook rules.
 `crates/windows` and `crates/linux` hold the window and system events. A Mac app would be another crate on the same core.
 
 ## License

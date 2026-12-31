@@ -2,7 +2,7 @@
 //! short-lived child process, because decoding takes many times the memory that the
 //! small result needs.
 
-use crate::calendar::now;
+use crate::clock::now;
 use crate::event::{Event, Heard, Notify};
 use crate::settings::{folder, home};
 use crate::web;
