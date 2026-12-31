@@ -16,6 +16,6 @@ codesign --force --sign - "/tmp/up/Jazeera Notch.app"
 stat -f "%i %z" "/tmp/up/Jazeera Notch.app/Contents/MacOS/jazeera-notch"
 rm -rf /tmp/island-up; export JAZEERA_NOTCH_FOLDER=/tmp/island-up CURL_CA_BUNDLE=/tmp/feed/c.pem
 "/tmp/up/Jazeera Notch.app/Contents/MacOS/jazeera-notch" & sleep 3
-$hand "$C" "move 300 500" "shot 50-update-news" "move $M 1" right "wait 0.6" "shot 51-menu" "move $((M+60)) 128" click "crop 0 0 1024 768" "wait 1.5" "shot 52-offer" "key 36" "wait 7" "$C" "shot 53-updated"
+$hand "$C" "move 300 500" "shot 50-update-news" "move $M 1" right "wait 0.6" "shot 51-menu" "move $((M+60)) 104" click "crop 0 0 1024 768" "wait 1.5" "shot 52-offer" "key 36" "wait 7" "$C" "shot 53-updated"
 stat -f "%i %z" "/tmp/up/Jazeera Notch.app/Contents/MacOS/jazeera-notch"; pgrep -fl jazeera; ls -a /tmp/up
 pkill jazeera-notch; kill $server $stage
