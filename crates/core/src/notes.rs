@@ -29,6 +29,10 @@ pub struct Field {
     pub text: String,
     /// Where the next letter goes, in bytes.
     pub caret: usize,
+    /// The visible lines, and the line and place of the caret in them. Empty when they
+    /// have to be measured again.
+    pub lines: Vec<String>,
+    pub at: (usize, f32),
 }
 
 impl Field {
@@ -36,6 +40,7 @@ impl Field {
         Self {
             caret: text.len(),
             text,
+            ..Default::default()
         }
     }
 
@@ -46,12 +51,14 @@ impl Field {
         let text: String = text.chars().filter(fits).take(room).collect();
         self.text.insert_str(self.caret, &text);
         self.caret += text.len();
+        self.lines.clear();
     }
 
     pub fn edit(&mut self, edit: Edit) {
         let (before, after) = self.text.split_at(self.caret);
         let last = before.chars().next_back().map_or(0, char::len_utf8);
         let next = after.chars().next().map_or(0, char::len_utf8);
+        self.lines.clear();
         match edit {
             Edit::Left => self.caret -= last,
             Edit::Right => self.caret += next,
@@ -83,10 +90,6 @@ pub struct Notes {
     pub writing: bool,
     /// The note that is being changed, by its place in `all`.
     pub editing: Option<usize>,
-    /// The visible lines of the field, and the line and place of the caret in them.
-    /// Empty when they have to be measured again.
-    pub lines: Vec<String>,
-    pub caret: (usize, f32),
 }
 
 impl Notes {
@@ -104,23 +107,16 @@ impl Notes {
         place(first).chain(place(then).filter(move |_| then.is_some()))
     }
 
-    /// Something in the field has changed.
-    fn changed(&mut self) {
-        self.lines.clear();
-    }
-
     pub fn write(&mut self, text: &str) {
         if self.plain {
             self.field.insert(text);
         } else {
             self.field.insert(&text.replace(['\r', '\n'], " "));
         }
-        self.changed();
     }
 
     pub fn edit(&mut self, edit: Edit) {
         self.field.edit(edit);
-        self.changed();
     }
 
     /// Opens a note to change it.
@@ -129,14 +125,12 @@ impl Notes {
             self.field = Field::new(note.text.clone());
             self.editing = Some(i);
             self.writing = true;
-            self.changed();
         }
     }
 
     /// Keeps what is in the field and empties it. Returns whether anything is different.
     pub fn keep(&mut self) -> bool {
         let text = std::mem::take(&mut self.field).text.trim().to_string();
-        self.changed();
         match self.editing.take() {
             // A note without text is not worth keeping.
             Some(i) if text.is_empty() => self.remove(i),
@@ -158,7 +152,6 @@ impl Notes {
     /// Leaves the field without keeping what is in it.
     pub fn cancel(&mut self) {
         (self.field, self.editing, self.writing) = (Field::default(), None, false);
-        self.changed();
     }
 
     pub fn toggle(&mut self, i: usize) {

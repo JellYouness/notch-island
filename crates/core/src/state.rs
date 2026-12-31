@@ -7,7 +7,7 @@ use crate::canvas::Image;
 use crate::claude::{Agent, Event, Kind};
 use crate::feature::{Feature, Features};
 use crate::look::{Choice, Look, Style};
-use crate::notes::{Edit, Notes};
+use crate::notes::{Edit, Field, Notes};
 use std::rc::Rc;
 
 const SECOND: u64 = 1_000;
@@ -42,6 +42,11 @@ const NOTICE_AGE: u64 = 7 * 24 * 60 * MINUTE;
 const ICON_COUNT: usize = 12;
 /// How much longer a notification stays while the pointer is on it.
 const HOLD: u64 = 20 * SECOND;
+/// How long Claude waits for a message when it has finished. Until then its session
+/// looks busy, so it cannot be long.
+const REPLY_FOR: u64 = 2 * MINUTE;
+/// Claude Code ends the turn itself when it has been sent on more often than this.
+const REPLIES: usize = 8;
 const NOTE_ROWS: usize = 6;
 const CLIP_COUNT: usize = 20;
 const CLIP_BYTES: usize = 64 * 1024;
@@ -55,6 +60,8 @@ pub const EVENT_ROWS: usize = 5;
 pub const NOTICE_ROWS: usize = 5;
 /// Lines of one notification that are visible at once.
 pub const NOTICE_LINES: usize = 13;
+/// The same for a message of Claude's.
+pub const MESSAGE_LINES: usize = 10;
 /// Profiles of an assistant that are visible at once.
 pub const PROFILE_ROWS: usize = 5;
 /// How many screens there is room to show.
@@ -152,7 +159,7 @@ const fn key(action: Action, label: &'static str, code: u16) -> Key {
     Key { action, label, code }
 }
 
-pub const KEYS: [Key; 9] = [
+pub const KEYS: [Key; 10] = [
     key(Action::Allow, "Alt+Y", b'Y' as u16),
     key(Action::Deny, "Alt+N", b'N' as u16),
     key(Action::Always, "Alt+A", b'A' as u16),
@@ -162,6 +169,7 @@ pub const KEYS: [Key; 9] = [
     key(Action::Pick(2), "Alt+3", b'3' as u16),
     key(Action::Pick(3), "Alt+4", b'4' as u16),
     key(Action::Pick(4), "Alt+5", b'5' as u16),
+    key(Action::Reply, "Alt+R", b'R' as u16),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,8 +212,39 @@ pub struct Reply {
     pub step: usize,
     /// What is chosen in each question.
     pub picked: Vec<Vec<usize>>,
+    /// What was written for each question.
+    said: Vec<String>,
+    /// What is being written for the one on show, or in place of a button.
+    pub field: Field,
+    /// The keyboard writes there.
+    pub writing: bool,
     /// The text on show, broken into lines. Empty until it is laid out.
     pub lines: Vec<String>,
+    /// The first visible one of them.
+    pub top: usize,
+}
+
+impl Reply {
+    fn go_to(&mut self, step: usize) {
+        self.said[self.step] = std::mem::take(&mut self.field).text;
+        self.step = step;
+        self.field = Field::new(std::mem::take(&mut self.said[step]));
+        self.writing = false;
+        self.lines.clear();
+    }
+
+    /// Something other than spaces is written.
+    pub fn is_written(&self) -> bool {
+        !self.field.text.trim().is_empty()
+    }
+}
+
+/// What a card has to say, by how it is set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Command,
+    Question,
+    Message,
 }
 
 impl Alert {
@@ -234,7 +273,13 @@ impl Alert {
         }
     }
 
+    /// Claude has finished, and this may be followed by a message.
+    pub fn is_message(&self) -> bool {
+        matches!(self.ask(), Some((Ask::Next(_), _)))
+    }
+
     fn card(&self) -> Card {
+        let field = |reply: &Reply| reply.field.lines.len().max(1);
         match self.ask() {
             None if self.laid.lines.len() > 2 => Card::Text {
                 heads: self.laid.heads,
@@ -244,6 +289,11 @@ impl Alert {
             Some((Ask::Permit { always, .. }, reply)) => Card::Permit {
                 lines: reply.lines.len(),
                 always: always.is_some(),
+                field: field(reply),
+            },
+            Some((Ask::Next(_), reply)) => Card::Next {
+                lines: reply.lines.len().min(MESSAGE_LINES),
+                field: field(reply),
             },
             Some((Ask::Questions(all), reply)) => {
                 let question = &all[reply.step];
@@ -252,6 +302,7 @@ impl Alert {
                     options: question.options.len(),
                     multi: question.multi,
                     back: reply.step > 0,
+                    field: field(reply),
                 }
             }
         }
@@ -460,8 +511,17 @@ pub enum Action {
     Pick(usize),
     /// Done with a question that takes several options.
     Continue,
+    /// Puts the keyboard into the field of the card.
+    Reply,
+    /// Sends what is written there.
+    Send,
     /// To the question before.
     Back,
+}
+
+/// Somebody is writing on this card.
+fn is_answered(alert: &Alert) -> bool {
+    alert.reply.as_ref().is_some_and(|r| r.writing)
 }
 
 /// How long to show so many letters. People read about a thousand in a minute, and
@@ -553,12 +613,20 @@ pub enum Card {
     Permit {
         lines: usize,
         always: bool,
+        /// The lines of the field to write in.
+        field: usize,
+    },
+    /// What Claude said when it finished.
+    Next {
+        lines: usize,
+        field: usize,
     },
     Question {
         lines: usize,
         options: usize,
         multi: bool,
         back: bool,
+        field: usize,
     },
 }
 
@@ -737,6 +805,9 @@ pub struct State {
     /// Sessions whose card was put away unanswered. Their own reminder that they
     /// still wait is not news.
     set_aside: Vec<String>,
+    /// A session for every message it got from here since the person last wrote in its
+    /// own window.
+    sent_on: Vec<String>,
 }
 
 impl State {
@@ -746,18 +817,34 @@ impl State {
     }
 
     fn front(&self) -> Option<usize> {
+        if let Some(i) = self.alerts.iter().position(is_answered) {
+            return Some(i);
+        }
         // While somebody may be answering, nothing gets in the way of that.
         let asks = self.alerts.iter().rposition(|a| a.reply.is_some());
         asks.filter(|_| self.hovered).or(self.alerts.len().checked_sub(1))
     }
 
+    /// Something is being written, so the keyboard belongs to the island.
+    pub fn writing(&self) -> bool {
+        self.notes.writing || self.alerts.iter().any(is_answered)
+    }
+
+    /// The field of the card in front, if it has to be measured.
+    pub fn unmeasured(&mut self) -> Option<&mut Field> {
+        let front = self.front()?;
+        let reply = self.alerts[front].reply.as_mut()?;
+        reply.field.lines.is_empty().then_some(&mut reply.field)
+    }
+
     /// The text to break into lines for the card in front, if that is still to do.
-    pub fn unread(&mut self) -> Option<(String, bool, &mut Vec<String>)> {
+    pub fn unread(&mut self) -> Option<(String, Part, &mut Vec<String>)> {
         let front = self.front()?;
         let alert = &mut self.alerts[front];
         let (text, question) = match (alert.question(), alert.ask()?) {
-            (Some(q), _) => (q.text.clone(), true),
-            (None, (Ask::Permit { text, .. }, _)) => (text.clone(), false),
+            (Some(q), _) => (q.text.clone(), Part::Question),
+            (None, (Ask::Permit { text, .. }, _)) => (text.clone(), Part::Command),
+            (None, (Ask::Next(message), _)) => (message.clone(), Part::Message),
             _ => return None,
         };
         let lines = &mut alert.reply.as_mut()?.lines;
@@ -814,7 +901,8 @@ impl State {
         let alert = self.alert().map(Alert::card);
         let tall = alert.is_some_and(|c| c != Card::Plain);
         let asks = tall && !matches!(alert, Some(Card::Text { .. }));
-        if self.hovered && tall && !self.dragging && !self.notes.writing {
+        let answering = self.alerts.iter().any(is_answered);
+        if (self.hovered || answering) && tall && !self.dragging && !self.notes.writing {
             // The card needs the room, and the full attention.
             return Shape::Open { alert, body: None };
         }
@@ -851,7 +939,7 @@ impl State {
                     bits | (added as u8) << i
                 }),
                 lines: match self.page {
-                    Page::Notes => self.notes.lines.len().max(1),
+                    Page::Notes => self.notes.field.lines.len().max(1),
                     _ => 0,
                 },
                 plain: self.page == Page::Notes && self.notes.plain,
@@ -941,6 +1029,9 @@ impl State {
         let name = event.agent.name();
         let (mut title, mut tone, mut fallback) = ("needs you", Tone::Ask, "Waiting for your answer");
         let mut expires = None;
+        let ended = event.kind == Kind::Finished;
+        let said = self.sent_on.iter().filter(|s| **s == event.session).count();
+        let may_reply = !ended || (self.look.yes(Choice::Replies) && !in_view && said < REPLIES);
         if event.kind != Kind::Waiting {
             self.set_aside.retain(|s| *s != event.session);
         } else if self.set_aside.contains(&event.session) {
@@ -959,6 +1050,7 @@ impl State {
             }
             Kind::Cleared => {
                 self.alerts.retain(|a| !same(a));
+                self.sent_on.retain(|s| *s != event.session);
                 return;
             }
             Kind::Finished => {
@@ -982,18 +1074,29 @@ impl State {
                 self.alerts.retain(|a| !same(a) || (asks(a) && !repeated(a)));
             }
         }
-        let reply = event.ask.as_ref().filter(|_| event.reply != 0).map(|ask| Reply {
-            picked: match ask {
-                Ask::Questions(all) => vec![Vec::new(); all.len()],
-                Ask::Permit { .. } => Vec::new(),
-            },
-            ..Default::default()
+        let ask = event.ask.as_ref().filter(|_| event.reply != 0 && may_reply);
+        let reply = ask.map(|ask| {
+            let steps = match ask {
+                Ask::Questions(all) => all.len(),
+                Ask::Permit { .. } | Ask::Next(_) => 1,
+            };
+            Reply {
+                picked: vec![Vec::new(); steps],
+                said: vec![String::new(); steps],
+                ..Default::default()
+            }
         });
-        if reply.is_some() {
+        if reply.is_some() && ended {
+            expires = Some(now + REPLY_FOR);
+        } else if reply.is_some() {
             title = "asks";
         }
         let open_for = match (in_view, &reply) {
             (true, _) => GLANCE_FOR,
+            (_, Some(_)) if ended => match ask {
+                Some(Ask::Next(message)) => reading_time(message.chars().count()).min(20 * SECOND),
+                _ => OPEN_FOR,
+            },
             (_, Some(_)) => ANSWER_FOR,
             _ => OPEN_FOR,
         };
@@ -1188,6 +1291,7 @@ impl State {
             (Card::Permit { .. }, Action::Allow | Action::Deny) => true,
             (Card::Question { options, .. }, Action::Pick(i)) => i < options,
             (Card::Question { multi, .. }, Action::Continue) => multi,
+            (Card::Permit { .. } | Card::Question { .. } | Card::Next { .. }, Action::Reply) => true,
             _ => false,
         };
         let bit = |(i, key): (usize, Key)| ((on && fits(key.action)) as u16) << i;
@@ -1204,7 +1308,11 @@ impl State {
         if !seen {
             self.facing = (0, 0, now);
             self.face(now);
-            return self.stop_writing();
+            let effect = self.stop_writing();
+            if key.action == Action::Reply {
+                self.act(Action::Reply, now);
+            }
+            return effect;
         }
         let effect = self.act(key.action, now);
         if self.wanted_keys() == 0 {
@@ -1578,6 +1686,14 @@ impl State {
     }
 
     pub fn scroll_by(&mut self, rows: i32) {
+        let front = self
+            .front()
+            .filter(|i| self.alerts[*i].is_message() && !self.notes.writing);
+        if let Some(reply) = front.and_then(|i| self.alerts[i].reply.as_mut()) {
+            let last = reply.lines.len().saturating_sub(MESSAGE_LINES);
+            reply.top = reply.top.saturating_add_signed(rows as isize).min(last);
+            return;
+        }
         self.scroll = self.first_row().saturating_add_signed(rows as isize);
         self.scroll = self.first_row();
     }
@@ -1591,12 +1707,43 @@ impl State {
     pub fn write(&mut self, text: &str) {
         if self.notes.writing {
             self.notes.write(text);
+        } else if let Some(reply) = self.written_reply() {
+            reply.field.insert(text);
         }
+    }
+
+    fn written_reply(&mut self) -> Option<&mut Reply> {
+        self.alerts.iter_mut().find(|a| is_answered(a))?.reply.as_mut()
     }
 
     pub fn edit(&mut self, edit: Edit) {
         if self.notes.writing {
             self.notes.edit(edit);
+        } else if let Some(reply) = self.written_reply() {
+            reply.field.edit(edit);
+        }
+    }
+
+    /// Whether what is being written can have several lines.
+    pub fn takes_lines(&self) -> bool {
+        self.notes.plain || !self.notes.writing
+    }
+
+    /// The Enter key: done with what is written.
+    pub fn enter(&mut self, now: u64) -> Option<Effect> {
+        if self.notes.writing {
+            self.keep_note()
+        } else {
+            self.act(Action::Send, now)
+        }
+    }
+
+    /// The Escape key: forgets what is written.
+    pub fn escape(&mut self) {
+        if self.notes.writing {
+            self.notes.cancel();
+        } else if let Some(reply) = self.written_reply() {
+            (reply.field, reply.writing) = (Field::default(), false);
         }
     }
 
@@ -1611,6 +1758,9 @@ impl State {
 
     /// The keyboard goes elsewhere, and what was written stays.
     pub fn stop_writing(&mut self) -> Option<Effect> {
+        if let Some(reply) = self.written_reply() {
+            reply.writing = false;
+        }
         let effect = self.keep_note();
         self.notes.writing = false;
         effect
@@ -1634,9 +1784,16 @@ impl State {
             | Action::Deny
             | Action::Pick(_)
             | Action::Continue
+            | Action::Send
             | Action::Back => {
                 let effect = self.answer(action, now);
                 self.face(now);
+                return effect;
+            }
+            Action::Reply => {
+                let effect = self.stop_writing();
+                let front = self.front()?;
+                self.alerts[front].reply.as_mut()?.writing = true;
                 return effect;
             }
             Action::OpenAlert => {
@@ -1861,11 +2018,13 @@ impl State {
         let front = self.front()?;
         let alert = &mut self.alerts[front];
         let question = alert.question().map(|q| (q.options.len(), q.multi));
+        let is_message = alert.is_message();
         let reply = alert.reply.as_mut()?;
         let answer = match (action, question) {
-            (Action::Allow, None) => Answer::Allow,
-            (Action::Always, None) => Answer::Always,
-            (Action::Deny, None) => Answer::Deny,
+            (Action::Allow, None) if !is_message => Answer::Allow,
+            (Action::Always, None) if !is_message => Answer::Always,
+            (Action::Deny, None) if !is_message => Answer::Deny,
+            (Action::Send, None) if reply.is_written() => Answer::Said(reply.field.text.trim().into()),
             (Action::Pick(i), Some((options, multi))) if i < options => {
                 let picked = &mut reply.picked[reply.step];
                 if multi {
@@ -1878,21 +2037,31 @@ impl State {
                     picked.sort_unstable();
                     return None;
                 }
+                // One of the two, and this came last.
                 *picked = vec![i];
+                reply.field = Field::default();
                 self.next_question(front)?
             }
-            (Action::Continue, Some(_)) if !reply.picked[reply.step].is_empty() => {
+            (Action::Send, Some((_, false))) if reply.is_written() => {
+                reply.picked[reply.step].clear();
+                self.next_question(front)?
+            }
+            (Action::Continue | Action::Send, Some((_, true)))
+                if reply.is_written() || !reply.picked[reply.step].is_empty() =>
+            {
                 self.next_question(front)?
             }
             (Action::Back, Some(_)) => {
-                reply.step = reply.step.saturating_sub(1);
-                reply.lines.clear();
+                reply.go_to(reply.step.saturating_sub(1));
                 return None;
             }
             _ => return None,
         };
         let alert = self.alerts.remove(front);
         let event = alert.session()?;
+        if is_message {
+            self.sent_on.push(event.session.clone());
+        }
         Some(Effect::Answer {
             hook: event.reply,
             answer,
@@ -1904,10 +2073,12 @@ impl State {
     fn next_question(&mut self, front: usize) -> Option<Answer> {
         let reply = self.alerts[front].reply.as_mut()?;
         if reply.step + 1 == reply.picked.len() {
-            return Some(Answer::Picked(std::mem::take(&mut reply.picked)));
+            reply.said[reply.step] = std::mem::take(&mut reply.field).text;
+            let said = reply.said.iter().map(|s| s.trim().to_string());
+            let picked = std::mem::take(&mut reply.picked);
+            return Some(Answer::Picked(picked.into_iter().zip(said).collect()));
         }
-        reply.step += 1;
-        reply.lines.clear();
+        reply.go_to(reply.step + 1);
         None
     }
 
@@ -1959,6 +2130,11 @@ impl State {
             Source::App(_) if hovered => HOLD,
             _ => 0,
         };
+        for a in &mut self.alerts {
+            if is_answered(a) || (hovered && a.is_message()) {
+                a.expires = a.expires.map(|_| now + REPLY_FOR);
+            }
+        }
         self.alerts
             .retain(|a| a.expires.is_none_or(|t| now < t + hold(a)));
         self.notices.retain(|n| now < n.at + NOTICE_AGE);
@@ -2195,8 +2371,105 @@ mod tests {
         let Some(Effect::Answer { answer, .. }) = s.act(Action::Continue, 5_000) else {
             panic!("no answer");
         };
-        assert_eq!(answer, Answer::Picked(vec![vec![1], vec![0]]));
+        assert_eq!(
+            answer,
+            Answer::Picked(vec![(vec![1], "".into()), (vec![0], "".into())])
+        );
         assert!(s.alerts.is_empty());
+    }
+
+    #[test]
+    fn a_question_takes_words_of_ones_own() {
+        let mut s = State::default();
+        let question = |multi| Question {
+            text: "?".into(),
+            options: vec![("a".into(), String::new()), ("b".into(), String::new())],
+            multi,
+        };
+        s.claude(
+            asking(5, Ask::Questions(vec![question(false), question(true)])),
+            0,
+            false,
+        );
+        s.tick(0);
+        assert_eq!(s.act(Action::Send, 1_000), None, "nothing is written");
+        s.act(Action::Reply, 1_000);
+        assert!(s.writing() && matches!(s.shape(MINUTE), Shape::Open { body: None, .. }));
+        s.write("mine");
+        s.write("\nand more ");
+        assert_eq!(s.enter(1_000), None, "there is another question");
+        assert!(!s.writing());
+        s.act(Action::Reply, 2_000);
+        s.write("c");
+        s.stop_writing();
+        s.act(Action::Pick(1), 2_000);
+        // Back and forth, everything is still there.
+        s.act(Action::Back, 3_000);
+        assert_eq!(
+            s.alert().unwrap().reply.as_ref().unwrap().field.text,
+            "mine\nand more "
+        );
+        s.act(Action::Send, 4_000);
+        let Some(Effect::Answer { answer, .. }) = s.act(Action::Continue, 5_000) else {
+            panic!("no answer");
+        };
+        let all = vec![(vec![], "mine\nand more".into()), (vec![1], "c".into())];
+        assert_eq!(answer, Answer::Picked(all));
+    }
+
+    #[test]
+    fn claude_gets_its_next_message_from_here() {
+        let next = |s: &mut State, now, in_view| {
+            let mut e = asking(5, Ask::Next("Done. Push?".into()));
+            e.kind = Kind::Finished;
+            s.claude(e, now, in_view);
+        };
+        let mut s = State::default();
+        next(&mut s, 0, true);
+        assert_eq!(s.hooks().count(), 0, "whoever looks at it can write there");
+        next(&mut s, 0, false);
+        s.tick(0);
+        assert_eq!(s.hooks().count(), 1);
+        assert_eq!(s.act(Action::Allow, 1_000), None);
+        s.act(Action::Reply, 1_000);
+        s.write("yes");
+        // Nothing takes the card away from under the letters.
+        s.tick(REPLY_FOR * 3);
+        let mut other = asking(6, permit());
+        other.session = "other".into();
+        s.claude(other, REPLY_FOR * 3, false);
+        assert!(s.alert().unwrap().is_message());
+        let Some(Effect::Answer { hook: 5, answer, .. }) = s.enter(REPLY_FOR * 3 + SECOND) else {
+            panic!("not sent");
+        };
+        assert_eq!(answer, Answer::Said("yes".into()));
+        assert!(
+            !s.writing() && s.alert().unwrap().reply.is_some(),
+            "the request is next"
+        );
+
+        let mut s = State::default();
+        next(&mut s, 0, false);
+        s.tick(REPLY_FOR);
+        assert!(s.alerts.is_empty(), "Claude does not wait forever");
+        for i in 0..=REPLIES as u64 {
+            next(&mut s, i * MINUTE, false);
+            s.tick(i * MINUTE);
+            let may = s.hooks().count() == 1;
+            assert_eq!(may, i < REPLIES as u64);
+            s.write("not in the field");
+            s.act(Action::Reply, i * MINUTE);
+            s.write("on");
+            assert_eq!(s.enter(i * MINUTE + SECOND).is_some(), may);
+        }
+        let mut written = asking(0, permit());
+        (written.kind, written.ask) = (Kind::Cleared, None);
+        s.claude(written, 0, false);
+        next(&mut s, 0, false);
+        assert_eq!(s.hooks().count(), 1);
+        s.look.choose(Choice::Replies, 1);
+        next(&mut s, 0, false);
+        assert_eq!(s.hooks().count(), 0);
     }
 
     #[test]
@@ -2537,7 +2810,7 @@ mod tests {
         let mut s = State::default();
         assert_eq!(s.wanted_keys(), 0);
         s.claude(asking(5, permit()), 0, false);
-        assert_eq!(s.wanted_keys(), 0b11, "allow and deny");
+        assert_eq!(s.wanted_keys(), 0b10_0000_0011, "allow, deny and reply");
         assert_eq!(s.press_key(4, 1_000), None, "there is nothing to pick");
         // Long after the card has closed, the first press opens it again.
         s.tick(20_000);

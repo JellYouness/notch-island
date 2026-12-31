@@ -8,10 +8,10 @@ use crate::claude::{Agent, Event};
 use crate::feature::{FEATURES, Feature, Features};
 use crate::look::{Choice, HUES, STYLES, Style, hue};
 use crate::motion::smooth;
-use crate::notes::Notes;
+use crate::notes::Field;
 use crate::state::{
-    Action, Alert, Body, Card, KEYS, Laid, Level, List, Media, NOTICE_LINES, Page, Run, SCREEN_COUNT,
-    SHELF_COLUMNS, Sensor, Shape, Source, State, Tab, Tone, Updates, clock, countdown,
+    Action, Alert, Body, Card, KEYS, Laid, Level, List, Media, NOTICE_LINES, Page, Part, Reply, Run,
+    SCREEN_COUNT, SHELF_COLUMNS, Sensor, Shape, Source, State, Tab, Tone, Updates, clock, countdown,
 };
 
 const OPEN_W: f32 = 360.0;
@@ -53,6 +53,11 @@ const FIELD_PAD: f32 = 16.0;
 const FIELD_X: f32 = 42.0;
 const FIELD_W: f32 = OPEN_W - FIELD_X - 24.0;
 const FIELD_LINES: usize = 5;
+/// The field of a card, where its text stands, and the button that sends it.
+const REPLY_LINES: usize = 3;
+const REPLY_X: f32 = PAD + 12.0;
+const REPLY_W: f32 = OPEN_W - REPLY_X - PAD - 40.0;
+const SEND_W: f32 = 24.0;
 /// What an empty list says.
 const HINT_H: f32 = 40.0;
 const PAD: f32 = 18.0;
@@ -261,8 +266,11 @@ const MORE: &str = "… there is more. Click here to read it all.";
 
 /// Breaks the text of the card in front into lines, which decide its height.
 pub fn lay_out<R: Rasterize>(state: &mut State, lines: &mut Lines<R>) {
-    if state.page == Page::Notes && state.notes.lines.is_empty() {
-        lay_out_field(&mut state.notes, lines);
+    if state.page == Page::Notes && state.notes.field.lines.is_empty() {
+        lay_out_field(&mut state.notes.field, lines, FIELD_W, FIELD_LINES);
+    }
+    if let Some(field) = state.unmeasured() {
+        lay_out_field(field, lines, REPLY_W, REPLY_LINES);
     }
     if let Some((title, text, card, laid)) = state.unread_notice() {
         let (width, count) = if card {
@@ -272,18 +280,20 @@ pub fn lay_out<R: Rasterize>(state: &mut State, lines: &mut Lines<R>) {
         };
         *laid = lay_out_notice(lines, &title, &text, width * 0.98, count);
     }
-    let Some((text, question, out)) = state.unread() else {
+    let Some((text, part, out)) = state.unread() else {
         return;
     };
     // Measured large, so that rounding does not add up. A little room is left
     // because letters are spaced differently at every size.
     const K: f32 = 2.0;
-    *out = if question {
-        let width = (OPEN_W - PAD * 2.0) * 0.98 * K;
-        lines.wrap(&text, QUESTION_PX * K, Weight::Bold, width, QUESTION_LINES)
-    } else {
-        let width = (OPEN_W - PAD * 2.0 - 24.0) * 0.98 * K;
-        lines.wrap(&text, TEXT_PX * K, Weight::Regular, width, TEXT_LINES)
+    let width = (OPEN_W - PAD * 2.0) * 0.98 * K;
+    *out = match part {
+        Part::Question => lines.wrap(&text, QUESTION_PX * K, Weight::Bold, width, QUESTION_LINES),
+        Part::Message => lines.wrap(&text, READ_PX * K, Weight::Regular, width, 400),
+        Part::Command => {
+            let width = (OPEN_W - PAD * 2.0 - 24.0) * 0.98 * K;
+            lines.wrap(&text, TEXT_PX * K, Weight::Regular, width, TEXT_LINES)
+        }
     };
 }
 
@@ -310,17 +320,17 @@ fn lay_out_notice<R: Rasterize>(
 }
 
 /// Breaks the text in the field into lines, and finds the place of the caret.
-fn lay_out_field<R: Rasterize>(notes: &mut Notes, lines: &mut Lines<R>) {
+fn lay_out_field<R: Rasterize>(field: &mut Field, lines: &mut Lines<R>, width: f32, count: usize) {
     const K: f32 = 2.0;
     let mut out: Vec<String> = Vec::new();
     let mut caret = (0, 0.0);
     let mut start = 0;
-    for line in notes.field.text.split('\n') {
+    for line in field.text.split('\n') {
         let mut rest = line;
         loop {
-            let end = lines.fit(rest, 13.0 * K, Weight::Regular, FIELD_W * 0.97 * K);
+            let end = lines.fit(rest, 13.0 * K, Weight::Regular, width * 0.97 * K);
             // The later line wins when the caret is between two.
-            if let Some(at) = notes.field.caret.checked_sub(start).filter(|at| *at <= end) {
+            if let Some(at) = field.caret.checked_sub(start).filter(|at| *at <= end) {
                 // Spaces at the end have no width of their own.
                 let mut width = |s: &str| lines.raster.width(s, 13.0 * K, Weight::Regular) / K;
                 let x = if at == 0 {
@@ -339,14 +349,19 @@ fn lay_out_field<R: Rasterize>(notes: &mut Notes, lines: &mut Lines<R>) {
         start += 1;
     }
     // The last lines up to the caret, if there are more than fit.
-    let first = (caret.0 + 1).saturating_sub(FIELD_LINES);
-    let last = out.len().min(first + FIELD_LINES);
-    notes.caret = (caret.0 - first, caret.1);
-    notes.lines = out.drain(first..last).collect();
+    let first = (caret.0 + 1).saturating_sub(count);
+    let last = out.len().min(first + count);
+    field.at = (caret.0 - first, caret.1);
+    field.lines = out.drain(first..last).collect();
 }
 
 fn field_height(lines: usize) -> f32 {
     lines as f32 * TEXT_H + FIELD_PAD
+}
+
+/// The field of a card, with everything around it but its place.
+fn reply_height(lines: usize) -> f32 {
+    lines as f32 * TEXT_H + FIELD_PAD + 2.0
 }
 
 fn card_height(card: Card) -> f32 {
@@ -354,13 +369,22 @@ fn card_height(card: Card) -> f32 {
         + match card {
             Card::Plain => 0.0,
             Card::Text { heads, lines } => READ_H * (heads + lines.max(1) - 2) as f32,
-            Card::Permit { lines, always } => {
+            Card::Permit { lines, always, field } => {
                 let rows = if always { 2.0 } else { 1.0 };
-                text_box(lines) + rows * (GAP + BUTTON_H) + PAD - 2.0
+                text_box(lines) + rows * (GAP + BUTTON_H) + GAP + reply_height(field) + PAD - 4.0
             }
-            Card::Question { lines, options, .. } => {
+            Card::Next { lines, field } => {
+                lines as f32 * READ_H + GAP + 4.0 + reply_height(field) + PAD - 4.0
+            }
+            Card::Question {
+                lines,
+                options,
+                field,
+                ..
+            } => {
                 let last = if has_footer(card) { GAP + BUTTON_H } else { 0.0 };
-                lines as f32 * QUESTION_H + GAP + options as f32 * OPTION_H + last + PAD - 6.0
+                let all = lines as f32 * QUESTION_H + GAP + options as f32 * OPTION_H;
+                all + reply_height(field) + last + PAD - 4.0
             }
         }
 }
@@ -381,26 +405,34 @@ fn buttons(card: Card) -> Vec<(Rect, Action)> {
     let mut out = Vec::new();
     match card {
         Card::Plain | Card::Text { .. } => {}
-        Card::Permit { lines, always } => {
+        Card::Next { lines, field } => {
+            let y = ALERT_H + lines as f32 * READ_H + GAP + 4.0;
+            out.extend(reply_buttons(y, field));
+        }
+        Card::Permit { lines, always, field } => {
             let y = ALERT_H + text_box(lines) + GAP;
             out.push((Rect::new(PAD, y, half, BUTTON_H), Action::Deny));
             out.push((Rect::new(PAD + half + GAP, y, half, BUTTON_H), Action::Allow));
             if always {
                 out.push((Rect::new(PAD, y + BUTTON_H + GAP, full, BUTTON_H), Action::Always));
             }
+            let rows = if always { 2.0 } else { 1.0 };
+            out.extend(reply_buttons(y + rows * (BUTTON_H + GAP), field));
         }
         Card::Question {
             lines,
             options,
             multi,
             back,
+            field,
         } => {
             let mut y = ALERT_H + lines as f32 * QUESTION_H + GAP;
             for i in 0..options {
                 out.push((Rect::new(PAD, y, full, OPTION_H - 6.0), Action::Pick(i)));
                 y += OPTION_H;
             }
-            y += GAP - 6.0;
+            out.extend(reply_buttons(y, field));
+            y += reply_height(field) + GAP;
             if back {
                 out.push((Rect::new(PAD, y, half, BUTTON_H), Action::Back));
             }
@@ -415,6 +447,14 @@ fn buttons(card: Card) -> Vec<(Rect, Action)> {
         }
     }
     out
+}
+
+/// The field of a card, and in it the button that sends what is written.
+fn reply_buttons(y: f32, lines: usize) -> [(Rect, Action); 2] {
+    let r = Rect::new(PAD, y, OPEN_W - PAD * 2.0, reply_height(lines));
+    let side = SEND_W + 6.0;
+    let send = Rect::new(r.x + r.w - side - 2.0, y + r.h - side - 2.5, side, side);
+    [(send, Action::Send), (r, Action::Reply)]
 }
 
 /// The button for the settings of a page.
@@ -583,6 +623,7 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
         // The text belongs to it too, because clicking it shows the rest.
         let text = match card {
             Card::Permit { lines, .. } => text_box(lines),
+            Card::Next { lines, .. } => lines as f32 * READ_H,
             Card::Text { .. } => card_height(card) - ALERT_H,
             _ => 0.0,
         };
@@ -867,10 +908,7 @@ impl Row {
     /// Where the text begins, and with it the line that separates it from the row above.
     fn indent(self) -> f32 {
         match self {
-            Row::Agent(_)
-            | Row::Updates
-            | Row::Startup
-            | Row::Feature(_) => LABEL_X,
+            Row::Agent(_) | Row::Updates | Row::Startup | Row::Feature(_) => LABEL_X,
             Row::Profile(_) | Row::Find | Row::App(_) | Row::Calendar(_) | Row::AddCalendar => PROFILE_X,
             _ => EDGE,
         }
@@ -912,6 +950,7 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             Row::Agent(Agent::Codex),
             Row::Gap,
             Row::Choice(Choice::Alerts),
+            Row::Switch(Choice::Replies),
         ],
         (Tab::Claude, Some(agent)) => {
             let mut rows = vec![Row::Back(agent)];
@@ -920,12 +959,7 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             rows
         }
         (Tab::Features, _) => FEATURES.map(Row::Feature).to_vec(),
-        (Tab::App, _) => vec![
-            Row::Updates,
-            Row::Startup,
-            Row::Gap,
-            Row::Choice(Choice::Opens),
-        ],
+        (Tab::App, _) => vec![Row::Updates, Row::Startup, Row::Gap, Row::Choice(Choice::Opens)],
     };
     let mut rows = rows;
     if body.tab == Tab::Look && body.own && body.list.is_none() {
@@ -1859,6 +1893,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         let detail = match alert.ask() {
             None => alert.detail.clone(),
             Some((Ask::Permit { about, .. }, _)) => about.clone(),
+            Some((Ask::Next(_), _)) => "Ready for your next message".into(),
             Some((Ask::Questions(all), reply)) => {
                 let how = if all[reply.step].multi {
                     "Choose any"
@@ -1915,6 +1950,26 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         let Some(alert) = self.state.alert() else { return };
         let Some((ask, reply)) = alert.ask() else { return };
         let accent = alert_color(alert);
+        if let (Ask::Next(_), Card::Next { lines, .. }) = (ask, card) {
+            for (i, line) in reply.lines.iter().skip(reply.top).take(lines).enumerate() {
+                let y = ALERT_H + READ_H * (i as f32 + 0.5);
+                let color = if line == MORE { accent } else { SOFT };
+                self.text(line, PAD, y, READ_PX, Weight::Regular, color, OPEN_W - PAD * 2.0);
+            }
+            if reply.lines.len() > lines {
+                let track = lines as f32 * READ_H - 4.0;
+                let share = |n: usize| track * n as f32 / reply.lines.len() as f32;
+                self.fill(
+                    OPEN_W - 8.0,
+                    ALERT_H + 2.0 + share(reply.top),
+                    2.5,
+                    share(lines),
+                    1.25,
+                    DIM,
+                );
+            }
+            return self.reply(card, reply, "Write to Claude", accent);
+        }
         if let Ask::Permit { always, .. } = ask {
             let h = text_box(reply.lines.len());
             self.fill(PAD, ALERT_H, OPEN_W - PAD * 2.0, h, 11.0, TILE);
@@ -1930,10 +1985,11 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                     (Action::Always, Some(rule)) => {
                         self.button(r, action, &format!("Always allow {rule}"), false);
                     }
-                    _ => self.button(r, action, "Deny", false),
+                    (Action::Deny, _) => self.button(r, action, "Deny", false),
+                    _ => {}
                 }
             }
-            return;
+            return self.reply(card, reply, "Or say what to do instead", accent);
         }
         let Some(question) = alert.question() else { return };
         for (i, line) in reply.lines.iter().enumerate() {
@@ -1946,12 +2002,58 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             match action {
                 Action::Pick(i) => self.option(r, i, question, picked.contains(&i), accent),
                 Action::Back => self.button(r, action, "Back", false),
+                Action::Reply | Action::Send => {}
                 _ => {
                     let last = reply.step + 1 == reply.picked.len();
                     let label = if last { "Send" } else { "Next" };
-                    self.button(r, action, label, !picked.is_empty());
+                    self.button(r, action, label, !picked.is_empty() || reply.is_written());
                 }
             }
+        }
+        self.reply(card, reply, "Or write your own answer", accent);
+    }
+
+    /// The field at the end of a card, for an answer in the person's own words.
+    fn reply(&mut self, card: Card, reply: &Reply, hint: &str, accent: u32) {
+        let place = |action| buttons(card).into_iter().find(|b| b.1 == action).map(|b| b.0);
+        let (Some(r), Some(send)) = (place(Action::Reply), place(Action::Send)) else {
+            return;
+        };
+        self.fill(r.x, r.y, r.w, r.h, 12.0, TILE);
+        let light = if reply.writing {
+            0.09
+        } else {
+            0.06 * self.glow(Action::Reply)
+        };
+        self.tint(r.x, r.y, r.w, r.h, 12.0, WHITE, light);
+        if reply.writing {
+            self.outline(r.x + 0.6, r.y + 0.6, r.w - 1.2, r.h - 1.2, 11.4, 1.2, accent);
+        }
+        let first = r.y + (r.h - TEXT_H * reply.field.lines.len().max(1) as f32) / 2.0;
+        let middle = first + TEXT_H / 2.0;
+        if reply.field.text.is_empty() {
+            self.text(hint, REPLY_X, middle, 13.0, Weight::Regular, GREY, REPLY_W);
+            if !reply.writing {
+                self.hint(Action::Reply, r.x + r.w - 10.0, middle, GREY);
+            }
+        }
+        for (i, line) in reply.field.lines.iter().enumerate() {
+            let y = middle + TEXT_H * i as f32;
+            self.text(line, REPLY_X, y, 13.0, Weight::Regular, WHITE, REPLY_W + 8.0);
+        }
+        if reply.writing {
+            let (line, x) = reply.field.at;
+            let y = first + TEXT_H * line as f32 + 0.5;
+            self.fill(REPLY_X + x, y, 1.6, 16.0, 0.8, accent);
+        }
+        if reply.is_written() {
+            // An arrow that points up, as in every chat.
+            let (x, y) = (send.x + send.w / 2.0, send.y + send.h / 2.0);
+            let k = self.press(Action::Send);
+            self.circle(x, y, SEND_W / 2.0 * k, self.lit(accent, Action::Send), 1.0);
+            self.line((x, y + 4.6 * k), (x, y - 4.4 * k), 1.9, BLACK);
+            self.line((x - 3.8 * k, y - 0.8 * k), (x, y - 4.6 * k), 1.9, BLACK);
+            self.line((x + 3.8 * k, y - 0.8 * k), (x, y - 4.6 * k), 1.9, BLACK);
         }
     }
 
@@ -2562,12 +2664,12 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             };
             self.text(hint, FIELD_X, middle, 13.0, Weight::Regular, GREY, FIELD_W);
         }
-        for (i, line) in notes.lines.iter().enumerate() {
+        for (i, line) in notes.field.lines.iter().enumerate() {
             let y = middle + TEXT_H * i as f32;
             self.text(line, FIELD_X, y, 13.0, Weight::Regular, WHITE, FIELD_W + 8.0);
         }
         if notes.writing {
-            let (line, x) = notes.caret;
+            let (line, x) = notes.field.at;
             self.fill(
                 FIELD_X + x,
                 FIELD_PAD / 2.0 + TEXT_H * line as f32 + 0.5,
@@ -3280,6 +3382,10 @@ mod tests {
         Ask::Questions(vec![question; 2])
     }
 
+    fn message() -> Ask {
+        Ask::Next("word ".repeat(900))
+    }
+
     fn largest_permit() -> Ask {
         Ask::Permit {
             about: "Do it".into(),
@@ -3303,7 +3409,15 @@ mod tests {
             }
         ));
         let permit = asking(largest_permit()).1;
-        for shape in [shape, second, permit] {
+        let mut tall = Vec::new();
+        for (ask, field) in [(largest_question(), 3), (largest_permit(), 3), (message(), 3)] {
+            let (mut state, _) = asking(ask);
+            state.act(Action::Reply, 1_000);
+            state.write(&"word\n".repeat(field));
+            lay_out(&mut state, &mut Lines::new(Blocks));
+            tall.push(state.shape(1));
+        }
+        for shape in [shape, second, permit].into_iter().chain(tall) {
             let (w, h) = size(shape);
             // With the room above a floating island.
             assert!(h + 12.0 <= BACKDROP.1, "{h} is higher than a backdrop");
@@ -3313,7 +3427,7 @@ mod tests {
                 for (other, b) in &all[..i] {
                     let apart = r.y >= other.y + other.h || other.y >= r.y + r.h;
                     let beside = r.x >= other.x + other.w || other.x >= r.x + r.w;
-                    let close = *b == Action::DismissAlert;
+                    let close = matches!(b, Action::DismissAlert | Action::Send);
                     assert!(apart || beside || close, "{action:?} covers {b:?}");
                 }
             }
@@ -3632,10 +3746,16 @@ mod tests {
         );
         let (question, first) = asking(largest_question());
         let (permit, second) = asking(largest_permit());
+        let (mut next, third) = asking(message());
+        next.act(Action::Reply, 1_000);
+        next.write("Go on");
+        lay_out(&mut next, &mut Lines::new(Blocks));
         for (state, shape, pointer) in [
             (&question, first, Action::Pick(1)),
             (&permit, second, Action::Allow),
             (&permit, second, Action::Always),
+            (&permit, second, Action::Reply),
+            (&next, third, Action::Send),
         ] {
             check(state, shape, pointer, None);
         }

@@ -306,6 +306,20 @@ fn asks(s: &mut State, agent: Agent, tool: &str, input: serde_json::Value, more:
     s.hovered = true;
 }
 
+/// What Claude says when it has finished.
+fn finished(s: &mut State, message: &str) {
+    let event = serde_json::json!({"hook_event_name": "Stop", "session_id": "a",
+        "cwd": "C:\\code\\goodprint", "last_assistant_message": message});
+    let event = parse_hook(&event, Agent::Claude).expect("an event");
+    s.claude(Event { reply: 1, ..event }, NOW - 1_000, false);
+    s.tick(NOW - 1_000);
+    s.hovered = true;
+}
+
+const SHORT: &str = "The checkout now adds the delivery fee, and all **48 tests** pass.\n\n\
+    - `checkout.ts` works out the fee\n- The receipt shows it on a line of its own\n\n\
+    I have not pushed anything yet. Shall I push it to main?";
+
 fn question(multi: bool) -> serde_json::Value {
     serde_json::json!({"question": "Which payment provider should the checkout use for the first release?",
         "header": "Payments", "multiSelect": multi, "options": [
@@ -395,9 +409,51 @@ fn profiles() -> Vec<Profile> {
     .to_vec()
 }
 
-fn scenes() -> [Scene; 66] {
+fn scenes() -> [Scene; 72] {
     use serde_json::json;
     [
+        |s| {
+            finished(s, SHORT);
+            None
+        },
+        |s| {
+            finished(s, SHORT);
+            s.act(Action::Reply, NOW);
+            s.write(
+                "Yes, push it. Then update the changelog and tell me what is left to do before the release",
+            );
+            Some(Action::Send)
+        },
+        |s| {
+            finished(s, &format!("{SHORT}\n\n{SHORT}"));
+            s.scroll_by(3);
+            Some(Action::Reply)
+        },
+        |s| {
+            let input =
+                json!({"command": "npm install && npm run build", "description": "Install and build"});
+            asks(s, Agent::Claude, "Bash", input, json!(null));
+            s.act(Action::Reply, NOW);
+            s.write("Use pnpm instead");
+            None
+        },
+        |s| {
+            asks(
+                s,
+                Agent::Claude,
+                "AskUserQuestion",
+                json!({"questions": [question(false)]}),
+                json!(null),
+            );
+            s.act(Action::Reply, NOW);
+            None
+        },
+        |s| {
+            s.tab = Tab::Claude;
+            s.links.profiles = profiles();
+            open(s, Page::Settings);
+            None
+        },
         |s| {
             calendars(s);
             open(s, Page::Calendar);

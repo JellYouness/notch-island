@@ -8,6 +8,8 @@ use serde_json::{Map, Value, json};
 
 /// The most text the island is given to show. Its card has room for less.
 const TEXT_MAX: usize = 1500;
+/// The same for a message, which can be scrolled.
+const MESSAGE_MAX: usize = 6000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
@@ -30,15 +32,23 @@ pub enum Ask {
         always: Option<String>,
     },
     Questions(Vec<Question>),
+    /// It has finished and said this. What comes next is up to the person.
+    Next(String),
 }
+
+/// The answer to one question: the numbers of the chosen options, and what the person
+/// wrote themselves.
+pub type Picked = (Vec<usize>, String);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Allow,
     Always,
     Deny,
-    /// The chosen options of each question, by number.
-    Picked(Vec<Vec<usize>>),
+    /// One for each question.
+    Picked(Vec<Picked>),
+    /// Words in place of a yes or no, or the next message.
+    Said(String),
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -47,11 +57,11 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 
 /// Shows characters that are invisible or turn text around, which could make a
 /// command look like another one.
-fn visible(s: &str) -> String {
+fn visible(s: &str, max: usize) -> String {
     let mut out: String = s
         .chars()
         .filter(|c| *c != '\r')
-        .take(TEXT_MAX)
+        .take(max)
         .map(|c| match c {
             '\n' => c,
             '\t' => ' ',
@@ -62,7 +72,7 @@ fn visible(s: &str) -> String {
             c => c,
         })
         .collect();
-    if s.chars().nth(TEXT_MAX).is_some() {
+    if s.chars().nth(max).is_some() {
         out.push('…');
     }
     out
@@ -97,7 +107,7 @@ fn call(tool: &str, input: &Value) -> String {
 fn about(tool: &str, input: &Value) -> String {
     match (tool, text(input, "description")) {
         ("Bash" | "PowerShell", "") => "Run a command".into(),
-        ("Bash" | "PowerShell", what) => short(&visible(what), 80),
+        ("Bash" | "PowerShell", what) => short(&visible(what, TEXT_MAX), 80),
         _ => short(&describe(tool, input), 80),
     }
 }
@@ -115,7 +125,7 @@ fn suggested(event: &Value) -> Option<(Value, String)> {
         content => content.to_string(),
     };
     let names: Vec<String> = rules.iter().map(name).collect();
-    (!names.is_empty()).then(|| (entry.clone(), visible(&names.join(", "))))
+    (!names.is_empty()).then(|| (entry.clone(), visible(&names.join(", "), TEXT_MAX)))
 }
 
 fn questions(input: &Value) -> Option<Vec<Question>> {
@@ -125,7 +135,7 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
         let options = q.get("options")?.as_array()?;
         let option = |o: &Value| (short(text(o, "label"), 80), short(text(o, "description"), 120));
         out.push(Question {
-            text: visible(text(q, "question")),
+            text: visible(text(q, "question"), TEXT_MAX),
             options: options.iter().map(option).collect(),
             multi: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
         });
@@ -135,17 +145,51 @@ fn questions(input: &Value) -> Option<Vec<Question>> {
     fits.then_some(out)
 }
 
+/// A message without the signs that only format it.
+fn plain(message: &str) -> String {
+    let mut out = String::new();
+    for line in message
+        .trim()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("```"))
+    {
+        let start = line.trim_start();
+        let indent = &line[..line.len() - start.len()];
+        let text = start.trim_start_matches('#');
+        let text = if text.starts_with(' ') {
+            text.trim_start()
+        } else {
+            start
+        };
+        let bullet = text.strip_prefix("- ").or(text.strip_prefix("* "));
+        out.push_str(indent);
+        if let Some(item) = bullet {
+            out.push_str("• ");
+            out.push_str(item);
+        } else {
+            out.push_str(text);
+        }
+        out.push('\n');
+    }
+    out.replace("**", "").replace('`', "").trim_end().into()
+}
+
 /// What a hook's input asks, if the island can answer it.
 pub fn read(event: &Value, agent: Agent) -> Option<Ask> {
     let (tool, null) = (text(event, "tool_name"), Value::Null);
     let input = event.get("tool_input").unwrap_or(&null);
     match (text(event, "hook_event_name"), tool) {
+        // Codex is not asked, because its hook does not say whether anybody is there.
+        ("Stop", _) if agent == Agent::Claude => {
+            let message = plain(text(event, "last_assistant_message"));
+            (!message.is_empty()).then(|| Ask::Next(visible(&message, MESSAGE_MAX)))
+        }
         ("PermissionRequest", "AskUserQuestion") | ("PreToolUse", "request_user_input") => {
             questions(input).map(Ask::Questions)
         }
         ("PermissionRequest", _) => Some(Ask::Permit {
             about: about(tool, input),
-            text: visible(&call(tool, input)),
+            text: visible(&call(tool, input), TEXT_MAX),
             always: suggested(event).filter(|_| agent == Agent::Claude).map(|s| s.1),
         }),
         _ => None,
@@ -157,6 +201,12 @@ pub fn decision(event: &Value, answer: &Answer) -> Option<String> {
     let (tool, null) = (text(event, "tool_name"), Value::Null);
     let input = event.get("tool_input").unwrap_or(&null);
     let name = text(event, "hook_event_name");
+    if name == "Stop" {
+        // Claude goes on with the reason that it should not stop.
+        let Answer::Said(said) = answer else { return None };
+        let reason = format!("The user read your message in Jazeera Notch and replied:\n\n{said}");
+        return Some(json!({"decision": "block", "reason": reason}).to_string());
+    }
     let out = match (answer, tool) {
         (Answer::Picked(picked), _) => {
             let asked = input.get("questions")?.as_array()?;
@@ -164,13 +214,15 @@ pub fn decision(event: &Value, answer: &Answer) -> Option<String> {
                 return None;
             }
             let mut answers = Map::new();
-            for (q, picked) in asked.iter().zip(picked) {
+            for (q, (picked, said)) in asked.iter().zip(picked) {
                 let options = q.get("options")?.as_array()?;
                 let labels: Option<Vec<&str>> = picked
                     .iter()
                     .map(|i| options.get(*i).map(|o| text(o, "label")))
                     .collect();
-                answers.insert(text(q, "question").into(), json!(labels?.join(", ")));
+                let mut labels = labels?;
+                labels.extend((!said.is_empty()).then_some(said.as_str()));
+                answers.insert(text(q, "question").into(), json!(labels.join(", ")));
             }
             if name == "PreToolUse" {
                 // Codex has no way to fill in an answer, so it is told the answer instead.
@@ -201,6 +253,10 @@ pub fn decision(event: &Value, answer: &Answer) -> Option<String> {
         (Answer::Deny, "ExitPlanMode") => {
             json!({"decision": {"behavior": "deny", "message": "The user wants to keep planning. Ask what to change."}})
         }
+        (Answer::Said(said), _) => json!({"decision": {
+            "behavior": "deny",
+            "message": format!("The user did not approve this and wrote instead:\n\n{said}"),
+        }}),
         (Answer::Deny, _) => json!({"decision": {
             "behavior": "deny",
             "message": "The user said no to this. Do not get to the same result another way without asking.",
@@ -219,6 +275,7 @@ impl Answer {
             Answer::Always => json!("always"),
             Answer::Deny => json!("deny"),
             Answer::Picked(picked) => json!(picked),
+            Answer::Said(said) => json!({"said": said}),
         }
         .to_string()
     }
@@ -229,14 +286,14 @@ impl Answer {
             Value::String(s) if s == "always" => Some(Answer::Always),
             Value::String(s) if s == "deny" => Some(Answer::Deny),
             Value::Array(all) => {
-                let numbers = |v: &Value| -> Option<Vec<usize>> {
-                    v.as_array()?
-                        .iter()
-                        .map(|n| n.as_u64().map(|n| n as usize))
-                        .collect()
+                let one = |v: &Value| -> Option<Picked> {
+                    let numbers = v.get(0)?.as_array()?.iter();
+                    let numbers = numbers.map(|n| n.as_u64().map(|n| n as usize));
+                    Some((numbers.collect::<Option<_>>()?, v.get(1)?.as_str()?.into()))
                 };
-                all.iter().map(numbers).collect::<Option<_>>().map(Answer::Picked)
+                all.iter().map(one).collect::<Option<_>>().map(Answer::Picked)
             }
+            Value::Object(o) => Some(Answer::Said(o.get("said")?.as_str()?.into())),
             _ => None,
         }
     }
@@ -246,6 +303,7 @@ impl Ask {
     pub fn to_json(&self) -> Value {
         match self {
             Ask::Permit { about, text, always } => json!([about, text, always]),
+            Ask::Next(message) => json!(message),
             Ask::Questions(all) => {
                 let one = |q: &Question| json!([q.text, q.options, q.multi]);
                 json!({"q": all.iter().map(one).collect::<Vec<_>>()})
@@ -254,6 +312,9 @@ impl Ask {
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
+        if let Some(message) = v.as_str() {
+            return Some(Ask::Next(message.into()));
+        }
         if let Some(permit) = v.as_array() {
             return Some(Ask::Permit {
                 about: permit.first()?.as_str()?.into(),
@@ -303,14 +364,18 @@ mod tests {
         let event = question("PermissionRequest", "AskUserQuestion");
         let ask = read(&event, Agent::Claude).unwrap();
         assert_eq!(Ask::from_json(&ask.to_json()), Some(ask));
-        let out = output(&event, Answer::Picked(vec![vec![1], vec![0, 2]]));
+        let out = output(
+            &event,
+            Answer::Picked(vec![(vec![1], "".into()), (vec![0, 2], "my own".into())]),
+        );
         let input = &out["decision"]["updatedInput"];
         assert_eq!(input["questions"], event["tool_input"]["questions"]);
         assert_eq!(
             input["answers"],
-            json!({"Which colour?": "Blue", "Which parts?": "Top, Back"})
+            json!({"Which colour?": "Blue", "Which parts?": "Top, Back, my own"})
         );
         for wrong in [vec![vec![1]], vec![vec![7], vec![0]]] {
+            let wrong = wrong.into_iter().map(|p| (p, String::new())).collect();
             assert_eq!(decision(&event, &Answer::Picked(wrong)), None);
         }
     }
@@ -319,7 +384,10 @@ mod tests {
     fn codex_is_told_the_answers() {
         let event = question("PreToolUse", "request_user_input");
         assert!(read(&event, Agent::Codex).is_some());
-        let out = output(&event, Answer::Picked(vec![vec![0], vec![1]]));
+        let out = output(
+            &event,
+            Answer::Picked(vec![(vec![0], "".into()), (vec![1], "".into())]),
+        );
         assert_eq!(out["permissionDecision"], "deny");
         let reason = out["permissionDecisionReason"].as_str().unwrap();
         assert!(
@@ -356,6 +424,32 @@ mod tests {
         let Some(Ask::Permit { always: None, .. }) = read(&event, Agent::Codex) else {
             panic!("Codex refuses rules from a hook");
         };
+    }
+
+    #[test]
+    fn words_can_take_the_place_of_a_button() {
+        let said = || Answer::Said("Use \"yarn\"\nplease".into());
+        let event = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash",
+            "tool_input": {"command": "npm test"}});
+        let out = output(&event, said());
+        assert_eq!(out["decision"]["behavior"], "deny", "words never allow anything");
+        assert!(
+            out["decision"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("Use \"yarn\"\nplease")
+        );
+
+        let event = json!({"hook_event_name": "Stop",
+            "last_assistant_message": "## Done\n\n- **Both** `a.rs`\n```sh\nls #x\n```\nShall I push?"});
+        let ask = read(&event, Agent::Claude).unwrap();
+        assert_eq!(ask, Ask::Next("Done\n\n• Both a.rs\nls #x\nShall I push?".into()));
+        assert_eq!(Ask::from_json(&ask.to_json()), Some(ask));
+        assert_eq!(read(&event, Agent::Codex), None);
+        let v: Value = serde_json::from_str(&decision(&event, &said()).unwrap()).unwrap();
+        assert_eq!(v["decision"], "block");
+        assert!(v["reason"].as_str().unwrap().ends_with("please"));
+        assert_eq!(decision(&event, &Answer::Allow), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use crate::island::find_island;
 use crate::settings::write_file;
-use island_core::ask::{Answer, decision};
+use island_core::ask::{Answer, Ask, decision};
 use island_core::claude::{
     Agent, CODEX_ARG, Kind, connect, connected_program, disconnect, hooks_beside, is_connected, is_outdated,
     parse_hook, profile_name,
@@ -70,9 +70,16 @@ pub fn run_hook(agent: Option<&str>) {
             .map_or(0, |w| w.0 as usize as u64);
     }
     let session = HWND(event.window as usize as *mut _);
+    // The session looks busy for as long as Claude waits for the next message, so that
+    // is only for one that somebody sits in front of, and whose window is known.
+    let next = matches!(event.ask, Some(Ask::Next(_)));
+    if next && (event.window == 0 || !is_attended()) {
+        event.ask = None;
+    }
     // Codex hides its own question until the hook is done, so it must be done at
-    // once when somebody is there to see it.
-    let looking = || agent == Agent::Codex && event.window != 0 && front() == session;
+    // once when somebody is there to see it. The same goes for the next message.
+    let steps_aside = next || agent == Agent::Codex;
+    let looking = || steps_aside && session != HWND::default() && front() == session;
     if event.ask.is_some() && !looking() {
         event.reply = reply_window().map_or(0, |w| w.0 as usize as u64);
     }
@@ -94,6 +101,12 @@ pub fn run_hook(agent: Option<&str>) {
             End::Over | End::Released => {}
         }
     }
+}
+
+/// Whether the session has a window to write in. Scripts start Claude without one, and
+/// must not wait for anybody.
+fn is_attended() -> bool {
+    std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|e| !e.starts_with("sdk"))
 }
 
 fn front() -> HWND {

@@ -216,12 +216,14 @@ pub enum Choice {
     Text,
     /// Whether the past notifications outlive a restart.
     Notices,
+    /// Whether Claude waits a little for a message when it has finished.
+    Replies,
 }
 
 /// The answer to `Choice::Place` that leaves it to dragging.
 const MANUAL: usize = 3;
 
-pub const CHOICES: [Choice; 10] = [
+pub const CHOICES: [Choice; 11] = [
     Choice::Shape,
     Choice::Place,
     Choice::Music,
@@ -232,6 +234,7 @@ pub const CHOICES: [Choice; 10] = [
     Choice::Finish,
     Choice::Text,
     Choice::Notices,
+    Choice::Replies,
 ];
 
 /// So many of them are saved before the spot, and the later ones after it. That way
@@ -251,6 +254,7 @@ impl Choice {
             Choice::Finish => "Finish",
             Choice::Text => "Show the full text",
             Choice::Notices => "Keep history after a restart",
+            Choice::Replies => "Reply when Claude is done",
         }
     }
 
@@ -261,7 +265,7 @@ impl Choice {
             Choice::Music => &["Show", "Hide"],
             Choice::Alerts => &["Card", "Icon"],
             Choice::Opens => &["Music", "Last used"],
-            Choice::Clips | Choice::Text | Choice::Notices => &["Yes", "No"],
+            Choice::Clips | Choice::Text | Choice::Notices | Choice::Replies => &["Yes", "No"],
             Choice::Size => &["Small", "Normal", "Large"],
             Choice::Finish => &["Deep", "Rich", "Glass"],
         }
@@ -286,7 +290,7 @@ impl Default for Look {
             style: Style::default(),
             // A blue.
             hue: 28,
-            answers: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
+            answers: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0],
             spot: (0.5, 0.0),
         }
     }

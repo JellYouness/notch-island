@@ -42,6 +42,13 @@ as Windows' own "Animation effects" setting allows.
   is missing, choose "Add a profile..." and pick its settings file. When a session on this PC wants to run
   something, a card shows what it is, with Deny, Allow and, where Claude offers it, Always allow. Questions with
   options can be answered there too. Closing a card leaves the decision to the session's own window.
+  - **In your own words:** each card has a text field (click it or press Alt+R). In a question it is your own answer. In a
+    request it means "no, do this instead". Enter sends, Shift+Enter starts a new line, Esc leaves the field.
+  - **When Claude has finished** in a window you are not looking at, the card shows its last message, and what you write
+    becomes your next one. For that Claude waits up to two minutes, and its session looks busy meanwhile ("running stop
+    hook"). It lets go when you close the card or go to its window. After eight replies in a row the next message has to be
+    typed in the session itself. Not offered for sessions started by a script, for those whose window is not found, or for
+    Codex. To never wait, turn off "Reply when Claude is done" under Settings, Claude.
   - Claude Code shows its own prompt at the same time, and whichever you answer first counts.
   - Codex waits for the island before it shows its prompt. While you are looking at Codex, it asks there as usual.
     It also asks once whether you trust the new hooks. Its questions exist only in plan mode, and it lists an
@@ -62,7 +69,7 @@ as Windows' own "Animation effects" setting allows.
     copy never leaves memory.
   - *Place:* left, middle, right or dragged anywhere; on which screens, one or several.
   - *Features:* every part of the island, each with a switch. One that is off does no work.
-  - *Claude:* the connections, and whether requests open a card or only show an icon.
+  - *Claude:* the connections, and whether requests open a card or only show an icon, and replying when Claude is done.
   - *App:* version and updates, starting with Windows, and whether the island opens on the music each time or on
     what you used last.
   - Everything about one page is on that page: whether music shows while the island is closed, the calendars, the

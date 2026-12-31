@@ -787,7 +787,7 @@ impl Island {
 
     /// A letter or another key that Windows turned into one.
     fn typed(&mut self, unit: u16) -> Option<Later> {
-        if !self.state.notes.writing {
+        if !self.state.writing() {
             return None;
         }
         let mut effect = None;
@@ -796,11 +796,11 @@ impl Island {
             // Ctrl and backspace.
             0x7f => self.state.edit(Edit::BackWord),
             // SAFETY: plain call.
-            13 if self.state.notes.plain && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
+            13 if self.state.takes_lines() && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
                 self.state.write("\n");
             }
-            13 => effect = self.state.keep_note(),
-            27 => self.state.notes.cancel(),
+            13 => effect = self.state.enter(now()),
+            27 => self.state.escape(),
             // Ctrl and V.
             0x16 => {
                 if let Ok(Some(text)) = clipboard::read(self.pane.hwnd, true) {
@@ -815,13 +815,17 @@ impl Island {
                 self.state.write(&text);
             }
         }
+        self.keep_answered(&effect);
         self.update();
-        effect.and_then(|_| self.save())
+        match effect? {
+            Effect::Save => self.save(),
+            effect => Some(Later::Do(effect)),
+        }
     }
 
     /// The person clicked somewhere else. What they wrote is kept.
     fn stop_writing(&mut self) -> Option<Later> {
-        if !self.state.notes.writing {
+        if !self.state.writing() {
             return None;
         }
         let effect = self.state.stop_writing();
@@ -1593,7 +1597,7 @@ impl Island {
                 let inside = self.pointer_inside();
                 if inside && self.pane.hover_pending {
                     self.set_hovered(true);
-                } else if !inside && !self.state.notes.writing {
+                } else if !inside && !self.state.writing() {
                     self.state.leave();
                     self.set_hovered(false);
                     if self.moved_on() {
@@ -2136,7 +2140,7 @@ fn move_keyboard(hwnd: HWND) {
         /// Who had the keyboard, for as long as we have it.
         static BEFORE: Cell<Option<isize>> = const { Cell::new(None) };
     }
-    let writing = at(hwnd, |i| i.state.notes.writing) == Some(true);
+    let writing = at(hwnd, |i| i.state.writing()) == Some(true);
     if writing == BEFORE.get().is_some() {
         return;
     }
@@ -2163,7 +2167,12 @@ fn point(l: LPARAM) -> POINT {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let mut handled = LRESULT(0);
     let later = match msg {
-        WM_TIMER => at(hwnd, |i| i.timer_fired(wp.0)).flatten(),
+        WM_TIMER => {
+            let later = at(hwnd, |i| i.timer_fired(wp.0)).flatten();
+            // The card with the field may have gone.
+            move_keyboard(hwnd);
+            later
+        }
         WM_MOUSEMOVE => at(hwnd, |i| i.mouse_move(point(lp), wp.0 & 1 != 0)).flatten(),
         WM_LBUTTONDOWN => {
             at(hwnd, |i| {
@@ -2312,8 +2321,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     // SAFETY: plain call.
                     let front = unsafe { GetForegroundWindow() }.0 as usize as u64;
                     let in_view = event.window != 0 && event.window == front;
+                    let hook = event.reply;
                     i.state.claude(event, now(), in_view);
                     i.update();
+                    if hook != 0 && !i.hooks.contains(&hook) {
+                        // Nobody is going to answer it.
+                        // SAFETY: a stale handle makes this call fail, nothing more.
+                        unsafe {
+                            let _ = PostMessageW(Some(window(hook)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
                     true
                 });
                 handled = LRESULT((shown == Some(true)) as isize);

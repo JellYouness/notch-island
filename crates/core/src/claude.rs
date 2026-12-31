@@ -296,7 +296,8 @@ const CLAUDE_EVENTS: &[Listen] = &[
     behind("PostToolUse"),
     behind("PostToolUseFailure"),
     listen("UserPromptSubmit", None),
-    listen("Stop", None),
+    // The island may send the next message.
+    answer("Stop", None),
     listen("SessionEnd", None),
 ];
 
