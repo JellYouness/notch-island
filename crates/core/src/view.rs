@@ -2,7 +2,6 @@
 //! screen's scale when drawn.
 
 use crate::ask::{Ask, Question};
-use crate::calendar::{CALENDARS, Calendar};
 use crate::canvas::{Canvas, Ground, Image, Mask, Panel, Rect, SHADOW};
 use crate::claude::{Agent, Event};
 use crate::feature::{FEATURES, Feature, Features};
@@ -11,8 +10,8 @@ use crate::motion::smooth;
 use crate::notes::Notes;
 use crate::platform::{POPUPS, STARTUP};
 use crate::state::{
-    Action, Alert, Body, Card, KEYS, Level, List, Media, Page, Run, SCREEN_COUNT, SHELF_COLUMNS, Sensor,
-    Shape, Source, State, Tab, Tone, Updates, clock, countdown,
+    Action, Alert, Body, Card, KEYS, Level, List, Media, Page, SCREEN_COUNT, SHELF_COLUMNS, Sensor, Shape,
+    Source, State, Tab, Tone, Updates, clock,
 };
 
 const OPEN_W: f32 = 360.0;
@@ -30,8 +29,6 @@ const GAP: f32 = 8.0;
 const TABS_H: f32 = 44.0;
 const PLAYER_H: f32 = 142.0;
 const SILENCE_H: f32 = 72.0;
-const MEETING_H: f32 = 56.0;
-const FOCUS_H: f32 = 76.0;
 const EMPTY_H: f32 = 104.0;
 const ROW_H: f32 = 34.0;
 /// A shelf tile. A row of them fills the width.
@@ -92,20 +89,11 @@ const BLUE: u32 = 0xff40_a0ff;
 const RED: u32 = 0xffff_453a;
 
 const TAB_W: f32 = 36.0;
-/// The agenda: its rows, the filter above them, and where a row's colour stands.
-const EVENT_H: f32 = 42.0;
-const FILTER_H: f32 = 34.0;
-const FILTERS: usize = 3;
-const EVENT_X: f32 = 86.0;
-/// Of the calendars, in the order they are given out.
-const CALENDAR_COLORS: [u32; CALENDARS] = [BLUE, ORANGE, GREEN, 0xffbf_5af2, 0xffff_6482, 0xff64_d2ff];
-
 fn feature_color(feature: Feature) -> u32 {
     match feature {
         Feature::Music => 0xffff_375f,
         Feature::Shelf | Feature::Levels => BLUE,
-        Feature::Clipboard | Feature::Focus => ORANGE,
-        Feature::Meetings => 0xffff_6482,
+        Feature::Clipboard => ORANGE,
         Feature::Notes => 0xffff_cc00,
         Feature::Devices => GREEN,
         Feature::Assistants => CLAUDE,
@@ -127,7 +115,6 @@ fn alert_color(alert: &Alert) -> u32 {
     match (&alert.source, alert.tone) {
         (Source::Claude(e), Tone::Ask) if e.agent == Agent::Codex => CODEX,
         (Source::Claude(_), Tone::Ask) => CLAUDE,
-        (Source::Focus, _) => ORANGE,
         (Source::Privacy(sensor), _) => sensor_color(*sensor),
         (_, Tone::Ask) => ORANGE,
         (_, Tone::Good) => GREEN,
@@ -378,20 +365,8 @@ fn buttons(card: Card) -> Vec<(Rect, Action)> {
 fn body_height(body: Body) -> f32 {
     TABS_H
         + match body.page {
-            Page::Home => {
-                let player = if body.track { PLAYER_H } else { SILENCE_H };
-                player + if body.meeting { MEETING_H } else { 0.0 }
-            }
-            Page::Focus => FOCUS_H,
-            Page::Calendar if body.calendars == 0 => EMPTY_H + BUTTON_H + 6.0,
-            Page::Calendar => {
-                let list = if body.items == 0 {
-                    EMPTY_H
-                } else {
-                    body.items as f32 * EVENT_H + LIST_PAD
-                };
-                filter_height(body.calendars) + list
-            }
+            Page::Home if body.track => PLAYER_H,
+            Page::Home => SILENCE_H,
             Page::Settings => BAR_H + settings_rows(body).1 + 13.0,
             Page::Notes => {
                 let list = if body.items == 0 {
@@ -407,39 +382,12 @@ fn body_height(body: Body) -> f32 {
         }
 }
 
-/// The room for the filter, which one calendar alone does not need.
-fn filter_height(calendars: usize) -> f32 {
-    match calendars {
-        0 | 1 => 0.0,
-        n => n.div_ceil(FILTERS) as f32 * FILTER_H + 4.0,
-    }
-}
-
-/// The button of one calendar in the filter.
-fn filter(i: usize, of: usize) -> Rect {
-    let w = (OPEN_W - GROUP_X * 2.0 + 6.0) / of.min(FILTERS) as f32;
-    let (row, column) = (i / FILTERS, i % FILTERS);
-    Rect::new(
-        GROUP_X + w * column as f32,
-        FILTER_H * row as f32,
-        w - 6.0,
-        FILTER_H - 6.0,
-    )
-}
-
-/// The button to add the first calendar.
-fn add_button() -> Rect {
-    Rect::new(OPEN_W / 2.0 - 75.0, EMPTY_H - 8.0, 150.0, BUTTON_H)
-}
-
 pub fn size(shape: Shape) -> (f32, f32) {
     match shape {
         Shape::Rest => (60.0, 4.0),
         Shape::Grip => (56.0, 10.0),
         Shape::MusicChip => (56.0, CHIP_H),
-        Shape::FocusChip => (72.0, CHIP_H),
         Shape::AlertChip => (34.0, CHIP_H),
-        Shape::MeetingChip => (92.0, CHIP_H),
         Shape::Notice => (100.0, CHIP_H),
         Shape::Level => (164.0, 26.0),
         Shape::Privacy { both } => (if both { 50.0 } else { 34.0 }, CHIP_H),
@@ -466,8 +414,6 @@ pub fn fit(shape: Shape, notch: Notch) -> (f32, f32) {
         Shape::MusicChip => 36.0,
         Shape::AlertChip | Shape::Privacy { both: false } => 34.0,
         Shape::Privacy { both: true } => 50.0,
-        Shape::MeetingChip => 70.0,
-        Shape::FocusChip => 58.0,
         Shape::Notice => 82.0,
     };
     (notch.0 + side * 2.0, notch.1)
@@ -546,37 +492,6 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     out.push((Rect::new(x - 28.0, top + 88.0, 56.0, 46.0), action));
                 }
             }
-            if body.meeting {
-                top += body_height(body) - TABS_H - MEETING_H;
-                out.push((Rect::new(OPEN_W - 78.0, top + 11.0, 60.0, 30.0), Action::Join));
-            }
-        }
-        Page::Calendar if body.calendars == 0 => {
-            let r = add_button();
-            let open = Action::List(Some(List::Calendars));
-            out.push((Rect { y: r.y + top, ..r }, open));
-        }
-        Page::Calendar => {
-            if body.calendars > 1 {
-                for i in 0..body.calendars {
-                    let r = filter(i, body.calendars);
-                    out.push((Rect { y: r.y + top, ..r }, Action::ShowCalendar(i)));
-                }
-            }
-            top += filter_height(body.calendars);
-            for i in 0..body.items {
-                let row = Rect::new(10.0, top + EVENT_H * i as f32, OPEN_W - 20.0, EVENT_H);
-                out.push((row, Action::Event(i)));
-            }
-        }
-        Page::Focus => {
-            out.push((
-                Rect::new(OPEN_W - PAD - START_W, top + 13.0, START_W, 40.0),
-                Action::FocusToggle,
-            ));
-            for (action, x) in focus_circles(body.adjust) {
-                out.push((Rect::new(x - 21.0, top + 12.0, 42.0, 42.0), *action));
-            }
         }
         Page::Settings => {
             for (i, (tab, _)) in TABS.into_iter().enumerate() {
@@ -620,15 +535,6 @@ pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
                     Row::Feature(feature) => add(line(ROW_H), Action::Feature(feature)),
                     Row::List(list) => add(line(AGENT_H), Action::List(Some(list))),
                     Row::BackFrom(_) => add(line(BACK_H), Action::List(None)),
-                    Row::Calendar(i) => {
-                        let x = OPEN_W - EDGE - 70.0;
-                        add(
-                            Rect::new(x, 3.0, 28.0, PROFILE_H - 6.0),
-                            Action::ForgetCalendar(i),
-                        );
-                        add(line(PROFILE_H), Action::ShowCalendar(i));
-                    }
-                    Row::AddCalendar => add(line(PROFILE_H), Action::AddCalendar),
                     Row::App(i) => add(line(PROFILE_H), Action::App(i)),
                     Row::Note(_) | Row::ListNote(_) | Row::Gap => {}
                 }
@@ -677,17 +583,6 @@ fn note_tab(plain: bool) -> Rect {
     Rect::new(GROUP_X + if plain { w } else { 0.0 }, 0.0, w, 30.0)
 }
 
-const START_W: f32 = 100.0;
-
-/// The round buttons beside the time, with their middles.
-fn focus_circles(adjust: bool) -> &'static [(Action, f32)] {
-    if adjust {
-        &[(Action::FocusShorter, 169.0), (Action::FocusLonger, 211.0)]
-    } else {
-        &[(Action::FocusReset, 211.0)]
-    }
-}
-
 /// The middle of a style's swatch.
 fn swatch(i: usize) -> (f32, f32) {
     let step = (OPEN_W - EDGE * 2.0 - 24.0) / (STYLES.len() - 1) as f32;
@@ -727,8 +622,6 @@ enum Row {
     List(List),
     BackFrom(List),
     App(usize),
-    Calendar(usize),
-    AddCalendar,
     ListNote(List),
     /// Between two groups.
     Gap,
@@ -743,7 +636,7 @@ impl Row {
             Row::Agent(_) | Row::Startup | Row::List(_) => AGENT_H,
             Row::Feature(_) => ROW_H,
             Row::Back(_) | Row::BackFrom(_) => BACK_H,
-            Row::Profile(_) | Row::Find | Row::App(_) | Row::Calendar(_) | Row::AddCalendar => PROFILE_H,
+            Row::Profile(_) | Row::Find | Row::App(_) => PROFILE_H,
             Row::Errand(_) => ERRAND_H,
             Row::Note(_) | Row::ListNote(_) => NOTE_H,
             Row::Gap => GAP,
@@ -762,7 +655,7 @@ impl Row {
     fn indent(self) -> f32 {
         match self {
             Row::Agent(_) | Row::Errand(_) | Row::Startup | Row::List(_) | Row::Feature(_) => LABEL_X,
-            Row::Profile(_) | Row::Find | Row::App(_) | Row::Calendar(_) | Row::AddCalendar => PROFILE_X,
+            Row::Profile(_) | Row::Find | Row::App(_) => PROFILE_X,
             _ => EDGE,
         }
     }
@@ -799,10 +692,6 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             let mut rows = vec![Row::BackFrom(list)];
             match list {
                 List::Apps => rows.extend((0..body.items).map(Row::App)),
-                List::Calendars => {
-                    rows.extend((0..body.calendars).map(Row::Calendar));
-                    rows.push(Row::AddCalendar);
-                }
             }
             rows.push(Row::ListNote(list));
             rows
@@ -811,7 +700,6 @@ fn settings_rows(body: Body) -> (Vec<(Row, f32)>, f32) {
             let mut rows = vec![Row::Errand(Action::CheckUpdate), Row::Startup];
             for (feature, row) in [
                 (Feature::Notifications, Row::List(List::Apps)),
-                (Feature::Meetings, Row::List(List::Calendars)),
                 (Feature::Clipboard, Row::Errand(Action::ForgetClips)),
             ] {
                 if body.features.on(feature) && FEATURES.contains(&feature) {
@@ -1188,8 +1076,6 @@ fn content<R: Rasterize>(
         Shape::Grip => p.fill(18.0, 4.0, 20.0, 2.0, 1.0, GREY),
         Shape::MusicChip => p.music_chip(),
         Shape::AlertChip => p.alert_chip(),
-        Shape::MeetingChip => p.meeting_chip(),
-        Shape::FocusChip => p.focus_chip(),
         Shape::Notice => p.notice(),
         Shape::Level => p.level(),
         Shape::Privacy { .. } => p.privacy(),
@@ -1204,11 +1090,9 @@ fn content<R: Rasterize>(
                 p.y += TABS_H;
                 match body.page {
                     Page::Home => p.home(body),
-                    Page::Calendar => p.agenda(body),
                     Page::Shelf => p.shelf(body.items),
                     Page::Clipboard => p.clipboard(body.items),
                     Page::Notes => p.notes(body),
-                    Page::Focus => p.focus(body.adjust),
                     Page::Settings => p.settings(body),
                 }
             }
@@ -1386,50 +1270,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         }
     }
 
-    fn timer(&mut self, x: f32, y: f32, u: f32, color: u32) {
-        self.outline(
-            x - 6.5 * u,
-            y - 6.5 * u,
-            13.0 * u,
-            13.0 * u,
-            6.5 * u,
-            1.5 * u,
-            color,
-        );
-        self.line((x, y - 3.4 * u), (x, y), 1.5 * u, color);
-        self.line((x, y), (x + 2.4 * u, y + 1.4 * u), 1.5 * u, color);
-    }
-
-    fn calendar(&mut self, x: f32, y: f32, u: f32, color: u32) {
-        self.outline(
-            x - 6.5 * u,
-            y - 5.8 * u,
-            13.0 * u,
-            12.6 * u,
-            3.0 * u,
-            1.5 * u,
-            color,
-        );
-        self.line(
-            (x - 5.6 * u, y - 2.0 * u),
-            (x + 5.6 * u, y - 2.0 * u),
-            1.4 * u,
-            color,
-        );
-        self.line(
-            (x - 3.0 * u, y - 7.0 * u),
-            (x - 3.0 * u, y - 5.0 * u),
-            1.6 * u,
-            color,
-        );
-        self.line(
-            (x + 3.0 * u, y - 7.0 * u),
-            (x + 3.0 * u, y - 5.0 * u),
-            1.6 * u,
-            color,
-        );
-    }
-
     fn tray(&mut self, x: f32, y: f32, u: f32, color: u32) {
         let w = 1.5 * u;
         let path = [(-6.2, 0.6), (-6.2, 5.4), (6.2, 5.4), (6.2, 0.6)];
@@ -1496,8 +1336,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             }
             Source::Privacy(sensor) => self.sensor(*sensor, x, y, u, color),
             Source::App(_) => self.bell(x, y, u, color),
-            Source::Meeting(_) | Source::Calendar => self.calendar(x, y, u, color),
-            Source::Focus => self.timer(x, y, u, color),
             Source::Device(_) => self.bluetooth(x, y, u, color),
             Source::Update => self.tray(x, y, u, color),
             Source::Power => {
@@ -1690,51 +1528,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 color,
             );
         }
-    }
-
-    fn meeting_chip(&mut self) {
-        let Some(m) = self.state.meeting(self.frame.now) else {
-            return;
-        };
-        let when = self.state.when(m, self.frame.now);
-        self.calendar(15.0, 11.0, 0.72, BLUE);
-        self.aligned(
-            &when,
-            82.0 + self.apart,
-            11.0,
-            11.5,
-            Weight::Bold,
-            BLUE,
-            56.0,
-            1.0,
-        );
-    }
-
-    fn focus_color(&self) -> u32 {
-        if self.state.focus.on_break { GREEN } else { ORANGE }
-    }
-
-    fn focus_chip(&mut self) {
-        let focus = &self.state.focus;
-        let left = focus.left(self.frame.now);
-        let (share, color) = (left as f32 / focus.length() as f32, self.focus_color());
-        self.ring(14.0, 11.0, 5.2, 2.0, share, color);
-        self.aligned(
-            &countdown(left),
-            63.0 + self.apart,
-            11.0,
-            11.5,
-            Weight::Bold,
-            color,
-            42.0,
-            1.0,
-        );
-    }
-
-    fn ring(&mut self, x: f32, y: f32, radius: f32, width: f32, share: f32, color: u32) {
-        let (c, s) = (self.at((x, y)), self.frame.scale);
-        self.canvas.arc(c, radius * s, width * s, 1.0, color, 0.28);
-        self.canvas.arc(c, radius * s, width * s, share, color, 1.0);
     }
 
     fn notice(&mut self) {
@@ -1942,11 +1735,9 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                         self.fill(x - 6.6 + 3.8 * n as f32, 23.0 - h / 2.0, 1.9, h, 0.95, color);
                     }
                 }
-                Page::Calendar => self.calendar(x, 23.0, 0.95, color),
                 Page::Shelf => self.tray(x, 23.0, 0.95, color),
                 Page::Clipboard => self.clipboard_icon(x, 23.0, 0.95, color),
                 Page::Notes => self.note_icon(x, 23.0, 0.95, color),
-                Page::Focus => self.timer(x, 23.0, 0.95, color),
                 Page::Settings => self.sliders(x, 23.0, 0.95, color),
             }
         }
@@ -1986,117 +1777,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 250.0,
             );
             self.y += SILENCE_H;
-        }
-        let Some(m) = self.state.meeting(self.frame.now).filter(|_| body.meeting) else {
-            return;
-        };
-        let when = self.state.when(m, self.frame.now);
-        self.fill(PAD, 0.0, OPEN_W - PAD * 2.0, 0.8, 0.0, RAISED);
-        self.fill(PAD, 11.0, 3.5, 30.0, 1.75, self.calendar_color(m.calendar));
-        let room = if m.link.is_some() { 230.0 } else { 300.0 };
-        self.text(&m.title, 31.0, 17.0, 13.0, Weight::Bold, WHITE, room);
-        self.text(&when, 31.0, 35.0, 12.0, Weight::Regular, GREY, room);
-        if m.link.is_some() {
-            let k = self.press(Action::Join);
-            let (w, h) = (60.0 * k, 30.0 * k);
-            let (x, y) = (OPEN_W - 48.0, 26.0);
-            self.fill(
-                x - w / 2.0,
-                y - h / 2.0,
-                w,
-                h,
-                h / 2.0,
-                self.lit(GREEN, Action::Join),
-            );
-            self.aligned("Join", x, y, 13.0, Weight::Bold, BLACK, 50.0, 0.5);
-        }
-    }
-
-    fn calendar_color(&self, id: u64) -> u32 {
-        CALENDAR_COLORS[self.state.calendar(id).map_or(0, |c| c.color)]
-    }
-
-    fn agenda(&mut self, body: Body) {
-        let state = self.state;
-        if body.calendars == 0 {
-            let hint = "Google, Outlook, iCloud and others, all in one list";
-            self.empty(Page::Calendar, "No calendar yet", hint, GREY);
-            let add = Action::List(Some(List::Calendars));
-            return self.button(add_button(), add, "Add a calendar", false);
-        }
-        if body.calendars > 1 {
-            for (i, calendar) in state.calendars.iter().enumerate() {
-                let (r, action) = (filter(i, body.calendars), Action::ShowCalendar(i));
-                let middle = r.y + r.h / 2.0;
-                self.fill(r.x, r.y, r.w, r.h, r.h / 2.0, TILE);
-                self.tint(r.x, r.y, r.w, r.h, r.h / 2.0, WHITE, 0.09 * self.glow(action));
-                self.dot(r.x + 14.0, middle, calendar, action);
-                let color = if calendar.hidden { GREY } else { WHITE };
-                let room = r.w - 34.0;
-                self.text(
-                    &calendar.name,
-                    r.x + 25.0,
-                    middle,
-                    12.0,
-                    Weight::Regular,
-                    color,
-                    room,
-                );
-            }
-            self.y += filter_height(body.calendars);
-        }
-        if body.items == 0 {
-            let (title, hint) = if state.calendars.iter().all(|c| c.hidden) {
-                ("Every calendar is hidden", "Click one above to show it")
-            } else if state.incomplete() {
-                ("Nothing to show yet", "Not every calendar has been read")
-            } else {
-                ("Nothing planned", "The next seven days are free")
-            };
-            return self.empty(Page::Calendar, title, hint, GREY);
-        }
-        let now = self.frame.now;
-        for i in 0..body.items {
-            let Some(m) = state.event(i) else { break };
-            let (y, action) = (EVENT_H * i as f32, Action::Event(i));
-            let running = m.start <= now && !m.all_day;
-            if m.link.is_some() {
-                let glow = self.glow(action);
-                self.tint(10.0, y + 1.0, OPEN_W - 20.0, EVENT_H - 2.0, 10.0, RAISED, glow);
-            }
-            if let Some(day) = state.day(i, now) {
-                self.text(&day, PAD, y + 13.5, 11.5, Weight::Bold, GREY, EVENT_X - PAD - 4.0);
-            }
-            let color = self.calendar_color(m.calendar);
-            self.fill(EVENT_X, y + 6.0, 3.5, EVENT_H - 12.0, 1.75, color);
-            let join = if m.link.is_some() { 60.0 } else { 0.0 };
-            let (x, room) = (EVENT_X + 12.0, OPEN_W - EVENT_X - 28.0 - join);
-            self.text(&m.title, x, y + 13.5, 13.0, Weight::Regular, WHITE, room);
-            let hours = state.hours(m, now);
-            let color = if running { GREEN } else { GREY };
-            self.text(&hours, x, y + 29.0, 11.5, Weight::Regular, color, room);
-            if m.link.is_some() {
-                let k = self.press(action);
-                let (w, h) = (48.0 * k, 24.0 * k);
-                let (x, y) = (OPEN_W - 42.0, y + EVENT_H / 2.0);
-                // Green once it is time.
-                let soon = m.start <= now + 15 * 60_000;
-                let (ground, ink) = if soon { (GREEN, BLACK) } else { (DIM, WHITE) };
-                self.fill(x - w / 2.0, y - h / 2.0, w, h, h / 2.0, ground);
-                self.aligned("Join", x, y, 12.0, Weight::Bold, ink, 44.0, 0.5);
-            }
-        }
-        self.scrollbar(body.items, state.agenda.len(), body.items as f32 * EVENT_H);
-    }
-
-    /// A calendar's colour, only as a ring while it is hidden.
-    fn dot(&mut self, x: f32, y: f32, calendar: &Calendar, action: Action) {
-        let (r, color) = (5.0 * self.press(action), CALENDAR_COLORS[calendar.color]);
-        if calendar.hidden {
-            let r = r - 0.7;
-            self.outline(x - r, y - r, r * 2.0, r * 2.0, r, 1.4, color);
-        } else {
-            self.circle(x, y, r, color, 1.0);
         }
     }
 
@@ -2173,7 +1853,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.circle(OPEN_W / 2.0, 24.0, 19.0, TILE, 1.0);
         match page {
             Page::Shelf => self.tray(OPEN_W / 2.0, 24.0, 1.15, color),
-            Page::Calendar => self.calendar(OPEN_W / 2.0, 24.0, 1.15, color),
             _ => self.clipboard_icon(OPEN_W / 2.0, 24.0, 1.15, color),
         }
         self.aligned(title, OPEN_W / 2.0, 57.0, 14.0, Weight::Bold, WHITE, 320.0, 0.5);
@@ -2417,47 +2096,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.scrollbar(body.items, notes.listed().count(), body.items as f32 * ROW_H);
     }
 
-    /// The time on the left, a wide button on the right, the small ones between.
-    fn focus(&mut self, adjust: bool) {
-        let focus = &self.state.focus;
-        let color = self.focus_color();
-        let (run, on_break) = (focus.run, focus.on_break);
-        let (time, y) = (countdown(focus.left(self.frame.now)), 33.0);
-        self.text(&time, PAD, y, 34.0, Weight::Regular, color, 130.0);
-
-        let k = self.press(Action::FocusToggle);
-        let (w, h) = (START_W * k, 38.0 * k);
-        let x = OPEN_W - PAD - START_W / 2.0;
-        let share = 0.24 + 0.12 * self.glow(Action::FocusToggle);
-        self.tint(x - w / 2.0, y - h / 2.0, w, h, h / 2.0, color, share);
-        let label = match run {
-            Run::Running { .. } => "Pause",
-            Run::Paused { .. } => "Resume",
-            Run::Stopped if on_break => "Break",
-            Run::Stopped => "Start",
-        };
-        self.aligned(label, x, y, 14.0, Weight::Bold, color, START_W - 16.0, 0.5);
-
-        for (action, x) in focus_circles(adjust) {
-            let (x, k) = (*x, self.press(*action));
-            self.circle(x, y, 17.0 * k, RAISED, 1.0);
-            self.circle(x, y, 17.0 * k, WHITE, 0.1 * self.glow(*action));
-            match action {
-                Action::FocusReset => self.cross(x, y, 4.6 * k, 2.0, WHITE),
-                _ => {
-                    self.line((x - 5.4 * k, y), (x + 5.4 * k, y), 2.0, WHITE);
-                    if *action == Action::FocusLonger {
-                        self.line((x, y - 5.4 * k), (x, y + 5.4 * k), 2.0, WHITE);
-                    }
-                }
-            }
-        }
-        if !adjust {
-            let label = if on_break { "Break" } else { "Focus" };
-            self.aligned(label, 163.0, y, 13.0, Weight::Bold, color, 50.0, 0.5);
-        }
-    }
-
     /// One screen in its own proportions, on a stand.
     fn screen(&mut self, i: usize, of: usize) {
         let Some(&shape) = self.state.screens.get(i) else {
@@ -2516,11 +2154,8 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 Row::Agent(agent) => self.assistant(agent),
                 Row::Back(agent) => self.back(agent.product(), Action::Assistant(None)),
                 Row::BackFrom(List::Apps) => self.back("Notifications", Action::List(None)),
-                Row::BackFrom(List::Calendars) => self.back("Calendars", Action::List(None)),
                 Row::List(list) => self.list(list),
                 Row::App(i) => self.app(i),
-                Row::Calendar(i) => self.calendar_row(i),
-                Row::AddCalendar => self.add("Add the link I copied", Action::AddCalendar),
                 Row::ListNote(List::Apps) => {
                     let empty = self.state.apps.is_empty();
                     self.explain(if empty {
@@ -2529,10 +2164,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                         POPUPS
                     });
                 }
-                Row::ListNote(List::Calendars) => self.explain([
-                    "Copy a calendar's private iCal link, then add it here.",
-                    "The island only reads it and never changes anything.",
-                ]),
                 Row::Profile(i) => self.profile(i),
                 Row::Find => self.add("Add a profile...", Action::FindProfile),
                 Row::Errand(action) => self.errand(action),
@@ -2656,16 +2287,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 };
                 ("Notifications", status)
             }
-            List::Calendars => {
-                let (x, y) = self.badge(middle, feature_color(Feature::Meetings));
-                self.calendar(x, y, 1.0, WHITE);
-                let status = match &self.state.calendars[..] {
-                    [] => "Add one".into(),
-                    [one] => one.name.clone(),
-                    more => format!("{} calendars", more.len()),
-                };
-                ("Calendars", status)
-            }
         };
         self.text(title, LABEL_X, middle, 13.0, Weight::Regular, WHITE, 140.0);
         let edge = OPEN_W - EDGE;
@@ -2690,27 +2311,6 @@ impl<R: Rasterize> Pen<'_, '_, R> {
         self.tick(EDGE + 9.0, y, !app.muted, Action::App(i));
         let color = if app.muted { GREY } else { WHITE };
         self.text(&app.name, PROFILE_X, y, 13.0, Weight::Regular, color, 270.0);
-    }
-
-    fn calendar_row(&mut self, i: usize) {
-        let state = self.state;
-        let Some(calendar) = state.calendars.get(i) else {
-            return;
-        };
-        let (action, remove) = (Action::ShowCalendar(i), Action::ForgetCalendar(i));
-        self.highlight(PROFILE_H, action);
-        let y = PROFILE_H / 2.0;
-        self.dot(EDGE + 9.0, y, calendar, action);
-        let room = OPEN_W - EDGE - 74.0 - PROFILE_X;
-        let (name, shift) = (&calendar.name, if calendar.stale { 7.0 } else { 0.0 });
-        self.text(name, PROFILE_X, y - shift, 13.0, Weight::Regular, WHITE, room);
-        if calendar.stale {
-            let status = "Could not be read just now";
-            self.text(status, PROFILE_X, y + 8.0, 11.0, Weight::Regular, ORANGE, room);
-        }
-        let color = self.lit(GREY, remove);
-        self.cross(OPEN_W - EDGE - 56.0, y, 3.6 * self.press(remove), 1.5, color);
-        self.switch(y, !calendar.hidden, action);
     }
 
     /// A round mark that is filled when something is chosen.
@@ -2877,9 +2477,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             }
             Feature::Shelf => self.tray(x, y, 0.95, color),
             Feature::Clipboard => self.clipboard_icon(x, y, 0.95, color),
-            Feature::Meetings => self.calendar(x, y, 0.95, color),
             Feature::Notes => self.note_icon(x, y, 0.95, color),
-            Feature::Focus => self.timer(x, y, 0.95, color),
             Feature::Devices => self.source_icon(&Source::Power, x, y, 0.95, color),
             Feature::Assistants => self.spark(x, y, 0.95, color),
             Feature::Shortcuts => {
@@ -2985,7 +2583,7 @@ fn file_color(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{EVENT_ROWS, PROFILE_ROWS};
+    use crate::state::PROFILE_ROWS;
 
     struct Blocks;
     impl Rasterize for Blocks {
@@ -3005,9 +2603,7 @@ mod tests {
         let body = Body {
             page,
             items,
-            meeting: home,
             track: home,
-            adjust: page == Page::Focus,
             screens: if page == Page::Settings { 2 } else { 0 },
             tab: Tab::Look,
             assistant: None,
@@ -3015,7 +2611,6 @@ mod tests {
             lines: if page == Page::Notes { 2 } else { 0 },
             plain: false,
             list: None,
-            calendars: 0,
             features: Features::default(),
             keyless: false,
         };
@@ -3129,15 +2724,7 @@ mod tests {
     fn list(list: List, items: usize) -> Shape {
         let mut shape = settings(Tab::App);
         if let Shape::Open { body: Some(body), .. } = &mut shape {
-            (body.list, body.items, body.calendars) = (Some(list), items, items);
-        }
-        shape
-    }
-
-    fn agenda(calendars: usize, items: usize) -> Shape {
-        let mut shape = open(true, Page::Calendar, items);
-        if let Shape::Open { body: Some(body), .. } = &mut shape {
-            body.calendars = calendars;
+            (body.list, body.items) = (Some(list), items);
         }
         shape
     }
@@ -3170,15 +2757,13 @@ mod tests {
             Shape::Grip,
             Shape::MusicChip,
             Shape::AlertChip,
-            Shape::MeetingChip,
-            Shape::FocusChip,
             Shape::Notice,
             open(true, Page::Home, 0),
             open(true, Page::Clipboard, 5),
             open(true, Page::Notes, 6),
             open(true, Page::Notes, 0),
             open(false, Page::Shelf, 1),
-            open(false, Page::Focus, 0),
+            open(false, Page::Clipboard, 0),
             Shape::Level,
             Shape::Privacy { both: true },
             settings(Tab::Features),
@@ -3189,11 +2774,6 @@ mod tests {
             profiles(PROFILE_ROWS),
             list(List::Apps, PROFILE_ROWS),
             list(List::Apps, 0),
-            list(List::Calendars, CALENDARS),
-            list(List::Calendars, 0),
-            agenda(0, 0),
-            agenda(1, 0),
-            agenda(CALENDARS, EVENT_ROWS),
         ] {
             let (full, room) = (size(shape), margin(shape));
             // One pixel of slack around what the platform would allocate.
@@ -3219,7 +2799,7 @@ mod tests {
     #[test]
     fn a_transition_ends_exactly_at_the_new_shape() {
         let state = State::default();
-        let shape = open(false, Page::Focus, 0);
+        let shape = open(false, Page::Clipboard, 0);
         let render = |transition: Option<&mut Transition>| {
             let (w, h) = (620, 260);
             let mut px = vec![0; w * h];
@@ -3256,7 +2836,7 @@ mod tests {
         for shape in [
             open(true, Page::Home, 0),
             open(true, Page::Shelf, 8),
-            open(false, Page::Focus, 0),
+            open(false, Page::Clipboard, 0),
             Shape::Level,
             Shape::Privacy { both: true },
             settings(Tab::Features),
@@ -3267,11 +2847,6 @@ mod tests {
             profiles(PROFILE_ROWS),
             list(List::Apps, PROFILE_ROWS),
             list(List::Apps, 0),
-            list(List::Calendars, CALENDARS),
-            list(List::Calendars, 0),
-            agenda(0, 0),
-            agenda(1, 0),
-            agenda(CALENDARS, EVENT_ROWS),
         ] {
             let (w, h) = size(shape);
             for (r, action) in targets(shape) {
@@ -3287,7 +2862,7 @@ mod tests {
         };
         assert_eq!(hit(336.0, 34.0), Some(Action::DismissAlert));
         assert_eq!(hit(100.0, 34.0), Some(Action::OpenAlert));
-        assert_eq!(hit(100.0, ALERT_H + 20.0), Some(Action::Show(Page::Shelf)));
+        assert_eq!(hit(64.0, ALERT_H + 20.0), Some(Action::Show(Page::Shelf)));
         assert_eq!(hit(170.0, ALERT_H + TABS_H + 10.0), Some(Action::ShelfRemove(1)));
         assert_eq!(hit(140.0, ALERT_H + TABS_H + 40.0), Some(Action::ShelfOpen(1)));
     }
@@ -3343,22 +2918,6 @@ mod tests {
         };
         state.links.profiles = [Agent::Claude; 3].map(profile).to_vec();
         (state.tab, state.assistant) = (Tab::Claude, Some(Agent::Claude));
-        for id in [1, 2] {
-            state.add_calendar(format!("https://a/{id}"), id).unwrap();
-        }
-        let meeting = crate::calendar::Meeting {
-            start: 5_000,
-            end: 9_000,
-            link: Some("https://zoom.us/j/1".into()),
-            ..Default::default()
-        };
-        state.set_feed(
-            1,
-            crate::calendar::Feed {
-                meetings: vec![meeting],
-                ..Default::default()
-            },
-        );
         let (question, first) = asking(largest_question());
         let (permit, second) = asking(largest_permit());
         for (state, shape, pointer) in [
@@ -3377,14 +2936,9 @@ mod tests {
             (profiles(3), Action::FindProfile, None),
             (settings(Tab::App), Action::CheckUpdate, None),
             (settings(Tab::App), Action::Startup, None),
-            (list(List::Calendars, 2), Action::ShowCalendar(1), None),
-            (list(List::Calendars, 2), Action::ForgetCalendar(0), None),
-            (list(List::Calendars, 2), Action::AddCalendar, None),
-            (agenda(2, 1), Action::ShowCalendar(0), None),
-            (agenda(2, 1), Action::Event(0), None),
             (home, Action::PlayPause, None),
             (home, Action::PlayPause, wave_spot(home)),
-            (Shape::MusicChip, Action::Join, wave_spot(Shape::MusicChip)),
+            (Shape::MusicChip, Action::Write, wave_spot(Shape::MusicChip)),
         ] {
             check(&state, shape, pointer, only);
         }

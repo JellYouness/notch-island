@@ -9,8 +9,6 @@ pub enum Feature {
     Music,
     Shelf,
     Clipboard,
-    Meetings,
-    Focus,
     /// The computer's battery and Bluetooth devices.
     Devices,
     Assistants,
@@ -26,7 +24,7 @@ pub enum Feature {
 }
 
 /// In the order of the settings.
-pub const FEATURES: [Feature; 11 + READS_NOTIFICATIONS as usize] = [
+pub const FEATURES: [Feature; 9 + READS_NOTIFICATIONS as usize] = [
     Feature::Music,
     Feature::Notes,
     #[cfg(not(target_os = "macos"))]
@@ -37,8 +35,6 @@ pub const FEATURES: [Feature; 11 + READS_NOTIFICATIONS as usize] = [
     Feature::Privacy,
     Feature::Clipboard,
     Feature::Shelf,
-    Feature::Meetings,
-    Feature::Focus,
     Feature::Devices,
 ];
 
@@ -49,8 +45,6 @@ impl Feature {
             Feature::Music => "Music",
             Feature::Shelf => "File shelf",
             Feature::Clipboard => "Clipboard",
-            Feature::Meetings => "Meetings",
-            Feature::Focus => "Focus timer",
             Feature::Devices => "Batteries",
             Feature::Assistants => "Claude",
             Feature::Shortcuts => "Shortcuts",
@@ -72,8 +66,7 @@ impl Feature {
             Feature::Levels => LEVELS,
             Feature::Privacy => "Microphone and camera",
             Feature::Devices => "Battery and Bluetooth",
-            Feature::Meetings => "Calendar",
-            Feature::Music | Feature::Focus => self.name(),
+            Feature::Music => self.name(),
         }
     }
 
