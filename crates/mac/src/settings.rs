@@ -1,8 +1,7 @@
-//! What survives a restart: the paths on the shelf, the look, the notes and the
-//! calendars. The links of calendars give read access to them, so nobody else on this
-//! Mac may read the file. Clipboard history is never written to disk.
+//! What survives a restart: the paths on the shelf, the look and the
+//! notes. Nobody else on this Mac may read the file. Clipboard history is never written
+//! to disk.
 
-use island_core::calendar::{CALENDARS, Calendar};
 use island_core::feature::Features;
 use island_core::look::Look;
 use island_core::notes::Note;
@@ -14,7 +13,6 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct Settings {
     pub shelf: Vec<String>,
-    pub calendars: Vec<Calendar>,
     pub look: Look,
     /// The picture behind the island, for the style that shows one.
     pub picture: Option<String>,
@@ -84,35 +82,27 @@ impl Settings {
                 done: v["done"].as_bool(),
             })
         };
-        let calendar = |v: Value| {
-            Some(Calendar {
-                id: v["id"].as_u64()?,
-                name: v["name"].as_str()?.into(),
-                link: v["link"].as_str()?.into(),
-                color: v["color"].as_u64()? as usize % CALENDARS,
-                hidden: v["off"].as_bool()?,
-                ..Default::default()
-            })
-        };
-        Self {
+        let all = Self {
             shelf: strings(&v["shelf"]),
-            calendars: list(&v["calendars"]).into_iter().filter_map(calendar).collect(),
             look: Look::decode(v["look"].as_str().unwrap_or_default()),
             picture: v["picture"].as_str().map(String::from),
             screens: strings(&v["screens"]),
             profiles: strings(&v["profiles"]),
             features: Features::decode(&strings(&v["off"])),
             notes: list(&v["notes"]).into_iter().filter_map(note).collect(),
+        };
+        // Until 0.8.1 the file held private links to calendars, which should not stay there.
+        if v.get("calendars").is_some() {
+            let _ = all.save();
         }
+        all
     }
 
     pub fn save(&self) -> std::io::Result<()> {
         let folder = folder().ok_or_else(|| std::io::Error::other("its folder could not be made"))?;
-        let calendar = |c: &Calendar| json!({ "id": c.id, "name": c.name, "color": c.color, "off": c.hidden, "link": c.link });
         let note = |n: &Note| json!({ "text": n.text, "done": n.done });
         let v = json!({
             "shelf": self.shelf,
-            "calendars": self.calendars.iter().map(calendar).collect::<Vec<_>>(),
             "look": self.look.encode(),
             "picture": self.picture,
             "screens": self.screens,

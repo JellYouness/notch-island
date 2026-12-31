@@ -1,7 +1,6 @@
 #[cfg(target_os = "macos")]
 mod bluetooth;
 #[cfg(target_os = "macos")]
-mod calendar;
 #[cfg(target_os = "macos")]
 mod camera;
 #[cfg(target_os = "macos")]
@@ -47,14 +46,13 @@ fn load(framework: &str) -> *mut libc::c_void {
     unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) }
 }
 
-/// The same program has several jobs. Hooks, calendar downloads, file pictures and updates run as separate
+/// The same program has several jobs. Hooks, file pictures and updates run as separate
 /// processes that end when they are done, so that what they need never stays in the island's memory.
 #[cfg(target_os = "macos")]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some(island_core::claude::HOOK_ARG) => claude::run_hook(args.get(1).map(String::as_str)),
-        Some(calendar::ARG) => std::process::exit(calendar::run()),
         Some(thumbs::ARG) => thumbs::run(args.get(1).map(String::as_str)),
         Some(thumbs::PICK_ARG) => std::process::exit(thumbs::pick(args.get(1).map(String::as_str))),
         Some(update::ARG) => std::process::exit(update::run(args.get(1).map(String::as_str))),

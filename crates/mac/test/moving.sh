@@ -5,7 +5,7 @@ $hand "$C" "move $M 1" "down" "drag 300 250" "wait 0.3" "shot 30-carried" "up" "
 stop; grep look /tmp/island-manual/settings.json
 start shelf "{\"shelf\":[\"$PWD/README.md\"]}"
 $hand "$C" "move 300 500" "down" "drag 340 480" "drag $M 1" "wait 0.8" "drag $((M+20)) 40" "wait 0.5" "shot 33-file-over" "up" "wait 1" "shot 34-file-dropped"
-$hand "$(tab 2)" click "wait 0.8" "move $((M-110)) 85" "down" "drag $((M-150)) 300" "drag $((M-160)) 420" "wait 0.3" "up" "wait 0.8" "shot 35-taken-out"
+$hand "$(tab 1)" click "wait 0.8" "move $((M-110)) 85" "down" "drag $((M-150)) 300" "drag $((M-160)) 420" "wait 0.3" "up" "wait 0.8" "shot 35-taken-out"
 stop; grep -A3 shelf /tmp/island-shelf/settings.json
 echo "== notch with news"
 /tmp/player & player=$!

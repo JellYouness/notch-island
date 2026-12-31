@@ -1,7 +1,6 @@
 //! What other threads and processes tell the island.
 
 use crate::update::Offer;
-use island_core::calendar::Fetched;
 use island_core::canvas::Image;
 use island_core::claude::Event;
 use island_core::state::Track;
@@ -26,11 +25,6 @@ pub enum UiEvent {
     Picture(Image),
     /// A settings file of an assistant that the person pointed to.
     ProfileChosen(String),
-    Meetings {
-        result: Result<Vec<Fetched>, String>,
-        /// The calendar that was just added.
-        asked: Option<u64>,
-    },
     /// The charge of a device that has just connected.
     Battery {
         name: String,
