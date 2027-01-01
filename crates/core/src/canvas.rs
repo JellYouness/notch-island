@@ -94,6 +94,88 @@ impl Image {
         Self { w: side, h: side, px }
     }
 
+    /// Whether it is filled up to all corners and sides.
+    pub fn is_square(&self) -> bool {
+        let (w, h) = (self.w, self.h);
+        let at = |side: usize| [side / 24, side / 2, side - 1 - side / 24];
+        let solid = |x: usize, y: usize| self.px[y * w + x] >> 24 > 200;
+        w > 0 && h > 0 && at(w).iter().all(|x| at(h).iter().all(|y| solid(*x, *y)))
+    }
+
+    /// The picture without the plain square that some apps put behind their logo. Only
+    /// white, grey and black go, because a colored square mostly is the logo. What is
+    /// enclosed by the logo stays. So does everything if the rest would be hard to see
+    /// on the island.
+    pub fn bare(mut self) -> Self {
+        const NEAR: u32 = 10;
+        const FAR: u32 = 90;
+        let (w, h) = (self.w, self.h);
+        if w < 8 || h < 8 {
+            return self;
+        }
+        let parts = |p: u32| [p >> 16 & 255, p >> 8 & 255, p & 255];
+        // Its corners may be round, so look at the middle of each side.
+        let sides = [w / 2, (h - 1) * w + w / 2, h / 2 * w, h / 2 * w + w - 1];
+        let ground = self.px[sides[0]];
+        let off = |p: u32| {
+            let (a, b) = (parts(p), parts(ground));
+            (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+        };
+        let [red, green, blue] = parts(ground);
+        let plain = red.max(green).max(blue) - red.min(green).min(blue) <= 12;
+        let solid = |p: u32| p >> 24 > 250;
+        if !plain
+            || !sides
+                .iter()
+                .all(|i| solid(self.px[*i]) && off(self.px[*i]) <= NEAR)
+        {
+            return self;
+        }
+        // From the edges inwards, as far as it goes on.
+        let edge = |i: &usize| [0, w - 1].contains(&(i % w)) || [0, h - 1].contains(&(i / w));
+        let mut open: Vec<usize> = (0..w * h).filter(edge).collect();
+        let mut gone = vec![false; w * h];
+        while let Some(i) = open.pop() {
+            if gone[i] || (solid(self.px[i]) && off(self.px[i]) > NEAR) {
+                continue;
+            }
+            gone[i] = true;
+            let (x, y) = (i % w, i / w);
+            open.extend((x > 0).then(|| i - 1));
+            open.extend((x + 1 < w).then_some(i + 1));
+            open.extend((y > 0).then(|| i - w));
+            open.extend((y + 1 < h).then_some(i + w));
+        }
+        let mut px = vec![0; w * h];
+        let (mut left, mut bright) = (0, 0);
+        for i in (0..w * h).filter(|i| !gone[*i]) {
+            let (x, y) = (i % w, i / w);
+            let near = [
+                x > 0 && gone[i - 1],
+                x + 1 < w && gone[i + 1],
+                y > 0 && gone[i - w],
+                y + 1 < h && gone[i + w],
+            ];
+            px[i] = self.px[i];
+            if near.contains(&true) && off(px[i]) < FAR {
+                // A mix of the logo and what was behind it.
+                let a = 255 * off(px[i]) / FAR;
+                let own = |at: usize| {
+                    let behind = parts(ground)[at] * (255 - a) / 255;
+                    parts(px[i])[at].saturating_sub(behind).min(a)
+                };
+                px[i] = a << 24 | own(0) << 16 | own(1) << 8 | own(2);
+            }
+            left += 1;
+            let [red, green, blue] = parts(self.px[i]);
+            bright += usize::from(red.max(green).max(blue) > 110);
+        }
+        if left * 20 > w * h && bright * 3 > left {
+            self.px = px;
+        }
+        self
+    }
+
     /// The middle of the picture as a square of at most this size.
     pub fn shrunk(self, side: usize) -> Self {
         let short = self.w.min(self.h);
@@ -778,6 +860,30 @@ mod tests {
         let mut px = vec![0; w * h];
         f(&mut Canvas::new(w, h, &mut px));
         px
+    }
+
+    #[test]
+    fn a_logo_loses_the_square_behind_it() {
+        let logo = |ground: u32, ink: u32| {
+            let mut px = vec![ground; 40 * 40];
+            (10..30).for_each(|y| px[y * 40 + 10..y * 40 + 30].fill(ink));
+            (16..24).for_each(|y| px[y * 40 + 16..y * 40 + 24].fill(ground));
+            Image { w: 40, h: 40, px }.bare().px
+        };
+        let square = |ground| logo(ground, 0xff20_c060);
+        let full = |px| Image { w: 40, h: 40, px }.is_square();
+        assert!(full(square(0xffaa_0000)) && !full(square(0xffff_ffff)));
+        let at = |x: usize, y: usize| y * 40 + x;
+        let (white, green) = (0xffff_ffff, 0xff20_c060);
+        let px = logo(white, green);
+        assert_eq!(
+            [px[0], px[at(12, 12)], px[at(20, 20)]],
+            [0, green, white],
+            "not what is inside"
+        );
+        assert_eq!(logo(0xff00_0000, green)[0], 0);
+        assert_eq!(logo(green, white)[0], green, "a colored square is the logo");
+        assert_eq!(logo(white, 0xff10_1010)[0], white, "black would not be seen");
     }
 
     #[test]
