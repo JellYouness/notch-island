@@ -5,6 +5,7 @@
 pub mod ask;
 pub mod canvas;
 pub mod claude;
+pub mod cover;
 pub mod feature;
 pub mod look;
 pub mod motion;
