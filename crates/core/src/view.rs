@@ -3294,6 +3294,7 @@ mod tests {
             opened: None,
             own: false,
             call: (page == Page::Call).then_some(Talk {
+                asks: false,
                 deafens: true,
                 leaves: true,
             }),
