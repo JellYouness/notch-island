@@ -43,9 +43,9 @@ as Windows' own "Animation effects" setting allows.
   options can be answered there too. Closing a card leaves the decision to the session's own window.
   - **In your own words:** each card has a text field (click it or press Alt+R). In a question it is your own answer. In a
     request it means "no, do this instead". Enter sends, Shift+Enter starts a new line, Esc leaves the field.
-  - **When Claude has finished** in a window you are not looking at, the card shows its last message, and what you write
-    becomes your next one. For that Claude waits up to two minutes, and its session looks busy meanwhile ("running stop
-    hook"). It lets go when you close the card or go to its window. After eight replies in a row the next message has to be
+  - **When Claude has finished,** the card shows its last message, and what you write becomes your next one. For that
+    Claude waits up to five minutes (45 seconds if its window is in front), and its session looks busy meanwhile ("running
+    stop hook"). It lets go when you close the card or begin to type or click in its window. After eight replies in a row the next message has to be
     typed in the session itself. Not offered for sessions started by a script, for those whose window is not found, or for
     Codex. To never wait, turn off "Reply when Claude is done" under Settings, Claude.
   - Claude Code shows its own prompt at the same time, and whichever you answer first counts.

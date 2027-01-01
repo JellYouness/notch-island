@@ -36,7 +36,9 @@ const PORTRAIT_COUNT: usize = 12;
 const HOLD: u64 = 20 * SECOND;
 /// How long Claude waits for a message when it has finished. Until then its session
 /// looks busy, so it cannot be long.
-const REPLY_FOR: u64 = 2 * MINUTE;
+const REPLY_FOR: u64 = 5 * MINUTE;
+/// The same while its window is in front, where the person sees that it looks busy.
+const REPLY_IN_VIEW: u64 = 45 * SECOND;
 /// Claude Code ends the turn itself when it has been sent on more often than this.
 const REPLIES: usize = 8;
 const NOTE_ROWS: usize = 6;
@@ -931,7 +933,7 @@ impl State {
         let mut expires = None;
         let ended = event.kind == Kind::Finished;
         let said = self.sent_on.iter().filter(|s| **s == event.session).count();
-        let may_reply = !ended || (self.look.yes(Choice::Replies) && !in_view && said < REPLIES);
+        let may_reply = !ended || (self.look.yes(Choice::Replies) && said < REPLIES);
         if event.kind != Kind::Waiting {
             self.set_aside.retain(|s| *s != event.session);
         } else if self.set_aside.contains(&event.session) {
@@ -987,11 +989,12 @@ impl State {
             }
         });
         if reply.is_some() && ended {
-            expires = Some(now + REPLY_FOR);
+            expires = Some(now + if in_view { REPLY_IN_VIEW } else { REPLY_FOR });
         } else if reply.is_some() {
             title = "asks";
         }
         let open_for = match (in_view, &reply) {
+            (true, Some(_)) if ended => OPEN_FOR,
             (true, _) => GLANCE_FOR,
             (_, Some(_)) if ended => match ask {
                 Some(Ask::Next(message)) => reading_time(message.chars().count()).min(20 * SECOND),
@@ -2124,7 +2127,12 @@ mod tests {
         };
         let mut s = State::default();
         next(&mut s, 0, true);
-        assert_eq!(s.hooks().count(), 0, "whoever looks at it can write there");
+        assert_eq!(s.hooks().count(), 1);
+        s.tick(REPLY_IN_VIEW);
+        assert!(
+            s.alerts.is_empty(),
+            "its own window should not look busy for long"
+        );
         next(&mut s, 0, false);
         s.tick(0);
         assert_eq!(s.hooks().count(), 1);

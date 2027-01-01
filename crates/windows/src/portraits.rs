@@ -8,7 +8,7 @@ use island_core::canvas::Image;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
-use windows::ApplicationModel::AppDisplayInfo;
+use windows::ApplicationModel::AppInfo;
 use windows::Data::Xml::Dom::{XmlDocument, XmlElement};
 use windows::Foundation::{Size, Uri};
 use windows::Win32::Foundation::HMODULE;
@@ -19,28 +19,90 @@ use windows::core::{HSTRING, Interface, PCSTR, w};
 const SIDE: usize = 72;
 /// What is asked for, because much of it may be empty.
 const ASKED: u32 = 256;
+/// Sharp enough on most screens.
+const ENOUGH: usize = 32;
 /// A portrait is a small file.
 const MAX_BYTES: u64 = 8 << 20;
 const PATIENCE: Duration = Duration::from_millis(1_500);
 
-/// The app's icon as large as it comes, without the empty space around it.
-pub fn icon(app: &str, shown: &AppDisplayInfo) -> Option<Image> {
+/// The app's logo as large as it comes, without the empty space around it or a square
+/// behind it.
+pub fn icon(app: &str, info: &AppInfo) -> Option<Image> {
+    let clean = |i: Image| i.trimmed().bare().trimmed();
+    let large = |i: &Image| i.w >= SIDE;
+    // A logo that fills a whole square comes last: WhatsApp's own file has a green square
+    // that Windows leaves out, and with Spotify it is the other way around.
+    let worth = |i: &Image| (!i.is_square(), i.w.min(SIDE));
+    let better = |a: Option<Image>, b: Option<Image>| match (a, b) {
+        (Some(a), Some(b)) if worth(&b) > worth(&a) => Some(b),
+        (a, b) => a.or(b),
+    };
+    let mut best = unplated(app, info).map(clean);
+    if !best.as_ref().is_some_and(|i| large(i) && !i.is_square()) {
+        best = better(best, own(info).map(clean));
+    }
+    // Explorer may have a better one, but puts a colored square behind those of the Store.
+    let store = app.contains('!');
+    if !best.as_ref().is_some_and(|i| large(i) || store && i.w >= ENOUGH) {
+        let path = format!("shell:AppsFolder\\{app}");
+        let other = picture(&path, ASKED as i32, ASKED as i32).ok().map(clean);
+        best = better(best, other);
+    }
+    best.map(|i| i.shrunk(SIDE))
+}
+
+fn own(info: &AppInfo) -> Option<Image> {
     let side = Size {
         Width: ASKED as f32,
         Height: ASKED as f32,
     };
-    let logo = shown.GetLogo(side).and_then(|l| l.OpenReadAsync()?.join());
-    let logo = logo.and_then(|l| decode(&l, ASKED)).ok().map(Image::trimmed);
-    if logo.as_ref().is_some_and(|l| l.w >= SIDE) {
-        return logo.map(|l| l.shrunk(SIDE));
-    }
-    // Explorer may have a better one.
-    let path = format!("shell:AppsFolder\\{app}");
-    let other = picture(&path, ASKED as i32, ASKED as i32)
-        .ok()
-        .map(Image::trimmed);
-    let best = logo.into_iter().chain(other).max_by_key(|i| i.w);
-    best.map(|i| i.shrunk(SIDE))
+    let logo = info.DisplayInfo().and_then(|d| d.GetLogo(side));
+    let logo = logo.and_then(|l| l.OpenReadAsync()?.join()).ok()?;
+    decode(&logo, ASKED).ok()
+}
+
+/// The logo that an app from the Store brings for the taskbar, where nothing is behind it.
+fn unplated(app: &str, info: &AppInfo) -> Option<Image> {
+    let folder = PathBuf::from(info.Package().ok()?.InstalledPath().ok()?.to_string_lossy());
+    let manifest = std::fs::read_to_string(folder.join("AppxManifest.xml")).ok()?;
+    let document = XmlDocument::new().ok()?;
+    let manifest = manifest.trim_start_matches('\u{feff}');
+    document.LoadXml(&HSTRING::from(manifest)).ok()?;
+    let read = |e: &XmlElement, name: &str| {
+        let value = e.GetAttribute(&HSTRING::from(name));
+        value.map(|v| v.to_string_lossy()).unwrap_or_default()
+    };
+    let id = app.split_once('!')?.1;
+    let all = document
+        .GetElementsByTagName(&HSTRING::from("Application"))
+        .ok()?;
+    let ours = all
+        .into_iter()
+        .filter_map(|e| e.cast::<XmlElement>().ok())
+        .find(|e| read(e, "Id") == id)?;
+    let looks = ours
+        .GetElementsByTagName(&HSTRING::from("uap:VisualElements"))
+        .ok()?;
+    let looks: XmlElement = looks.into_iter().next()?.cast().ok()?;
+    let logo = folder.join(read(&looks, "Square44x44Logo"));
+    let start = format!("{}.", logo.file_stem()?.to_str()?.to_ascii_lowercase());
+    // Such as "Logo.targetsize-256_altform-unplated.png".
+    let size = |name: &str| -> Option<u32> {
+        let rest = name.strip_prefix(&start)?;
+        let other = ["contrast-", "altform-lightunplated"]
+            .iter()
+            .any(|o| rest.contains(o));
+        if other || !rest.contains("altform-unplated") {
+            return None;
+        }
+        let (_, size) = rest.split_once("targetsize-")?;
+        size.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    };
+    let files = std::fs::read_dir(logo.parent()?).ok()?.flatten();
+    let best = files
+        .filter_map(|f| Some((size(&f.file_name().to_str()?.to_ascii_lowercase())?, f.path())))
+        .max_by_key(|f| f.0)?;
+    decode_bytes(&std::fs::read(best.1).ok()?, ASKED).ok()
 }
 
 /// The picture that a notification shows in place of the app's icon, usually whoever

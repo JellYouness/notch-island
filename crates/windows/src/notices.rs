@@ -228,7 +228,7 @@ fn describe(one: &UserNotification, first: bool, quiet: bool) -> Result<(String,
         v["text"] = texts.collect::<Vec<_>>().join("\n").into();
         let id = app.AppUserModelId()?.to_string_lossy();
         for (key, image) in [
-            ("icon", portraits::icon(&id, &shown)),
+            ("icon", portraits::icon(&id, &app)),
             ("portrait", portraits::sender(one.Id()?, &id)),
         ] {
             if let Some(image) = image {

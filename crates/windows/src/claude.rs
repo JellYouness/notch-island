@@ -2,7 +2,7 @@
 //! question is answered, and adding the hooks to their settings when the person
 //! asks for it.
 
-use crate::island::find_island;
+use crate::island::{CLASS, find_island};
 use crate::settings::write_file;
 use island_core::ask::{Answer, Ask, decision};
 use island_core::claude::{
@@ -21,11 +21,14 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 /// Marks our own WM_COPYDATA messages.
 pub const COPY_ID: usize = 0x4e49_0001;
+/// The program of Claude's own app.
+const CLAUDE_APP: &str = "claude.exe";
 /// The window in which a hook waits for the island's answer.
 const REPLY_CLASS: PCWSTR = w!("JazeeraNotchReply");
 /// How long Codex waits when it is not known which window it is in. It shows its
@@ -71,22 +74,29 @@ pub fn run_hook(agent: Option<&str>) {
     }
     let session = HWND(event.window as usize as *mut _);
     // The session looks busy for as long as Claude waits for the next message, so that
-    // is only for one that somebody sits in front of, and whose window is known.
+    // is only for one that somebody can write in, and it must be noticed when they do.
     let next = matches!(event.ask, Some(Ask::Next(_)));
-    if next && (event.window == 0 || !is_attended()) {
+    let own = processes.is_desktop_app();
+    if next && !(is_attended() && (own || event.window != 0)) {
         event.ask = None;
     }
     // Codex hides its own question until the hook is done, so it must be done at
-    // once when somebody is there to see it. The same goes for the next message.
-    let steps_aside = next || agent == Agent::Codex;
-    let looking = || steps_aside && session != HWND::default() && front() == session;
+    // once when somebody is there to see it.
+    let looking = || agent == Agent::Codex && session != HWND::default() && front() == session;
     if event.ask.is_some() && !looking() {
         event.reply = reply_window().map_or(0, |w| w.0 as usize as u64);
     }
+    // The next message goes either way, until the person begins to use the session.
+    let hands = RefCell::new(Hands::new());
+    let used = || {
+        let there =
+            || front() == session && session != HWND::default() || own && processes.is_claude(front());
+        next && hands.borrow_mut().at_work(there)
+    };
     if send(island, &event.encode()) && event.reply != 0 {
         let blind = agent == Agent::Codex && event.window == 0;
         let deadline = blind.then(|| Instant::now() + BLIND_WAIT);
-        let over = || looking() || deadline.is_some_and(|d| Instant::now() > d);
+        let over = || looking() || used() || deadline.is_some_and(|d| Instant::now() > d);
         match wait(island, processes.parent(), over) {
             End::Answered(answer) => {
                 if let Some(text) = decision(&input, &answer) {
@@ -94,13 +104,71 @@ pub fn run_hook(agent: Option<&str>) {
                 }
             }
             // Its own question is in a window that was not found, so say so.
-            End::Over if !looking() => {
+            End::Over if !next && !looking() => {
                 event.reply = 0;
                 send(island, &event.encode());
             }
             End::Over | End::Released => {}
         }
     }
+}
+
+/// Notices that somebody types or clicks, without seeing what: there was input, but the
+/// pointer has not moved.
+struct Hands {
+    input: u32,
+    pointer: POINT,
+    since: Option<Instant>,
+}
+
+impl Hands {
+    fn new() -> Self {
+        let (input, pointer) = Self::now();
+        Self {
+            input,
+            pointer,
+            since: None,
+        }
+    }
+
+    fn now() -> (u32, POINT) {
+        let mut last = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        let mut pointer = POINT::default();
+        // SAFETY: both fill in a local.
+        unsafe {
+            let _ = GetLastInputInfo(&mut last);
+            let _ = GetCursorPos(&mut pointer);
+        }
+        (last.dwTime, pointer)
+    }
+
+    /// Whether they are busy in the window that `there` says is in front. The island's
+    /// own keys and clicks look the same at first, but then it comes to the front.
+    fn at_work(&mut self, there: impl Fn() -> bool) -> bool {
+        const SETTLES: Duration = Duration::from_secs(1);
+        let (input, pointer) = Self::now();
+        let pressed = input != self.input && pointer == self.pointer && !on_island(pointer);
+        (self.input, self.pointer) = (input, pointer);
+        if self.since.is_none() && !pressed {
+            return false;
+        }
+        if !there() {
+            self.since = None;
+            return false;
+        }
+        self.since.get_or_insert_with(Instant::now).elapsed() >= SETTLES
+    }
+}
+
+fn on_island(pointer: POINT) -> bool {
+    let mut name = [0; 64];
+    // SAFETY: plain calls, which fill in a local.
+    let length = unsafe { GetClassNameW(WindowFromPoint(pointer), &mut name) } as usize;
+    // SAFETY: a constant string.
+    name[..length] == *unsafe { CLASS.as_wide() }
 }
 
 /// Whether the session has a window to write in. Scripts start Claude without one, and
@@ -289,6 +357,31 @@ impl Processes {
         let (parent, _) = self.0.get(&std::process::id())?;
         // SAFETY: plain call. The handle is needed until this process ends.
         unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, *parent).ok() }
+    }
+
+    /// Whether Claude's own app runs this session, and no terminal or editor.
+    fn is_desktop_app(&self) -> bool {
+        let (mut process, mut outermost) = (std::process::id(), "");
+        for _ in 0..32 {
+            let Some((parent, name)) = self.0.get(&process) else {
+                break;
+            };
+            // One of these starts every app.
+            if ["explorer.exe", "svchost.exe", "sihost.exe"].contains(&name.as_str()) {
+                break;
+            }
+            outermost = name;
+            process = *parent;
+        }
+        outermost == CLAUDE_APP
+    }
+
+    /// Whether this is a window of Claude's own app. It may have been opened since.
+    fn is_claude(&self, window: HWND) -> bool {
+        let mut process = 0;
+        // SAFETY: fills in a local.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+        self.0.get(&process).is_some_and(|p| p.1 == CLAUDE_APP)
     }
 
     /// The terminal or editor window this process was started from, found by walking
