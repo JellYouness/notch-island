@@ -3,9 +3,9 @@
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use windows::Foundation::Uri;
-use windows::Storage::Streams::DataReader;
+use windows::Storage::Streams::{DataReader, UnicodeEncoding};
 use windows::Web::Http::Filters::{HttpBaseProtocolFilter, HttpCacheReadBehavior};
-use windows::Web::Http::HttpClient;
+use windows::Web::Http::{HttpClient, HttpStringContent};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::core::{Error, HSTRING, Result, init_mta};
 
@@ -34,10 +34,16 @@ pub fn text(link: &str) -> std::result::Result<String, String> {
 /// Sends a form and returns the answer. Only for answers that are no errors.
 pub fn post(link: &str, form: &[(&str, &str)]) -> std::result::Result<String, String> {
     let send = || {
-        let pair = |(k, v): &(&str, &str)| KeyValuePair::new(HSTRING::from(*k), HSTRING::from(*v)).into();
-        let pairs: Vec<Option<IKeyValuePair<HSTRING, HSTRING>>> = form.iter().map(pair).map(Some).collect();
-        let pairs: IIterable<IKeyValuePair<HSTRING, HSTRING>> = pairs.into();
-        let form = HttpFormUrlEncodedContent::Create(&pairs)?;
+        let plain = |s: &str| Uri::EscapeComponent(&HSTRING::from(s)).map(|s| s.to_string_lossy());
+        let mut body = String::new();
+        for (key, value) in form {
+            body += &format!("{key}={}&", plain(value)?);
+        }
+        let form = HttpStringContent::CreateFromStringWithEncodingAndMediaType(
+            &HSTRING::from(body.trim_end_matches('&')),
+            UnicodeEncoding::Utf8,
+            &HSTRING::from("application/x-www-form-urlencoded"),
+        )?;
         let answer = client()?
             .PostAsync(&Uri::CreateUri(&HSTRING::from(link))?, &form)?
             .join()?;

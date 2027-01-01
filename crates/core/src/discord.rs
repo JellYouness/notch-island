@@ -29,16 +29,20 @@ pub fn packet(kind: u32, text: &str) -> Vec<u8> {
     out
 }
 
+/// Something else answers at the other end.
+#[derive(Debug)]
+pub struct NotDiscord;
+
 /// The first whole message that has arrived, taken out of `bytes`. An error means that
 /// this is not Discord.
-pub fn take(bytes: &mut Vec<u8>) -> Result<Option<(u32, String)>, ()> {
+pub fn take(bytes: &mut Vec<u8>) -> Result<Option<(u32, String)>, NotDiscord> {
     let number = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let (Some(kind), Some(length)) = (number(0), number(4)) else {
         return Ok(None);
     };
     let end = 8 + length as usize;
     if length as usize > LONGEST {
-        return Err(());
+        return Err(NotDiscord);
     }
     if bytes.len() < end {
         return Ok(None);

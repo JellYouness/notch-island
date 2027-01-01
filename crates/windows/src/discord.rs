@@ -198,7 +198,7 @@ fn converse(
         if let Some(new) = pipe.read(&mut buffer, wake).map_err(gone)? {
             bytes.extend_from_slice(new);
         }
-        while let Some((kind, text)) = talk::take(&mut bytes).map_err(gone)? {
+        while let Some((kind, text)) = talk::take(&mut bytes).map_err(|_| News::Gone)? {
             match kind {
                 talk::PING => {
                     pipe.write(&talk::packet(talk::PONG, &text)).map_err(gone)?;
