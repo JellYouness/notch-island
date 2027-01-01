@@ -7,6 +7,7 @@ pub mod call;
 pub mod canvas;
 pub mod claude;
 pub mod cover;
+pub mod discord;
 pub mod feature;
 pub mod look;
 pub mod motion;

@@ -508,6 +508,7 @@ fn call_buttons(talk: Talk) -> Vec<(Rect, Action)> {
         (true, Action::Mute),
         (talk.deafens, Action::Deafen),
         (talk.leaves, Action::Leave),
+        (talk.asks, Action::ShowPeople),
     ];
     let all: Vec<Action> = all.into_iter().filter(|a| a.0).map(|a| a.1).collect();
     let w = (OPEN_W - PAD * 2.0 + GAP) / all.len() as f32;
@@ -2103,6 +2104,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
             let (state, color) = match (call.muted, call.deaf) {
                 (_, Some(true)) => ("You are deafened", RED),
                 (true, _) => ("You are muted", RED),
+                _ if call.waits => ("Allow it in Discord now", SOFT),
                 _ => ("On a call", GREY),
             };
             self.text(state, 76.0, 43.0, 13.0, Weight::Regular, color, 160.0);
@@ -2124,6 +2126,7 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                 Action::Mute => ("Mute", false),
                 Action::Deafen if call.deaf == Some(true) => ("Undeafen", true),
                 Action::Deafen => ("Deafen", false),
+                Action::ShowPeople => ("Show people", false),
                 _ => ("Leave", false),
             };
             let leaves = action == Action::Leave;
@@ -2148,6 +2151,10 @@ impl<R: Rasterize> Pen<'_, '_, R> {
                     }
                 }
                 Action::Deafen => self.headphones(x + 6.0, y, 0.95, ink),
+                Action::ShowPeople => {
+                    self.circle(x + 6.0, y - 3.0, 2.9, ink, 1.0);
+                    self.fill(x + 0.8, y + 1.2, 10.4, 5.0, 2.5, ink);
+                }
                 _ => self.phone(x + 6.0, y, 0.95, 1.0, ink),
             }
             let room = r.x + r.w - x - 26.0;

@@ -7,6 +7,8 @@ mod clipboard;
 #[cfg(windows)]
 mod clock;
 #[cfg(windows)]
+mod discord;
+#[cfg(windows)]
 mod drag;
 #[cfg(windows)]
 mod glass;
@@ -50,6 +52,13 @@ fn main() {
         Some(island_core::claude::HOOK_ARG) => claude::run_hook(args.get(1).map(String::as_str)),
         Some(thumbs::ARG) => thumbs::run(args.get(1).map(String::as_str)),
         Some(thumbs::PICK_ARG) => std::process::exit(thumbs::pick(args.get(1).map(String::as_str))),
+        Some(discord::TOKEN_ARG) => {
+            let arg = |i: usize| args.get(i).map(String::as_str);
+            std::process::exit(discord::run_token(arg(1), arg(2)))
+        }
+        Some(discord::FACE_ARG) => {
+            std::process::exit(discord::run_face(args.get(1).map(String::as_str)));
+        }
         Some(notices::ARG) => std::process::exit(notices::run(args.len() > 1)),
         Some(update::ARG) => std::process::exit(update::run(args.get(1).map(String::as_str))),
         first => island::run(first == Some(update::UPDATED_ARG)),

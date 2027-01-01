@@ -2,6 +2,7 @@
 //! for events, so nothing here polls while nothing happens.
 
 use crate::clock::now;
+use crate::discord;
 use crate::notices::Heard;
 use crate::update::Offer;
 use island_core::canvas::Image;
@@ -39,6 +40,13 @@ const LOW_BATTERY: u8 = 20;
 pub enum UiEvent {
     Track(Option<Track>),
     Art(Option<Image>),
+    /// What Discord says about its call.
+    Discord(discord::News),
+    /// Somebody's picture there.
+    Face {
+        link: String,
+        image: Image,
+    },
     /// The picture Explorer shows for a file.
     Thumb {
         path: String,

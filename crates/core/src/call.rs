@@ -1,6 +1,8 @@
 //! A call that is under way, whichever program it is in.
 
 use crate::canvas::Image;
+use crate::discord::Room;
+use std::rc::Rc;
 
 /// How many people there is room for.
 pub const PEOPLE: usize = 4;
@@ -19,6 +21,10 @@ pub struct Call {
     pub deaf: Option<bool>,
     /// The call can be ended from here.
     pub leaves: bool,
+    /// The program could say who is in it, if the person lets it.
+    pub asks: bool,
+    /// The person has to allow that there now.
+    pub waits: bool,
     /// Everybody in it, if the program says.
     pub people: Vec<Person>,
 }
@@ -26,7 +32,7 @@ pub struct Call {
 #[derive(Default)]
 pub struct Person {
     pub name: String,
-    pub picture: Option<Image>,
+    pub picture: Option<Rc<Image>>,
     pub speaks: bool,
 }
 
@@ -55,6 +61,25 @@ impl Call {
             since: self.since,
             at: now,
         }
+    }
+
+    /// Takes what Discord says about the call. Those who talk come first if there are
+    /// more than fit.
+    pub fn fill(&mut self, room: &Room, faces: &[(String, Rc<Image>)]) {
+        let person = |m: &crate::discord::Member| Person {
+            name: m.name.clone(),
+            picture: faces
+                .iter()
+                .find(|f| Some(&f.0) == m.picture.as_ref())
+                .map(|f| f.1.clone()),
+            speaks: m.speaks,
+        };
+        self.people = room.members.iter().map(person).collect();
+        if self.people.len() > PEOPLE {
+            self.people.sort_by_key(|p| !p.speaks);
+        }
+        (self.muted, self.deaf, self.leaves) = (room.muted || room.deaf, Some(room.deaf), true);
+        (self.asks, self.waits) = (false, false);
     }
 
     /// How long it has lasted, in seconds.

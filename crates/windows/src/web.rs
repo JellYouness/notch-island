@@ -31,6 +31,25 @@ pub fn text(link: &str) -> std::result::Result<String, String> {
     Ok(get().map_err(reason)?.to_string_lossy())
 }
 
+/// Sends a form and returns the answer. Only for answers that are no errors.
+pub fn post(link: &str, form: &[(&str, &str)]) -> std::result::Result<String, String> {
+    let send = || {
+        let pair = |(k, v): &(&str, &str)| KeyValuePair::new(HSTRING::from(*k), HSTRING::from(*v)).into();
+        let pairs: Vec<Option<IKeyValuePair<HSTRING, HSTRING>>> = form.iter().map(pair).map(Some).collect();
+        let pairs: IIterable<IKeyValuePair<HSTRING, HSTRING>> = pairs.into();
+        let form = HttpFormUrlEncodedContent::Create(&pairs)?;
+        let answer = client()?
+            .PostAsync(&Uri::CreateUri(&HSTRING::from(link))?, &form)?
+            .join()?;
+        let text = answer.Content()?.ReadAsStringAsync()?.join()?.to_string_lossy();
+        Ok((answer.IsSuccessStatusCode()?, text))
+    };
+    match send().map_err(reason)? {
+        (true, text) => Ok(text),
+        (false, text) => Err(text),
+    }
+}
+
 pub fn bytes(link: &str) -> std::result::Result<Vec<u8>, String> {
     let get = || {
         let buffer = client()?

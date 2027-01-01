@@ -25,7 +25,7 @@ pub struct Offer {
     pub notes: String,
 }
 
-fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
+pub fn sha256(bytes: &[u8]) -> Result<[u8; 32], String> {
     let mut out = [0; 32];
     // SAFETY: both buffers live until the call returns, and the output has SHA-256's size.
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) };

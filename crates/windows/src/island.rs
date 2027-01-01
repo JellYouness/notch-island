@@ -7,10 +7,11 @@ use crate::surface::Surface;
 use crate::system::{self, Notify, Request, UiEvent, WM_UI_EVENT};
 use crate::text::Gdi;
 use crate::update::{self, Offer};
-use crate::{claude, clipboard, drag, glass, levels, notices, privacy, startup, thumbs};
+use crate::{claude, clipboard, discord, drag, glass, levels, notices, privacy, startup, thumbs};
 use island_core::call::is_call_app;
 use island_core::canvas::{Image, Rect};
 use island_core::claude::{Agent, Event};
+use island_core::discord::Room;
 use island_core::feature::{Feature, Features};
 use island_core::look::{Choice, Style};
 use island_core::motion::{Feel, Spring};
@@ -88,6 +89,9 @@ const FALLBACK_MS: u32 = 15;
 /// Passing over the island on the way to a window's title bar must not open it.
 const HOVER_DELAY_MS: u32 = 130;
 const HOVER_CHECK_MS: u32 = 120;
+/// Discord's name among the call programs, and how many pictures are fetched for a call.
+const DISCORD: &str = "Discord";
+const FACES: usize = 24;
 /// How often glass follows what is behind it, while there is any on show.
 const GLASS_MS: u32 = 1000;
 /// How soon a question leaves the island after it was answered elsewhere.
@@ -268,6 +272,12 @@ struct Island {
     dimmer: Vec<HPOWERNOTIFY>,
     brightness: Option<u8>,
     privacy: Option<privacy::Watch>,
+    /// The conversation with Discord during a call there, and what it says.
+    discord: Option<discord::Line>,
+    room: Option<Room>,
+    /// Whose pictures were asked for, and those that have come.
+    faces: Vec<String>,
+    pictures_of_people: Vec<(String, Rc<Image>)>,
     /// The microphone was silenced from here.
     silenced: bool,
     notices: Option<notices::Watch>,
@@ -425,6 +435,10 @@ fn start(updated: bool) -> Result<()> {
             dimmer: Vec::new(),
             brightness: None,
             privacy: None,
+            discord: None,
+            room: None,
+            faces: Vec::new(),
+            pictures_of_people: Vec::new(),
             silenced: false,
             notices: None,
             listening: None,
@@ -782,11 +796,18 @@ impl Island {
             .map(privacy::Watch::users)
             .unwrap_or_default();
         let call = users[0].iter().find(|name| is_call_app(name)).cloned();
+        // Somebody who is muted may use no microphone.
+        let call = call.or_else(|| self.room.as_ref().map(|_| DISCORD.into()));
         if self.state.features.on(Feature::Privacy) {
             self.state
                 .set_sensors(users.map(|all| all.into_iter().next()), now());
         }
+        let app = |i: &Self| i.state.call.as_ref().map(|c| c.app.clone());
+        let before = app(self);
         self.state.set_call(call, now());
+        if app(self) != before {
+            self.talk_to_discord(false);
+        }
         self.look_at_microphone();
     }
 
@@ -794,7 +815,10 @@ impl Island {
     /// silenced from here, it is let through again, or the next one begins in silence.
     fn look_at_microphone(&mut self) {
         match &mut self.state.call {
-            Some(call) => call.muted = levels::is_silenced().unwrap_or(call.muted),
+            Some(call) => {
+                let silenced = levels::is_silenced().unwrap_or(call.muted);
+                call.muted = silenced || self.room.as_ref().is_some_and(|r| r.muted || r.deaf);
+            }
             None => {
                 if std::mem::take(&mut self.silenced) {
                     let _ = levels::silence(false);
@@ -805,11 +829,90 @@ impl Island {
 
     fn mute(&mut self) {
         let Some(call) = &mut self.state.call else { return };
-        if levels::silence(!call.muted).is_ok() {
-            call.muted = !call.muted;
-            self.silenced = call.muted;
+        let muted = !call.muted;
+        if let (Some(line), Some(_)) = (&self.discord, &self.room) {
+            // Discord shows it to the others, too. The news comes back from there.
+            line.ask(discord::Ask::Mute(muted));
+            if muted || !levels::is_silenced().unwrap_or(false) {
+                return;
+            }
+        }
+        if levels::silence(muted).is_ok() {
+            call.muted = muted;
+            self.silenced = muted;
         }
         self.update();
+    }
+
+    fn ask_discord(&self, ask: discord::Ask) {
+        if let Some(line) = &self.discord {
+            line.ask(ask);
+        }
+    }
+
+    /// Begins or ends the conversation with Discord, which lasts as long as its call.
+    fn talk_to_discord(&mut self, consent: bool) {
+        (self.discord, self.room) = (None, None);
+        (self.faces, self.pictures_of_people) = (Vec::new(), Vec::new());
+        let Some(call) = &mut self.state.call else { return };
+        if call.app == DISCORD && !discord::APP.is_empty() {
+            (call.asks, call.waits) = (consent, consent);
+            self.discord = discord::Line::open(Notify::new(self.root), consent);
+        }
+    }
+
+    fn hear_discord(&mut self, news: discord::News) -> Option<Later> {
+        let mut later = None;
+        match news {
+            discord::News::Room(room) => {
+                let notify = Notify::new(self.root);
+                for link in room
+                    .iter()
+                    .flat_map(|r| &r.members)
+                    .filter_map(|m| m.picture.as_ref())
+                {
+                    // A large server can have hundreds of people in one call.
+                    if self.faces.len() < FACES && !self.faces.contains(link) {
+                        self.faces.push(link.clone());
+                        discord::look_at_face(notify, link.clone());
+                    }
+                }
+                let ended = self.room.is_some() && room.is_none();
+                self.room = room;
+                if ended {
+                    self.look_at_sensors(None);
+                }
+            }
+            discord::News::Asks => {
+                if let Some(call) = &mut self.state.call {
+                    (call.asks, call.waits) = (true, false);
+                }
+            }
+            discord::News::Refused(why) => {
+                if let Some(call) = &mut self.state.call {
+                    call.waits = false;
+                }
+                later = Some(Later::Message(format!("Discord did not allow it.\n\n{why}")));
+            }
+            discord::News::Gone => {
+                let was = self.room.take().is_some();
+                if let Some(call) = self.state.call.as_mut().filter(|_| was) {
+                    (call.people, call.deaf, call.leaves) = (Vec::new(), None, false);
+                }
+                if let Some(call) = &mut self.state.call {
+                    call.waits = false;
+                }
+                self.look_at_sensors(None);
+            }
+        }
+        self.show_room();
+        later
+    }
+
+    fn show_room(&mut self) {
+        if let (Some(call), Some(room)) = (&mut self.state.call, &self.room) {
+            call.fill(room, &self.pictures_of_people);
+        }
     }
 
     /// Reads the notifications, or once more after the reading that is under way.
@@ -1533,6 +1636,15 @@ impl Island {
             Effect::Next => self.request(Request::Next),
             Effect::Save => return self.save(),
             Effect::Mute => self.mute(),
+            Effect::Deafen => {
+                let deaf = self.room.as_ref().is_some_and(|r| r.deaf);
+                self.ask_discord(discord::Ask::Deafen(!deaf));
+            }
+            Effect::Leave => self.ask_discord(discord::Ask::Leave),
+            Effect::ShowPeople => {
+                self.talk_to_discord(true);
+                self.update();
+            }
             Effect::Startup => {
                 let result = startup::set(!self.state.links.startup);
                 self.state.links.startup = startup::on();
@@ -1785,6 +1897,13 @@ impl Island {
             }
             UiEvent::Heard { .. } => {}
             UiEvent::Art(art) => self.state.set_art(art),
+            UiEvent::Discord(news) => later = self.hear_discord(news),
+            UiEvent::Face { link, image } => {
+                if self.faces.contains(&link) {
+                    self.pictures_of_people.push((link, image.into()));
+                    self.show_room();
+                }
+            }
             UiEvent::DeviceConnected { name, battery } => self.state.device_connected(&name, battery, now()),
             UiEvent::DeviceDisconnected { name } => self.state.device_disconnected(&name, now()),
             UiEvent::DeviceLow { name, battery } => self.state.device_low(&name, battery, now()),
@@ -1999,7 +2118,7 @@ fn do_effect(hwnd: HWND, effect: Effect) {
         // Handled before it gets here.
         Effect::Connect(..) | Effect::ForgetProfile(..) => {}
         Effect::Previous | Effect::PlayPause | Effect::Next | Effect::Save | Effect::Startup => {}
-        Effect::Mute | Effect::Deafen | Effect::Leave => {}
+        Effect::Mute | Effect::Deafen | Effect::Leave | Effect::ShowPeople => {}
     }
 }
 

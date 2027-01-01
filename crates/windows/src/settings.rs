@@ -191,6 +191,31 @@ pub fn read_image(v: &Value) -> Option<Image> {
     Some(Image { w, h, px })
 }
 
+const DISCORD: &str = "discord.bin";
+
+fn discord(key: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(&load_secret(DISCORD)).ok()?;
+    v[key].as_str().map(String::from)
+}
+
+/// What lets the island talk to Discord.
+pub fn discord_token() -> Option<String> {
+    discord("token")
+}
+
+/// What gets a new one when that is too old.
+pub fn discord_refresh() -> Option<String> {
+    discord("refresh")
+}
+
+pub fn save_discord(token: &str, refresh: &str) -> std::io::Result<()> {
+    save_secret(DISCORD, Some(json!({"token": token, "refresh": refresh})))
+}
+
+pub fn forget_discord() {
+    let _ = save_secret(DISCORD, None);
+}
+
 fn load_secret(file: &str) -> Vec<u8> {
     let bytes = path(file).and_then(std::fs::read).unwrap_or_default();
     unprotect(bytes).unwrap_or_default()

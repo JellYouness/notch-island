@@ -446,6 +446,8 @@ pub enum Action {
     Mute,
     Deafen,
     Leave,
+    /// Lets the program say who is in it.
+    ShowPeople,
     Show(Page),
     /// Rows and tiles are counted from the first visible one.
     ShelfOpen(usize),
@@ -533,6 +535,7 @@ pub enum Effect {
     Deafen,
     /// End the call.
     Leave,
+    ShowPeople,
     ShowWindow(u64),
     /// Tell the waiting hook the answer.
     Answer {
@@ -589,6 +592,7 @@ pub struct Body {
 /// What there is to show of a call.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Talk {
+    pub asks: bool,
     pub deafens: bool,
     pub leaves: bool,
 }
@@ -849,6 +853,7 @@ impl State {
                 }),
                 own: self.page == Page::Settings && self.look.style == Style::Own,
                 call: self.call.as_ref().map(|c| Talk {
+                    asks: c.asks && !c.waits,
                     deafens: c.deaf.is_some(),
                     leaves: c.leaves,
                 }),
@@ -1583,6 +1588,7 @@ impl State {
             Action::Mute => return Some(Effect::Mute),
             Action::Deafen => return Some(Effect::Deafen),
             Action::Leave => return Some(Effect::Leave),
+            Action::ShowPeople => return Some(Effect::ShowPeople),
             Action::DismissAlert => {
                 self.put_away();
             }

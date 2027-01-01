@@ -359,7 +359,7 @@ fn call(s: &mut State, app: &str, names: &[&str]) {
     let call = s.call.as_mut().unwrap();
     let person = |(i, name): (usize, &&str)| Person {
         name: name.to_string(),
-        picture: (i % 2 == 0).then(face),
+        picture: (i % 2 == 0).then(|| face().into()),
         speaks: i == 0,
     };
     call.people = names.iter().enumerate().map(person).collect();
@@ -835,7 +835,7 @@ fn scenes() -> [Scene; 73] {
         |s| {
             call(s, "WhatsApp", &[]);
             let call = s.call.as_mut().unwrap();
-            (call.deaf, call.leaves, call.muted) = (None, false, true);
+            (call.deaf, call.leaves, call.asks) = (None, false, true);
             call.since = NOW - 3_725_000;
             None
         },
