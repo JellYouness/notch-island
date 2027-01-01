@@ -1,9 +1,11 @@
 //! What Windows tells us about music and Bluetooth. One background thread waits
 //! for events, so nothing here polls while nothing happens.
 
+use crate::clock::now;
 use crate::notices::Heard;
 use crate::update::Offer;
 use island_core::canvas::Image;
+use island_core::cover::Cover;
 use island_core::state::{Media, Track};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -143,12 +145,19 @@ fn run(notify: &Notify, wanted: Wanted, sender: &Sender<Request>, requests: &Rec
     loop {
         // Battery levels have no event, so check now and then, but only with
         // something connected.
-        let request = if bluetooth.devices.is_empty() {
-            requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        } else {
-            requests.recv_timeout(BATTERY_CHECK)
+        let batteries = (!bluetooth.devices.is_empty()).then_some(BATTERY_CHECK);
+        let cover = music.as_ref().and_then(|m| m.cover.next());
+        let cover = cover.map(|at| Duration::from_millis(at.saturating_sub(now())));
+        let request = match [batteries, cover].into_iter().flatten().min() {
+            None => requests.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(wait) => requests.recv_timeout(wait),
         };
         match request {
+            Err(RecvTimeoutError::Timeout) if cover.is_some() => {
+                if let Some(music) = &mut music {
+                    music.report(notify, false);
+                }
+            }
             Err(RecvTimeoutError::Disconnected) | Ok(Request::Quit) => return,
             Err(RecvTimeoutError::Timeout) => bluetooth.check_batteries(notify),
             Ok(Request::Appeared(device)) => bluetooth.appeared(device, notify),
@@ -180,6 +189,7 @@ struct Music {
     sender: Sender<Request>,
     /// The session we listen to, with the tokens that stop listening.
     session: Option<(Session, [i64; 3])>,
+    cover: Cover,
 }
 
 impl Music {
@@ -195,6 +205,7 @@ impl Music {
             current,
             sender,
             session: None,
+            cover: Cover::default(),
         })
     }
 
@@ -231,17 +242,22 @@ impl Music {
         ));
     }
 
-    fn report(&self, notify: &Notify, with_art: bool) {
+    /// Tells what is playing. `news` means that something about the song has changed.
+    fn report(&mut self, notify: &Notify, news: bool) {
         let session = self.session.as_ref().map(|s| &s.0);
         let Some((track, properties)) = session.and_then(|s| read_track(s).ok()) else {
             notify.send(UiEvent::Track(None));
             notify.send(UiEvent::Art(None));
+            self.cover = Cover::default();
             return;
         };
-        notify.send(UiEvent::Track(Some(track)));
-        if with_art {
-            notify.send(UiEvent::Art(read_art(&properties).ok()));
+        if self.cover.is_due(&track.title, &track.artist, news, now()) {
+            let art = read_art(&properties).ok();
+            if self.cover.found(art.as_ref().map(Image::number)) {
+                notify.send(UiEvent::Art(art));
+            }
         }
+        notify.send(UiEvent::Track(Some(track)));
     }
 
     fn control(&self, request: &Request) {
@@ -310,11 +326,7 @@ fn read_timeline(session: &Session) -> Result<(u64, u64, u64)> {
     let start = t.StartTime()?.duration;
     let as_of = t.LastUpdatedTime()?.universal_time / 10_000 - EPOCH;
     // Some players never fill this in. Then the position is as good as new.
-    let as_of = if as_of > 0 {
-        as_of as u64
-    } else {
-        crate::clock::now()
-    };
+    let as_of = if as_of > 0 { as_of as u64 } else { now() };
     Ok((
         ms(t.EndTime()?.duration - start),
         ms(t.Position()?.duration - start),
