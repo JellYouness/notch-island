@@ -17,7 +17,7 @@ use island_core::notes::Edit;
 use island_core::state::{Action, Effect, KEYS, Level, Page, Profile, Shape, State, Updates};
 use island_core::view::{
     ArtSpot, BACKDROP, Frame, Lines, THUMB, Transition, draw, has_wave, lay_out, margin, reach, size,
-    tab_bar, targets, wave_spot,
+    slipped, tab_bar, targets, wave_spot,
 };
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -27,7 +27,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, RegisterDragDrop, RevokeDragDrop};
@@ -198,6 +198,8 @@ struct Pane {
     /// The part that is drawn sinking in or coming back up.
     sinking: Option<Action>,
     hover_pending: bool,
+    /// Where the open page was when the pointer was last on it.
+    ground: Option<Rect>,
     fullscreen: bool,
     /// The screen is being copied for the glass.
     glazing: bool,
@@ -234,6 +236,7 @@ impl Pane {
             pressed: None,
             sinking: None,
             hover_pending: false,
+            ground: None,
             fullscreen: false,
             glazing: false,
         }
@@ -612,10 +615,9 @@ impl Island {
 
     /// The pointer relative to the island's top left corner, in logical units.
     fn pointer_position(&self) -> Option<(f32, f32)> {
-        let mut p = POINT::default();
-        // SAFETY: both calls fill in a local.
+        let mut p = cursor()?;
+        // SAFETY: changes a local.
         unsafe {
-            GetCursorPos(&mut p).ok()?;
             if !ScreenToClient(self.pane.hwnd, &mut p).as_bool() {
                 return None;
             }
@@ -631,16 +633,49 @@ impl Island {
         )
     }
 
-    fn pointer_inside(&self) -> bool {
+    /// The island's place on the screens, in pixels.
+    fn ground(&self) -> Rect {
         let (w, h) = size(self.pane.shape);
-        // The top edge of the screen counts as inside.
+        let top = self.state.look.top();
+        // The top edge of the screen counts as part of it.
         let edge = if self.state.look.detached() {
             0.0
         } else {
-            self.state.look.top() + 1.0
+            top + 1.0
         };
-        self.pointer_position()
-            .is_some_and(|(x, y)| x >= 0.0 && x < w && y > -edge && y < h)
+        let mut corner = POINT::default();
+        // SAFETY: fills in a local.
+        unsafe {
+            let _ = ClientToScreen(self.pane.hwnd, &mut corner);
+        }
+        let width = self.pane.surface.as_ref().map_or(0, |s| s.w) as f32;
+        let r = Rect::new(0.0, top - edge, w, h + edge).scaled(self.pane.scale);
+        Rect {
+            x: corner.x as f32 + (width - r.w) / 2.0,
+            y: corner.y as f32 + r.y,
+            ..r
+        }
+    }
+
+    /// Whether the pointer keeps the island open. A page that turns out smaller, or an
+    /// island that moves, must not slip away from under it.
+    fn is_held(&mut self) -> bool {
+        let Some(p) = cursor() else { return false };
+        let (ground, clicked) = (self.ground(), has_clicked());
+        if ground.contains(p.x as f32, p.y as f32) {
+            self.remember_ground();
+            return true;
+        }
+        let open = matches!(self.pane.shape, Shape::Open { body: Some(_), .. });
+        // A click there is meant for the window below.
+        open && !clicked && slipped(self.pane.ground, ground, (p.x as f32, p.y as f32))
+    }
+
+    /// Notes where a page is while the pointer is on it. A card closes by itself
+    /// once it is answered.
+    fn remember_ground(&mut self) {
+        let open = matches!(self.pane.shape, Shape::Open { body: Some(_), .. });
+        self.pane.ground = open.then(|| self.ground());
     }
 
     fn action_at(&self, (x, y): (f32, f32)) -> Option<Action> {
@@ -1425,6 +1460,9 @@ impl Island {
                 _ => None,
             };
         }
+        // The pointer may have come and clicked since the last look. That click is done.
+        self.remember_ground();
+        has_clicked();
         let style = self.state.look.style;
         let effect = self.state.act(pressed, now());
         self.keep_answered(&effect);
@@ -1576,7 +1614,7 @@ impl Island {
             TIMER_UPDATE => update::look(Notify::new(self.root), false),
             TIMER_HOVER if self.busy || self.dragging.is_some() => {}
             TIMER_HOVER => {
-                let inside = self.pointer_inside();
+                let inside = self.is_held();
                 if inside && self.pane.hover_pending {
                     self.set_hovered(true);
                 } else if !inside && !self.state.writing() {
@@ -2037,6 +2075,19 @@ fn move_keyboard(hwnd: HWND) {
             let _ = SetForegroundWindow(HWND(before as *mut _));
         }
     }
+}
+
+/// Where the pointer is on the screens.
+fn cursor() -> Option<POINT> {
+    let mut p = POINT::default();
+    // SAFETY: fills in a local.
+    unsafe { GetCursorPos(&mut p) }.ok().map(|_| p)
+}
+
+/// Whether the left button has gone down since the last time somebody asked.
+fn has_clicked() -> bool {
+    // SAFETY: plain call.
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) != 0 }
 }
 
 fn point(l: LPARAM) -> POINT {
