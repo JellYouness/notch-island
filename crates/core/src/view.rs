@@ -583,6 +583,13 @@ pub fn has_wave(shape: Shape) -> bool {
     }
 }
 
+/// Whether a pointer that is no longer on the island was left behind by it: the island
+/// was at `before` when the pointer was last on it, and is at `now`. The way from one
+/// to the other counts too, so that there is time to follow.
+pub fn slipped(before: Option<Rect>, now: Rect, (x, y): (f32, f32)) -> bool {
+    before.is_some_and(|before| before != now && before.join(now).contains(x, y))
+}
+
 /// The clickable parts, relative to the island's top left corner. Earlier ones win.
 pub fn targets(shape: Shape) -> Vec<(Rect, Action)> {
     let Shape::Open { alert, body } = shape else {
@@ -3627,6 +3634,25 @@ mod tests {
         render(&mut whole, glow, now, None);
         assert!(px == whole, "{pointer:?} in {shape:?}");
         assert!(px != before, "{pointer:?} in {shape:?} changed nothing");
+    }
+
+    #[test]
+    fn a_smaller_page_waits_for_the_pointer() {
+        let all = Rect::new(500.0, 0.0, 360.0, 230.0);
+        let small = Rect::new(500.0, 0.0, 360.0, 110.0);
+        let tile = (800.0, 180.0);
+        assert!(slipped(Some(all), small, tile));
+        assert!(
+            !slipped(Some(all), small, (800.0, 260.0)),
+            "further away it closes"
+        );
+        assert!(
+            !slipped(Some(small), small, (800.0, 111.0)),
+            "the pointer left by itself"
+        );
+        assert!(!slipped(None, small, tile));
+        let moved = Rect::new(1_000.0, 0.0, 360.0, 230.0);
+        assert!(slipped(Some(all), moved, (900.0, 50.0)), "on the way to it");
     }
 
     #[test]
