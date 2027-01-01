@@ -1,6 +1,6 @@
 {
-  "version": "0.13.0",
-  "file": "jazeera-notch-0.13.0.exe",
-  "sha256": "8225aaee6053c3511bba3c0f6172510c6bad7d506edcf323c0e833e5b7106f6e",
-  "notes": "Notifications show the sender's picture and larger icons. Settings open as a grid. New icons for the shelf, clipboard and notes. The calendar and the focus timer are gone."
+  "version": "0.13.1",
+  "file": "jazeera-notch-0.13.1.exe",
+  "sha256": "542907fbcb6ffe94a1cda493db0535a3e50f012d4a5647a3f28725dda0226fe1",
+  "notes": "The notch stays open when the next page is smaller or the notch moves. The cover follows the song, also when it arrives late."
 }
