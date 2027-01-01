@@ -1,6 +1,6 @@
 {
-  "version": "0.13.1",
-  "file": "jazeera-notch-0.13.1.exe",
-  "sha256": "542907fbcb6ffe94a1cda493db0535a3e50f012d4a5647a3f28725dda0226fe1",
-  "notes": "The notch stays open when the next page is smaller or the notch moves. The cover follows the song, also when it arrives late."
+  "version": "0.13.2",
+  "file": "jazeera-notch-0.13.2.exe",
+  "sha256": "20cc647f2278dc18c80dae2839a4febc4b4861a21e5ae4adccc3ead82f07da8d",
+  "notes": "Write back to Claude every time it finishes, also while its own window is in front. App logos in notifications no longer have a square behind them."
 }
